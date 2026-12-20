@@ -3,7 +3,7 @@ import { once } from "node:events";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
-import { Store } from "../src/store.ts";
+import { MIGRATIONS, Store } from "../src/store.ts";
 import { tempDir } from "./helpers.ts";
 
 const stores: Store[] = [];
@@ -213,6 +213,20 @@ describe("Store", () => {
     expect(store.getRun("run-1")?.pid).toBe(4321);
   });
 
+  test("closeRun は running の実行だけを閉じる", () => {
+    const store = open();
+    seed(store);
+    store.updateTask("run-1", "a-task", { status: "passed" });
+    store.startAttempt("run-1", "b-task", 1, "2026-12-20T10:01:00.000Z");
+    expect(store.closeRun("run-1", "2026-12-20T11:00:00.000Z")).toBe(true);
+    const run = store.getRun("run-1");
+    expect(run).toMatchObject({ status: "interrupted", endedAt: "2026-12-20T11:00:00.000Z" });
+    expect(run?.tasks.map((t) => t.status)).toEqual(["interrupted", "passed"]);
+    expect(run?.tasks[0]?.attempts[0]?.endedAt).toBe("2026-12-20T11:00:00.000Z");
+    expect(store.closeRun("run-1", "2026-12-20T12:00:00.000Z")).toBe(false);
+    expect(store.getRun("run-1")?.endedAt).toBe("2026-12-20T11:00:00.000Z");
+  });
+
   describe("recoverInterrupted", () => {
     const endedAt = "2026-12-20T12:00:00.000Z";
 
@@ -285,6 +299,45 @@ describe("Store", () => {
     expect(store.getRun("run-1")).toMatchObject({ concurrency: 9 });
     const [code] = await once(child, "exit");
     expect(code).toBe(0);
+  });
+
+  test("古い DB を複数のプロセスが同時に開いても、移行は 1 度だけ行う", async () => {
+    const dir = await tempDir("store");
+    const file = path.join(dir, "kantoku.db");
+    // 版 1 の DB を作る (最初の移行だけを当てたもの)
+    const raw = new DatabaseSync(file);
+    raw.exec("PRAGMA journal_mode = WAL");
+    raw.exec(MIGRATIONS[0] as string);
+    raw.exec("PRAGMA user_version = 1");
+    raw.close();
+
+    const storeUrl = new URL("../src/store.ts", import.meta.url).href;
+    const script = `
+      const { Store } = await import(${JSON.stringify(storeUrl)});
+      const until = Number(process.argv[2]);
+      while (Date.now() < until) {}
+      new Store(process.argv[1]).close();
+    `;
+    const until = String(Date.now() + 500);
+    const children = Array.from({ length: 4 }, () =>
+      spawn(process.execPath, ["--input-type=module", "-e", script, file, until], {
+        stdio: ["ignore", "ignore", "pipe"],
+      }),
+    );
+    const results = await Promise.all(
+      children.map(async (child) => {
+        let stderr = "";
+        child.stderr.on("data", (d) => {
+          stderr += d;
+        });
+        const [code] = await once(child, "exit");
+        return { code, stderr };
+      }),
+    );
+    expect(results).toEqual(results.map(() => ({ code: 0, stderr: "" })));
+    const check = new DatabaseSync(file);
+    expect(check.prepare("PRAGMA user_version").get()).toEqual({ user_version: MIGRATIONS.length });
+    check.close();
   });
 
   test("forRepo はリポジトリの .kantoku/kantoku.db を使う", async () => {

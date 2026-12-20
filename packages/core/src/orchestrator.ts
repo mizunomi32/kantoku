@@ -198,7 +198,11 @@ async function runPool<T>(
       await worker(item);
     }
   });
-  await Promise.all(lanes);
+  // 1 つのレーンが失敗しても、ほかのレーンのエージェントが終わるまで待ってから失敗を返す。
+  // 待たずに返すと、動いているエージェントを呼び出し側が管理できなくなる
+  const results = await Promise.allSettled(lanes);
+  const failed = results.find((r) => r.status === "rejected");
+  if (failed) throw failed.reason;
 }
 
 const now = () => new Date().toISOString();
@@ -272,10 +276,21 @@ export async function executeRun(prepared: PreparedRun, opts: ExecuteOptions): P
 
   emit({ type: "run.started", taskCount: config.tasks.length, concurrency: config.concurrency });
   const runner = new TaskRunner({ repo, runId, baseCommit, store, adapters, emit, opts });
-  await runPool(config.tasks, config.concurrency, (task) => runner.run(task));
-
-  const status = opts.signal?.aborted ? "interrupted" : "completed";
-  store.finishRun(runId, status, now());
+  let status: RunRecord["status"];
+  try {
+    await runPool(config.tasks, config.concurrency, (task) => runner.run(task));
+    status = opts.signal?.aborted ? "interrupted" : "completed";
+    store.finishRun(runId, status, now());
+  } catch (e) {
+    // 記録の書き込みなどに失敗した。実行が running のまま残らないよう、できる限り閉じてから投げ直す
+    // (daemon は動き続けるので、起動時の recoverInterrupted では拾えない)
+    try {
+      if (store.closeRun(runId, now())) emit({ type: "run.finished", status: "interrupted" });
+    } catch {
+      // DB が使えない。次の起動時の recoverInterrupted に任せる
+    }
+    throw e;
+  }
   emit({ type: "run.finished", status });
   const record = store.getRun(runId);
   if (!record) throw new Error(`実行 ${runId} の記録が見つかりません`);

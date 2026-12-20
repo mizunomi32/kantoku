@@ -84,7 +84,7 @@ export interface RunSummary {
 }
 
 /** スキーマのバージョンごとの変更。追加するときは末尾に足す */
-const MIGRATIONS: string[] = [
+export const MIGRATIONS: readonly string[] = [
   `
   CREATE TABLE runs (
     id          TEXT PRIMARY KEY,
@@ -184,14 +184,20 @@ export class Store {
     this.db.close();
   }
 
+  private version(): number {
+    return (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+  }
+
   private migrate(): void {
-    const { user_version } = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
-    for (let v = user_version; v < MIGRATIONS.length; v++) {
-      this.transaction(() => {
+    if (this.version() >= MIGRATIONS.length) return;
+    // CLI と daemon が同時に古い DB を開くこともある。書き込みのロックを取ってから版を読み直し、
+    // 別のプロセスがもう移行していれば何もしない (同じ ALTER TABLE を二重に実行しない)
+    this.transaction(() => {
+      for (let v = this.version(); v < MIGRATIONS.length; v++) {
         this.db.exec(MIGRATIONS[v] as string);
         this.db.exec(`PRAGMA user_version = ${v + 1}`);
-      });
-    }
+      }
+    });
   }
 
   private transaction(fn: () => void): void {
@@ -253,7 +259,9 @@ export class Store {
   /**
    * 途中で止まった実行を片付ける。状態が running のままで、そのプロセスがもう動いていない実行を
    * interrupted にし、終わっていないタスクと試行も閉じる。片付けた実行の ID を返す。
-   * daemon の起動時に呼ぶ。同じマシンの別のプロセス (kantoku run --local など) が動かしている実行には触れない
+   * daemon の起動時に呼ぶ。同じマシンの別のプロセス (kantoku run --local など) が動かしている実行には触れない。
+   * プロセスが動いているかは pid だけで見るので、再起動のあとなどで pid が別のプロセスに再利用されていると、
+   * その実行は片付けられずに残る。pid のない実行 (pid を記録する前の版で作ったもの) は、止まったものとして扱う
    */
   recoverInterrupted(endedAt: string, isAlive: (pid: number) => boolean = processAlive): string[] {
     const running = this.db.prepare("SELECT id, pid FROM runs WHERE status = 'running'").all() as Row[];
@@ -263,25 +271,34 @@ export class Store {
         return pid === undefined || !isAlive(pid);
       })
       .map((r) => str(r.id) as string);
-    if (!stale.length) return [];
-    const unfinished = ["pending", "running", "verifying"].map((s) => `'${s}'`).join(", ");
-    this.transaction(() => {
-      const closeAttempts = this.db.prepare(
-        "UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL",
-      );
-      const closeTasks = this.db.prepare(
-        `UPDATE tasks SET status = 'interrupted' WHERE run_id = :runId AND status IN (${unfinished})`,
-      );
-      const closeRun = this.db.prepare(
-        "UPDATE runs SET status = 'interrupted', ended_at = :endedAt WHERE id = :runId AND status = 'running'",
-      );
-      for (const runId of stale) {
-        closeAttempts.run({ runId, endedAt });
-        closeTasks.run({ runId });
-        closeRun.run({ runId, endedAt });
-      }
-    });
+    for (const runId of stale) this.closeRun(runId, endedAt);
     return stale;
+  }
+
+  /**
+   * 実行を interrupted で閉じる。終わっていないタスクは interrupted にし、終わっていない試行には終了時刻を入れる。
+   * running でない実行には何もしない。閉じたら true
+   */
+  closeRun(runId: string, endedAt: string): boolean {
+    let closed = false;
+    this.transaction(() => {
+      const run = this.db
+        .prepare(
+          "UPDATE runs SET status = 'interrupted', ended_at = :endedAt WHERE id = :runId AND status = 'running'",
+        )
+        .run({ runId, endedAt });
+      closed = Number(run.changes) > 0;
+      if (!closed) return;
+      this.db
+        .prepare("UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL")
+        .run({ runId, endedAt });
+      this.db
+        .prepare(
+          "UPDATE tasks SET status = 'interrupted' WHERE run_id = :runId AND status IN ('pending', 'running', 'verifying')",
+        )
+        .run({ runId });
+    });
+    return closed;
   }
 
   updateTask(

@@ -162,7 +162,9 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - 実行は `prepareRun`（ベースのコミットを確かめ、タスクを `pending` で登録する）と `executeRun`（実際に動かす）に分かれる。`runTasks` はこの 2 つを続けて呼ぶ。daemon は `prepareRun` が返した時点で実行 ID を返し、`executeRun` をバックグラウンドで動かす
 - イベントには必ず `runId` と `at`（ISO 8601 の時刻）が付く。複数の実行のイベントを 1 本の流れにまとめても区別できる
 - `slots`（`createSlots(n)` で作る）を渡すと、実行の `concurrency` に加えて、実行をまたいだエージェントの数も n 個までに制限する。枠はタスクの全試行のあいだ持ち続け、待った順に渡す。枠を待っている間に中断されたタスクは、試行せずに `interrupted` になる
-- 実行には動かしているプロセスの ID（`pid`）を記録する。`Store.recoverInterrupted` は、状態が `running` のままで、そのプロセスがもう動いていない実行を `interrupted` にし、終わっていないタスクと試行も閉じる。daemon の起動時に呼ぶ。同じマシンで `kantoku run` が動かしている実行には触れない（DB はリポジトリの中にあるので、別のマシンから同じ DB を使うことは考えない）
+- 実行には動かしているプロセスの ID（`pid`）を記録する。`Store.recoverInterrupted` は、状態が `running` のままで、そのプロセスがもう動いていない実行を `interrupted` にし、終わっていないタスクと試行も閉じる。daemon の起動時に呼ぶ。同じマシンで `kantoku run` が動かしている実行には触れない（DB はリポジトリの中にあるので、別のマシンから同じ DB を使うことは考えない）。プロセスが動いているかは pid だけで見るので、再起動のあとなどで pid が別のプロセスに再利用されていると、その実行は片付けられずに残る（`kantoku clean` などで手で片付ける）。pid のない実行（pid を記録する前の版で作ったもの）は止まったものとして扱う
+- 実行の途中で記録の書き込みなどに失敗したときも、`executeRun` は実行を `interrupted` で閉じてから失敗を返す（`Store.closeRun`）。1 つのタスクで失敗しても、ほかのタスクのエージェントが終わるまで待ってから返す
+- DB の移行は、書き込みのロックを取ってから版を読み直して行う。CLI と daemon が同時に古い DB を開いても、移行は 1 度だけ行われる
 - DB は WAL モードで `busy_timeout` を 5 秒にしている。別のプロセスが書き込んでいる間も読め、書き込みはロックが外れるまで待つ
 - 試行のログは `.kantoku/runs/<runId>/<taskId>/attempt-N.agent.log` と `attempt-N.verify.log`。パスは `attemptLogPath` で得る
 
