@@ -55,6 +55,11 @@ export interface ProcessResult {
    * 出力の残りは失われているので、events や tail は最後までそろっていない
    */
   outputCut?: boolean;
+  /**
+   * 先頭のプロセスが終わった時点で、同じプロセスグループにまだ子が残っていて、止めたとき true。
+   * 子に任せた処理は最後まで行われていないかもしれない。
+   */
+  strayKilled?: boolean;
   /** stdout のうち JSON として読めた行 (末尾の maxEvents 件) */
   events: unknown[];
   /** JSON として読めた行の先頭の数件。events から捨てられても残る */
@@ -73,6 +78,17 @@ const HEAD_EVENTS = 20;
 
 /** 実行中のプロセス。強制終了のときにまとめて止める */
 const active = new Set<ChildProcess>();
+
+/** プロセスグループにまだプロセスが残っているか */
+function groupAlive(child: ChildProcess): boolean {
+  if (child.pid === undefined) return false;
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   // 親が終了していても、グループに孫プロセスが残っていることがあるので終了状態は見ない
@@ -162,6 +178,13 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let killTimer: NodeJS.Timeout | undefined;
     let closeTimer: NodeJS.Timeout | undefined;
     let outputCut = false;
+    let strayKilled = false;
+    // 先頭が終わってグループを止めたあとは、もうシグナルを送らない。
+    // グループが空になると番号が再利用され、別のプロセスグループに届くおそれがある
+    let groupStopped = false;
+    const kill = (signal: NodeJS.Signals) => {
+      if (!groupStopped) killGroup(child, signal);
+    };
     let exit: Pick<ProcessResult, "exitCode" | "signal" | "spawnError"> | undefined;
 
     const appendTail = (s: string) => {
@@ -191,8 +214,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     });
     active.add(child);
     const stop = () => {
-      killGroup(child, "SIGTERM");
-      killTimer ??= setTimeout(() => killGroup(child, "SIGKILL"), killGraceMs);
+      kill("SIGTERM");
+      killTimer ??= setTimeout(() => kill("SIGKILL"), killGraceMs);
       killTimer.unref();
     };
     // プロセスグループを記録できなければ、親が落ちたときに子が残っていても気づけない。動かし続けずに止める
@@ -201,7 +224,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         opts.onSpawn?.(child.pid);
       } catch (e) {
         recordError = e instanceof Error ? e.message : String(e);
-        killGroup(child, "SIGKILL");
+        kill("SIGKILL");
       }
     }
     // onSpawn の書き込みがロック待ちで止まっていた間も、時間上限に含める
@@ -257,6 +280,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         ...(logError ? { logError } : {}),
         ...(recordError ? { recordError } : {}),
         ...(outputCut ? { outputCut } : {}),
+        ...(strayKilled ? { strayKilled } : {}),
         timedOut,
         aborted,
         tail,
@@ -270,7 +294,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     log.on("error", (err) => {
       if (logError) return;
       logError = err.message;
-      killGroup(child, "SIGKILL");
+      kill("SIGKILL");
       // drain はもう来ない。読み込みを再開し、出力を待つ側が書き込み待ちとして待ち続けないようにする
       draining = false;
       for (const s of streams) s.resume();
@@ -291,8 +315,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       lines.end();
       // 先頭のプロセスが終わっても、出力をよそへ向けた孫プロセスが残っていることがある。
       // 正常に終わったときも含めてグループごと止め、終了後に worktree を書き換えるプロセスを残さない
-      // (exit でも止めているが、exit が来ずに close だけが来る場合に備える)
-      killGroup(child, "SIGKILL");
+      // (ふつうは exit で止めている。exit が来ずに close だけが来る場合に備える)
+      kill("SIGKILL");
       if (logError) done();
       else log.end(done);
     };
@@ -302,7 +326,13 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     child.on("exit", (code, signal) => {
       // 先頭が終わったあとは時間切れにしない。出力を待つ間に上限を過ぎても、正常な終了を timeout にしない
       clearTimeout(timer);
-      killGroup(child, "SIGKILL");
+      if (killTimer) clearTimeout(killTimer);
+      // 先頭が後始末をせずに終わり、子が残っていたことを記録してから止める
+      strayKilled = groupAlive(child);
+      kill("SIGKILL");
+      groupStopped = true;
+      // 止めたグループは、2 回目の Ctrl-C などでまとめて止める対象から外す
+      active.delete(child);
       // setsid などで別のグループに移った子孫は止められず、出力を持ったまま残ることがある。
       // 待ち続けると実行の枠を返せないので、しばらく待って閉じなければ読むのをやめて返す
       const giveUp = () => {

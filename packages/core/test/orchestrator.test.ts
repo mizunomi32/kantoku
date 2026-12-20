@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
@@ -144,6 +145,24 @@ describe("runTasks", () => {
         reason: "検証コマンドが終了コード 1 で失敗しました",
       },
     ]);
+  });
+
+  test("検証コマンドが子を残して成功で終わったら、子を止めて不合格にする", async () => {
+    const marker = path.join(shared, "verify-done");
+    const { record } = await run(
+      config([
+        task("stray", "echo x > x.txt", {
+          verify: `(sleep 1; touch ${q(marker)}) >/dev/null 2>&1 & exit 0`,
+        }),
+      ]),
+    );
+    const t = record.tasks[0];
+    expect(t?.status).toBe("failed");
+    expect(t?.error).toContain("子プロセスが残っていた");
+    expect(t?.attempts[0]).toHaveProperty("verifyExitCode", 0);
+    // 止めた子は、あとから worktree の外にも書き込まない
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(existsSync(marker)).toBe(false);
   });
 
   test("再試行しても検証に合格しなければ failed", async () => {

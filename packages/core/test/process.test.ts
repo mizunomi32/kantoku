@@ -106,9 +106,17 @@ describe("runProcess", () => {
     const pidFile = path.join(dir, "leftover.pid");
     const res = await runProcess(sh(`sleep 30 >/dev/null 2>&1 & echo $! > ${pidFile}; exit 0`), opts());
     expect(res.exitCode).toBe(0);
+    // 子に任せた処理を途中で止めたことを、呼び出し側が見分けられる
+    expect(res.strayKilled).toBe(true);
     const leftover = Number(await readFile(pidFile, "utf8"));
     await new Promise((r) => setTimeout(r, 100));
     expect(isAlive(leftover)).toBe(false);
+  });
+
+  test("子を待ってから終わったときは、残った子を止めたことにしない", async () => {
+    const res = await runProcess(sh("sleep 0.1 & wait; exit 0"), opts());
+    expect(res.exitCode).toBe(0);
+    expect(res.strayKilled).toBeUndefined();
   });
 
   test("出力を受け継いだ孫プロセスが残っても、先頭が終われば待たずに返す", async () => {

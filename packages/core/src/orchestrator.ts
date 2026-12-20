@@ -582,13 +582,16 @@ class TaskRunner {
       const verifyIoError = ioFailure(verifyRes);
       if (verifyIoError) return { status: "error", diff, error: verifyIoError };
       if (verifyRes.aborted || opts.signal?.aborted) return { status: "interrupted", diff };
-      if (!verifyRes.timedOut && verifyRes.exitCode === 0) {
+      // 先頭が成功で終わっても、残っていた子を止めたなら、子に任せた検証は最後まで行われていない
+      if (!verifyRes.timedOut && verifyRes.exitCode === 0 && !verifyRes.strayKilled) {
         return diff.files > 0 ? { status: "passed", diff } : { status: "no-changes", diff };
       }
 
       const reason = verifyRes.timedOut
         ? `検証コマンドが、試行の時間上限 (${task.timeoutMinutes} 分) までに終わりませんでした`
-        : `検証コマンドが終了コード ${verifyRes.exitCode} で失敗しました`;
+        : verifyRes.exitCode === 0
+          ? "検証コマンドが終わったあとも子プロセスが残っていたため止めました。検証が最後まで行われていません"
+          : `検証コマンドが終了コード ${verifyRes.exitCode} で失敗しました`;
       last = { status: "failed", diff, error: reason };
       feedback = { command: task.verify, output: verifyRes.tail.slice(-4000) };
       if (attempt <= task.retries) emit({ type: "task.retry", taskId: task.id, attempt, reason });
