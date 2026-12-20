@@ -15,16 +15,16 @@ Claude Code や Codex などのコーディングエージェントを Linux サ
 
 ## 2. 技術スタック
 
-| 層 | 採用技術 | 理由 |
-|---|---|---|
-| 実行環境 | Node.js 26 + TypeScript | Claude Agent SDK が TypeScript に対応している。Claude Code も Codex CLI も npm で配布されている。API と UI で型を共有できる |
-| リポジトリ構成 | pnpm workspaces | core / daemon / api / web / cli を分け、型を共有する |
-| API サーバー | Hono | SSE（`streamSSE`）と WebSocket が Node で使える。`hono/client` の RPC で UI に型を渡せる。ビルドした SPA も `serveStatic` で配信できる |
-| Web UI | TanStack Router + Query（+ Table / Virtual） | 内部向けの管理画面なので SSR は不要。Vite でビルドした SPA を Hono から配信する |
-| 状態の保存 | SQLite | サーバー 1 台なら十分。まず `node:sqlite` を試し、問題があれば `better-sqlite3` に切り替える |
-| 設定の検証 | YAML + zod | タスク定義を YAML で書き、zod で検証する |
-| テスト | Vitest | 本物のエージェントの代わりに、シェルコマンドを実行する偽エージェントで並列化と再試行を検証する |
-| lint / format | Biome | ESLint + Prettier より設定が少なく済む |
+| 層             | 採用技術                                     | 理由                                                                                                                                   |
+| -------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| 実行環境       | Node.js 26 + TypeScript                      | Claude Agent SDK が TypeScript に対応している。Claude Code も Codex CLI も npm で配布されている。API と UI で型を共有できる            |
+| リポジトリ構成 | pnpm workspaces                              | core / daemon / api / web / cli を分け、型を共有する                                                                                   |
+| API サーバー   | Hono                                         | SSE（`streamSSE`）と WebSocket が Node で使える。`hono/client` の RPC で UI に型を渡せる。ビルドした SPA も `serveStatic` で配信できる |
+| Web UI         | TanStack Router + Query（+ Table / Virtual） | 内部向けの管理画面なので SSR は不要。Vite でビルドした SPA を Hono から配信する                                                        |
+| 状態の保存     | SQLite                                       | サーバー 1 台なら十分。まず `node:sqlite` を試し、問題があれば `better-sqlite3` に切り替える                                           |
+| 設定の検証     | YAML + zod                                   | タスク定義を YAML で書き、zod で検証する                                                                                               |
+| テスト         | Vitest                                       | 本物のエージェントの代わりに、シェルコマンドを実行する偽エージェントで並列化と再試行を検証する                                         |
+| lint / format  | Biome                                        | ESLint + Prettier より設定が少なく済む                                                                                                 |
 
 ### 検討して採用しなかったもの
 
@@ -83,14 +83,14 @@ core: タスクごとに
 
 ## 5. フェーズ計画
 
-| フェーズ | 内容 | 主なパッケージ |
-|---|---|---|
-| 0. MVP | 下の「MVP の範囲」 | core, cli |
-| 1. サーバー化 | daemon として常駐させ、Hono API で状態を返し、SSE でログを流す。`kantoku status --watch` で状態を表示し続ける | daemon, api |
-| 2. Web UI | タスク一覧、ログ表示、再実行ボタン | web |
-| 2.5（任意） | 必要なら Ink で本格的な TUI を作る | tui |
-| 3. 賢くする | AI によるタスク分解（人が承認してから実行）、別モデルによるレビュー | core |
-| 4. 本番運用 | Docker での隔離、Agent SDK での承認フロー、予算の管理 | core |
+| フェーズ      | 内容                                                                                                          | 主なパッケージ |
+| ------------- | ------------------------------------------------------------------------------------------------------------- | -------------- |
+| 0. MVP        | 下の「MVP の範囲」                                                                                            | core, cli      |
+| 1. サーバー化 | daemon として常駐させ、Hono API で状態を返し、SSE でログを流す。`kantoku status --watch` で状態を表示し続ける | daemon, api    |
+| 2. Web UI     | タスク一覧、ログ表示、再実行ボタン                                                                            | web            |
+| 2.5（任意）   | 必要なら Ink で本格的な TUI を作る                                                                            | tui            |
+| 3. 賢くする   | AI によるタスク分解（人が承認してから実行）、別モデルによるレビュー                                           | core           |
+| 4. 本番運用   | Docker での隔離、Agent SDK での承認フロー、予算の管理                                                         | core           |
 
 ### MVP の範囲
 
