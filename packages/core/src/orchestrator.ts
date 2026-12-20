@@ -103,9 +103,10 @@ export interface ExecuteOptions {
    * イベントを受け取る。通知は観察のためのもので、ここで例外が出ても実行には影響させない
    * (onEventError に渡して続ける)
    */
-  onEvent?: (event: OrchestratorEvent) => void;
-  /** onEvent が例外を出したときに呼ばれる */
-  onEventError?: (error: unknown, event: OrchestratorEvent) => void;
+  // 戻り値は void でなく unknown にする。void | Promise<void> だと、値を返す同期の関数を渡せなくなる
+  onEvent?: (event: OrchestratorEvent) => unknown;
+  /** onEvent が例外を出したとき、または返した Promise が拒否されたときに呼ばれる。戻り値は待たない */
+  onEventError?: (error: unknown, event: OrchestratorEvent) => unknown;
   /** 実行をまたいで共有する枠。指定すると config.concurrency に加えてこれでも制限する */
   slots?: Slots;
   /** テスト用にアダプターを差し替える */
@@ -311,14 +312,20 @@ export async function executeRun(prepared: PreparedRun, opts: ExecuteOptions): P
   const onEvent = opts.onEvent ?? (() => {});
   const emit = (data: OrchestratorEventData) => {
     const event: OrchestratorEvent = { ...data, runId, at: now() };
-    try {
-      onEvent(event);
-    } catch (e) {
+    const report = (e: unknown) => {
       try {
-        opts.onEventError?.(e, event);
+        Promise.resolve(opts.onEventError?.(e, event)).catch(() => {
+          // 報告先でも失敗した。実行は続ける
+        });
       } catch {
         // 報告先でも失敗した。実行は続ける
       }
+    };
+    try {
+      // 非同期のリスナーは待たない。拒否は未処理にせず report に渡す
+      Promise.resolve(onEvent(event)).catch(report);
+    } catch (e) {
+      report(e);
     }
   };
 

@@ -9,10 +9,36 @@ export class GitError extends Error {
   override name = "GitError";
 }
 
-/** git を実行して stdout を返す。シェルは通さない */
+/**
+ * リポジトリの場所を決める git の環境変数。git フックなどから起動されると親から引き継ぐことがあり、
+ * 残っていると cwd ではなく別のリポジトリやツリーを操作してしまう
+ */
+const REPO_LOCATION_ENV = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_NAMESPACE",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_PREFIX",
+];
+
+function gitEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of REPO_LOCATION_ENV) delete env[key];
+  return env;
+}
+
+/** git を実行して stdout を返す。シェルは通さない。リポジトリは常に cwd から決める */
 export async function git(cwd: string, args: string[]): Promise<string> {
   try {
-    const { stdout } = await execFileAsync("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 });
+    const { stdout } = await execFileAsync("git", args, {
+      cwd,
+      env: gitEnv(),
+      maxBuffer: 64 * 1024 * 1024,
+    });
     return stdout.trimEnd();
   } catch (e) {
     const err = e as { stderr?: string; message: string };

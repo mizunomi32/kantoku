@@ -46,6 +46,26 @@ describe("git", () => {
     expect(await hasUncommittedChanges(repo)).toBe(true);
   });
 
+  test("親から引き継いだ GIT_WORK_TREE などに惑わされず、cwd のリポジトリを見る", async () => {
+    const clean = await initRepo();
+    await writeFile(path.join(repo, "new.txt"), "x");
+    const saved = { dir: process.env.GIT_DIR, tree: process.env.GIT_WORK_TREE };
+    process.env.GIT_DIR = path.join(clean, ".git");
+    process.env.GIT_WORK_TREE = clean;
+    try {
+      expect(await hasUncommittedChanges(repo)).toBe(true);
+      expect(await repoRoot(repo)).toBe(repo);
+    } finally {
+      for (const [key, value] of [
+        ["GIT_DIR", saved.dir],
+        ["GIT_WORK_TREE", saved.tree],
+      ] as const) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
   test("リポジトリの最上位とコミットを解決する", async () => {
     expect(await repoRoot(repo)).toBe(repo);
     expect(await resolveCommit(repo, "HEAD")).toMatch(/^[0-9a-f]{40}$/);

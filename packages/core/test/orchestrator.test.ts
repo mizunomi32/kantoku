@@ -482,6 +482,33 @@ describe("prepareRun と executeRun", () => {
     }
   });
 
+  test("非同期の通知が拒否されても、未処理にせず onEventError に渡す", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-reject",
+        store,
+      });
+      const failed: string[] = [];
+      const record = await executeRun(prepared, {
+        store,
+        onEvent: async (e) => {
+          if (e.type === "run.started" || e.type === "run.finished") throw new Error("listener rejected");
+        },
+        onEventError: async (err, e) => {
+          failed.push(`${e.type}: ${(err as Error).message}`);
+          throw new Error("reporter rejected too");
+        },
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(record.status).toBe("completed");
+      expect(failed).toEqual(["run.started: listener rejected", "run.finished: listener rejected"]);
+    } finally {
+      store.close();
+    }
+  });
+
   test("プロセスの ID を記録できなければ、エージェントを止めてタスクを error にする", async () => {
     class NoPidStore extends Store {
       override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
