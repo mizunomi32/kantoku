@@ -174,6 +174,16 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `not_found`（404）、`internal_error`（500）
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
+- ログ: `GET /api/runs/:runId/tasks/:taskId/attempts/:attempt/log?kind=agent|verify&offset=`
+  - `offset` バイト目から最大 1 MiB を `text/plain` で返す。次に読む位置を `X-Log-Offset`、ファイルの大きさを `X-Log-Size` で返す
+  - 文字の途中では切らないので、`offset` は常に UTF-8 の文字の境目になる
+  - `stream-json` の行は整形せずにそのまま返す
+  - 実行 ID とタスク ID は英数字と `. _ -` だけを受け付ける（`..` は不可）。記録にある試行だけを読む。組み立てたパスが `.kantoku/runs` の外を指していないことも確かめる
+- ログの追従: `?follow=1` なら SSE を返す
+  - 追記分を `event: log`（`data: { text, offset }`、`id` は次に読む位置）で流す
+  - 試行が終わったら（または実行が `running` でなくなったら）、最後まで送ってから `event: end` を送って閉じる
+  - 再接続のときは `Last-Event-ID` の位置から続ける
+  - ファイルの変化は `fs.watch`（ディレクトリを監視）と、短い間隔（既定 500ms）の読み直しの両方で待つ
 
 ### 開発環境の決めごと
 
