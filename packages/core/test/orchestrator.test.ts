@@ -404,7 +404,12 @@ describe("prepareRun と executeRun", () => {
   });
 
   test("runTasks に解決済みのコミットを渡すと、それで動かす", async () => {
-    const first = await git(repo, ["rev-list", "--max-parents=0", "HEAD"]);
+    const first = await git(repo, ["rev-parse", "HEAD"]);
+    // HEAD を先へ進め、渡したコミットと HEAD が違う状態にする
+    await writeFile(path.join(repo, "later.txt"), "later");
+    await git(repo, ["add", "later.txt"]);
+    await git(repo, ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "later"]);
+    expect(await git(repo, ["rev-parse", "HEAD"])).not.toBe(first);
     const record = await runTasks(config([task("a", "echo a > a.txt")]), {
       taskFile: "k.yaml",
       runId: "run-given-base",
