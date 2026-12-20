@@ -172,6 +172,12 @@ describe("run", () => {
     expect(await exists(path.join(alpha, "unsaved.txt"))).toBe(true);
     expect(clean.stdout).toContain(`worktree を削除: .kantoku/worktrees/${runId}/beta`);
 
+    // 追跡していないファイルを表示しない設定でも、見落とさない
+    await git(repo, ["config", "status.showUntrackedFiles", "no"]);
+    const again = await cli(repo, "clean", runId);
+    expect(again.code).toBe(1);
+    expect(await exists(path.join(alpha, "unsaved.txt"))).toBe(true);
+
     const forced = await cli(repo, "clean", runId, "--force");
     expect(forced.code).toBe(0);
     expect(await exists(alpha)).toBe(false);

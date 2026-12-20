@@ -51,9 +51,12 @@ export async function addWorktree(repo: string, dir: string, branch: string, com
   await git(repo, ["worktree", "add", "-b", branch, "--", dir, commit]);
 }
 
-/** worktree にコミットしていない変更があるか */
+/**
+ * worktree にコミットしていない変更があるか。
+ * status.showUntrackedFiles=no の設定があっても、追跡していない新しいファイルを見落とさない
+ */
 export async function hasUncommittedChanges(worktree: string): Promise<boolean> {
-  return (await git(worktree, ["status", "--porcelain"])) !== "";
+  return (await git(worktree, ["status", "--porcelain", "--untracked-files=normal"])) !== "";
 }
 
 export async function removeWorktree(repo: string, dir: string): Promise<void> {
@@ -69,7 +72,7 @@ const COMMITTER = ["-c", "user.name=kantoku", "-c", "user.email=kantoku@users.no
 
 /** 未コミットの変更をすべてコミットする。コミットしたら true */
 export async function commitAll(worktree: string, message: string): Promise<boolean> {
-  const status = await git(worktree, ["status", "--porcelain"]);
+  const status = await git(worktree, ["status", "--porcelain", "--untracked-files=normal"]);
   if (!status) return false;
   await git(worktree, ["add", "-A"]);
   // エージェントの作業を記録するのが目的なので、リポジトリのフックは走らせない。

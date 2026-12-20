@@ -318,6 +318,16 @@ describe("runTasks", () => {
   });
 });
 
+test("追跡していないファイルを表示しない設定でも、エージェントが作った新しいファイルをコミットする", async () => {
+  await git(repo, ["config", "status.showUntrackedFiles", "no"]);
+  const record = await runTasks(config([task("a", "echo a > new.txt")]), {
+    taskFile: "k.yaml",
+    runId: "run-untracked",
+  });
+  expect(record.tasks[0]?.status).toBe("passed");
+  expect(await git(repo, ["show", "kantoku/run-untracked/a:new.txt"])).toBe("a");
+});
+
 describe("prepareRun と executeRun", () => {
   test("prepareRun は記録だけを作り、executeRun で動かす", async () => {
     const store = Store.forRepo(repo);
