@@ -254,6 +254,33 @@ describe("runTasks", () => {
     expect(record.tasks[0]?.attempts[0]).toHaveProperty("verifyExitCode", null);
   });
 
+  test("エージェントの後で締切を過ぎていたら、検証を起動せずに時間切れとして扱う", async () => {
+    const marker = path.join(shared, "verified");
+    // 結果の読み取りに時間がかかり、エージェントの終了後に締切を過ぎる場合
+    const slow = {
+      ...adapters,
+      command: {
+        ...adapters.command,
+        outcome: async (...args: Parameters<typeof adapters.command.outcome>) => {
+          await new Promise((r) => setTimeout(r, 800));
+          return adapters.command.outcome(...args);
+        },
+      },
+    };
+    const record = await runTasks(
+      config([task("late", "echo x > x.txt", { verify: `touch ${q(marker)}`, timeoutMinutes: 0.01 })]),
+      { taskFile: "kantoku.yaml", runId: "run-1", adapters: slow },
+    );
+    expect(record.tasks[0]).toMatchObject({ status: "failed", error: expect.stringMatching(/時間上限/) });
+    expect(record.tasks[0]?.attempts[0]).toHaveProperty("verifyExitCode", null);
+    await expect(readFile(marker)).rejects.toThrow(/ENOENT/);
+    const log = await readFile(
+      path.join(repo, ".kantoku", "runs", "run-1", "late", "attempt-1.verify.log"),
+      "utf8",
+    );
+    expect(log).toContain("検証コマンドを実行しませんでした");
+  });
+
   test("リポジトリのコミットフックが失敗しても、変更をコミットできる", async () => {
     const hook = path.join(repo, ".git", "hooks", "prepare-commit-msg");
     await writeFile(hook, "#!/bin/sh\nexit 1\n");

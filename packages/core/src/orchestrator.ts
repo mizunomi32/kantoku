@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { appendFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type AgentAdapter, adapters as defaultAdapters } from "./agents.ts";
 import type { AgentKind, RunConfig, TaskSpec } from "./config.ts";
@@ -12,7 +12,7 @@ import {
   repoRoot,
   resolveCommit,
 } from "./git.ts";
-import { runProcess } from "./process.ts";
+import { type ProcessResult, runProcess } from "./process.ts";
 import { type RunRecord, Store, type TaskStatus } from "./store.ts";
 
 export type OrchestratorEvent =
@@ -103,6 +103,22 @@ async function runPool<T>(
 }
 
 const now = () => new Date().toISOString();
+
+/** 締切を過ぎていて検証を起動しなかったときの結果。ログにも理由を残す */
+async function skippedVerify(logFile: string): Promise<ProcessResult> {
+  const message = "kantoku: 試行の時間上限を過ぎたため、検証コマンドを実行しませんでした\n";
+  await appendFile(logFile, message);
+  return {
+    exitCode: null,
+    signal: null,
+    timedOut: true,
+    aborted: false,
+    tail: message,
+    events: [],
+    headEvents: [],
+    durationMs: 0,
+  };
+}
 
 /** worktree の HEAD。worktree がなければ undefined */
 async function headCommit(worktree: string): Promise<string | undefined> {
@@ -284,10 +300,14 @@ class TaskRunner {
 
       store.updateTask(runId, task.id, { status: "verifying" });
       emit({ type: "task.verifying", taskId: task.id, attempt });
-      const verifyRes = await runProcess(
-        { command: task.verify, args: [], shell: true },
-        procOpts(`attempt-${attempt}.verify.log`),
-      );
+      // エージェントの後の git の操作などで締切を過ぎていたら、検証は起動せずに時間切れとして扱う
+      const verifyRes: ProcessResult =
+        Date.now() >= deadline
+          ? await skippedVerify(path.join(taskDir, `attempt-${attempt}.verify.log`))
+          : await runProcess(
+              { command: task.verify, args: [], shell: true },
+              procOpts(`attempt-${attempt}.verify.log`),
+            );
       store.updateAttempt(runId, task.id, attempt, {
         verifyExitCode:
           verifyRes.timedOut || verifyRes.aborted || verifyRes.logError ? null : verifyRes.exitCode,
