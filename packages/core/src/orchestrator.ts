@@ -198,7 +198,11 @@ async function runPool<T>(
       await worker(item);
     }
   });
-  await Promise.all(lanes);
+  // 1 つのレーンが失敗しても、ほかのレーンのエージェントが終わるまで待ってから失敗を返す。
+  // 待たずに返すと、動いているエージェントを呼び出し側が管理できなくなる
+  const results = await Promise.allSettled(lanes);
+  const failed = results.find((r) => r.status === "rejected");
+  if (failed) throw failed.reason;
 }
 
 const now = () => new Date().toISOString();

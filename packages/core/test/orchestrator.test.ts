@@ -341,6 +341,28 @@ describe("prepareRun と executeRun", () => {
   });
 });
 
+test("1 つのタスクの記録に失敗しても、ほかのタスクのエージェントが終わるまで待ってから失敗を返す", async () => {
+  const marker = path.join(shared, "slow-done");
+  class FailingStore extends Store {
+    override updateTask(...args: Parameters<Store["updateTask"]>): void {
+      if (args[1] === "bad" && args[2].status === "passed") throw new Error("disk full");
+      super.updateTask(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    const failure = runTasks(
+      config([task("bad", "echo x > x.txt"), task("slow", `sleep 0.5; touch ${q(marker)}; echo y > y.txt`)]),
+      { taskFile: "k.yaml", runId: "run-f", store },
+    );
+    await expect(failure).rejects.toThrow("disk full");
+    // 失敗を返した時点で、ほかのタスクのエージェントは終わっている
+    await expect(readFile(marker)).resolves.toBeDefined();
+  } finally {
+    store.close();
+  }
+});
+
 describe("共有の枠", () => {
   test("実行をまたいで、同時に動くエージェントの数を制限する", async () => {
     const agent = [

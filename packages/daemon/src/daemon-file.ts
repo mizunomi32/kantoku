@@ -1,4 +1,5 @@
-import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { kantokuDir, processAlive } from "@kantoku/core";
 
@@ -75,29 +76,31 @@ export async function writeDaemonFile(
 ): Promise<void> {
   const file = daemonFilePath(repo);
   await mkdir(path.dirname(file), { recursive: true });
-  for (let i = 0; i < 3; i++) {
-    try {
-      // wx: すでにあれば失敗する。2 つの daemon が同時に起動しても、作れるのは片方だけ
-      const handle = await open(file, "wx", 0o600);
+  // 中身を書き終えた一時ファイルを link で置く。link は同名のファイルがあれば必ず失敗し、
+  // 書きかけのファイルが見えることもないので、2 つの daemon が同時に起動しても置けるのは片方だけ
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+  try {
+    for (let i = 0; i < 3; i++) {
       try {
-        await handle.writeFile(`${JSON.stringify(info, null, 2)}\n`);
-      } finally {
-        await handle.close();
+        await link(tmp, file);
+        return;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       }
-      return;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      const existing = await readFile(file, "utf8").catch(() => undefined);
+      if (existing === undefined) continue;
+      const current = await readDaemonFile(repo);
+      if (current && isAlive(current.pid)) throw new DaemonAlreadyRunningError(current.pid);
+      // 消す直前に読み直し、別の daemon が置き直していないことを確かめる
+      if ((await readFile(file, "utf8").catch(() => undefined)) === existing) {
+        await unlink(file).catch(() => {});
+      }
     }
-    const existing = await readFile(file, "utf8").catch(() => undefined);
-    if (existing === undefined) continue;
-    const current = await readDaemonFile(repo);
-    if (current && isAlive(current.pid)) throw new DaemonAlreadyRunningError(current.pid);
-    // 消す直前に読み直し、別の daemon が作り直していないことを確かめる
-    if ((await readFile(file, "utf8").catch(() => undefined)) === existing) {
-      await unlink(file).catch(() => {});
-    }
+    throw new Error(`${file} を作れませんでした。別の daemon が同時に起動していないか確かめてください`);
+  } finally {
+    await unlink(tmp).catch(() => {});
   }
-  throw new Error(`${file} を作れませんでした。別の daemon が同時に起動していないか確かめてください`);
 }
 
 /** 自分が書いた daemon.json だけを消す */

@@ -3,7 +3,15 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createAdaptorServer } from "@hono/node-server";
 import { createApp } from "@kantoku/api";
-import { type AgentAdapter, type AgentKind, ensureExcluded, repoRoot, Store, VERSION } from "@kantoku/core";
+import {
+  type AgentAdapter,
+  type AgentKind,
+  ensureExcluded,
+  killAllProcesses,
+  repoRoot,
+  Store,
+  VERSION,
+} from "@kantoku/core";
 import {
   DaemonAlreadyRunningError,
   type DaemonInfo,
@@ -127,10 +135,14 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     let stopping: Promise<void> | undefined;
     const stop = () => {
       stopping ??= (async () => {
-        await manager.shutdown();
-        await closeServer(httpServer);
-        store.close();
-        await removeDaemonFile(repo, info.pid);
+        // 実行の停止に失敗しても、サーバー・DB・daemon.json の後片付けは必ず行う
+        try {
+          await manager.shutdown();
+        } finally {
+          await closeServer(httpServer);
+          store.close();
+          await removeDaemonFile(repo, info.pid);
+        }
       })();
       return stopping;
     };
@@ -144,14 +156,28 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   }
 }
 
-/** SIGTERM / SIGINT で daemon を止める。解除する関数を返す */
+/**
+ * SIGTERM / SIGINT で daemon を止める。止め終わったら onStopped を呼ぶ (停止に失敗したときは error 付き)。
+ * 止めている間にもう一度シグナルが来たら、エージェントのプロセスを SIGKILL で止め、forced: true で呼ぶ。
+ * 解除する関数を返す
+ */
 export function stopOnSignals(
   daemon: Daemon,
-  onStopped: (signal: NodeJS.Signals) => void,
+  onStopped: (signal: NodeJS.Signals, result: { forced: boolean; error?: unknown }) => void,
   signals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"],
 ): () => void {
+  let stopping = false;
   const handler = (signal: NodeJS.Signals) => {
-    void daemon.stop().then(() => onStopped(signal));
+    if (stopping) {
+      killAllProcesses("SIGKILL");
+      onStopped(signal, { forced: true });
+      return;
+    }
+    stopping = true;
+    daemon.stop().then(
+      () => onStopped(signal, { forced: false }),
+      (error: unknown) => onStopped(signal, { forced: false, error }),
+    );
   };
   for (const s of signals) process.on(s, handler);
   return () => {

@@ -102,10 +102,15 @@ export class RunManager {
       ...(this.opts.killGraceMs !== undefined ? { killGraceMs: this.opts.killGraceMs } : {}),
     })
       .catch((e: unknown) => {
-        // 記録が running のまま残らないように閉じる
+        // 残りのタスクを始めないように止め、記録が running のまま残らないように閉じる
+        controller.abort();
         this.opts.onError?.(runId, e);
-        if (store.closeRun(runId, now())) {
-          this.opts.onEvent?.({ type: "run.finished", runId, status: "interrupted", at: now() });
+        try {
+          if (store.closeRun(runId, now())) {
+            this.opts.onEvent?.({ type: "run.finished", runId, status: "interrupted", at: now() });
+          }
+        } catch (closeError) {
+          this.opts.onError?.(runId, closeError);
         }
         return undefined;
       })

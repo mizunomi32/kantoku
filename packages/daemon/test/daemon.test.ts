@@ -2,7 +2,12 @@ import { stat, writeFile } from "node:fs/promises";
 import { Store } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { type Daemon, startDaemon, stopOnSignals } from "../src/daemon.ts";
-import { DaemonAlreadyRunningError, daemonFilePath, readDaemonFile } from "../src/daemon-file.ts";
+import {
+  DaemonAlreadyRunningError,
+  daemonFilePath,
+  readDaemonFile,
+  writeDaemonFile,
+} from "../src/daemon-file.ts";
 import { config, deadPid, initRepo, task } from "./helpers.ts";
 
 let repo: string;
@@ -20,7 +25,7 @@ beforeEach(async () => {
   logs.length = 0;
 });
 afterEach(async () => {
-  await Promise.all(daemons.splice(0).map((d) => d.stop()));
+  await Promise.allSettled(daemons.splice(0).map((d) => d.stop()));
 });
 
 describe("startDaemon", () => {
@@ -113,15 +118,57 @@ describe("startDaemon", () => {
 
   test("SIGTERM で止まる", async () => {
     const d = await start();
-    const stopped = new Promise<NodeJS.Signals>((resolve) => {
-      const off = stopOnSignals(d, (signal) => {
+    const stopped = new Promise<[NodeJS.Signals, { forced: boolean }]>((resolve) => {
+      const off = stopOnSignals(d, (signal, result) => {
         off();
-        resolve(signal);
+        resolve([signal, result]);
       });
     });
     process.emit("SIGTERM", "SIGTERM");
-    expect(await stopped).toBe("SIGTERM");
+    expect(await stopped).toEqual(["SIGTERM", { forced: false }]);
     expect(await readDaemonFile(repo)).toBeUndefined();
+  });
+
+  test("止めている間にもう一度シグナルが来たら、強制的に止める", async () => {
+    const d = await start();
+    let release = () => {};
+    d.manager.shutdown = () => new Promise<void>((r) => (release = r));
+    const results: { forced: boolean }[] = [];
+    const off = stopOnSignals(d, (_s, result) => results.push(result));
+    try {
+      process.emit("SIGINT", "SIGINT");
+      process.emit("SIGINT", "SIGINT");
+      expect(results).toEqual([{ forced: true }]);
+    } finally {
+      off();
+      release();
+    }
+  });
+
+  test("実行の停止に失敗しても、サーバーを閉じて daemon.json を消す", async () => {
+    const d = await start();
+    d.manager.shutdown = () => Promise.reject(new Error("stuck"));
+    await expect(d.stop()).rejects.toThrow("stuck");
+    expect(await readDaemonFile(repo)).toBeUndefined();
+    await expect(fetch(`${d.url}/api/health`)).rejects.toThrow();
+  });
+
+  test("同時に書こうとしても、daemon.json を置けるのは 1 つだけ", async () => {
+    const infos = Array.from({ length: 8 }, (_, i) => ({
+      pid: 1000 + i,
+      host: "127.0.0.1",
+      port: 1,
+      token: "t",
+      startedAt: "",
+      version: "0",
+    }));
+    const results = await Promise.allSettled(infos.map((info) => writeDaemonFile(repo, info, () => true)));
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const winner = infos[results.findIndex((r) => r.status === "fulfilled")];
+    expect(await readDaemonFile(repo)).toEqual(winner);
+    for (const r of results) {
+      if (r.status === "rejected") expect(r.reason).toBeInstanceOf(DaemonAlreadyRunningError);
+    }
   });
 
   test("maxAgents は 1 以上の整数", async () => {
