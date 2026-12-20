@@ -53,10 +53,17 @@ export async function addWorktree(repo: string, dir: string, branch: string, com
 
 /**
  * worktree にコミットしていない変更があるか。
- * status.showUntrackedFiles=no の設定があっても、追跡していない新しいファイルを見落とさない
+ * status.showUntrackedFiles=no や submodule を隠す設定があっても、追跡していない新しいファイルや
+ * submodule の中の変更を見落とさない
  */
 export async function hasUncommittedChanges(worktree: string): Promise<boolean> {
-  return (await git(worktree, ["status", "--porcelain", "--untracked-files=normal"])) !== "";
+  const status = await git(worktree, [
+    "status",
+    "--porcelain",
+    "--untracked-files=normal",
+    "--ignore-submodules=none",
+  ]);
+  return status !== "";
 }
 
 export async function removeWorktree(repo: string, dir: string): Promise<void> {

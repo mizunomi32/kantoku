@@ -9,6 +9,7 @@ import {
   ensureExcluded,
   GitError,
   git,
+  hasUncommittedChanges,
   removeWorktree,
   repoRoot,
   resolveCommit,
@@ -27,6 +28,24 @@ const exists = (p: string) =>
   );
 
 describe("git", () => {
+  test("hasUncommittedChanges は、表示を絞る設定があっても未追跡ファイルと submodule の変更を見つける", async () => {
+    expect(await hasUncommittedChanges(repo)).toBe(false);
+    await git(repo, ["config", "status.showUntrackedFiles", "no"]);
+    await writeFile(path.join(repo, "new.txt"), "x");
+    expect(await hasUncommittedChanges(repo)).toBe(true);
+    await git(repo, ["clean", "-fdq"]);
+
+    // submodule の中の変更を隠す設定
+    const sub = await initRepo();
+    await git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub"]);
+    await git(repo, ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "add sub"]);
+    await git(repo, ["config", "diff.ignoreSubmodules", "all"]);
+    expect(await hasUncommittedChanges(repo)).toBe(false);
+    await writeFile(path.join(repo, "sub", "README.md"), "changed inside the submodule");
+    expect(await git(repo, ["status", "--porcelain"])).toBe("");
+    expect(await hasUncommittedChanges(repo)).toBe(true);
+  });
+
   test("リポジトリの最上位とコミットを解決する", async () => {
     expect(await repoRoot(repo)).toBe(repo);
     expect(await resolveCommit(repo, "HEAD")).toMatch(/^[0-9a-f]{40}$/);

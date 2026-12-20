@@ -99,7 +99,13 @@ export interface ExecuteOptions {
   store: Store;
   /** abort すると、実行中のエージェントを止め、残りのタスクを interrupted にする */
   signal?: AbortSignal;
+  /**
+   * イベントを受け取る。通知は観察のためのもので、ここで例外が出ても実行には影響させない
+   * (onEventError に渡して続ける)
+   */
   onEvent?: (event: OrchestratorEvent) => void;
+  /** onEvent が例外を出したときに呼ばれる */
+  onEventError?: (error: unknown, event: OrchestratorEvent) => void;
   /** 実行をまたいで共有する枠。指定すると config.concurrency に加えてこれでも制限する */
   slots?: Slots;
   /** テスト用にアダプターを差し替える */
@@ -303,7 +309,18 @@ export async function executeRun(prepared: PreparedRun, opts: ExecuteOptions): P
   const { store } = opts;
   const adapters = opts.adapters ?? defaultAdapters;
   const onEvent = opts.onEvent ?? (() => {});
-  const emit = (data: OrchestratorEventData) => onEvent({ ...data, runId, at: now() });
+  const emit = (data: OrchestratorEventData) => {
+    const event: OrchestratorEvent = { ...data, runId, at: now() };
+    try {
+      onEvent(event);
+    } catch (e) {
+      try {
+        opts.onEventError?.(e, event);
+      } catch {
+        // 報告先でも失敗した。実行は続ける
+      }
+    }
+  };
 
   checkPrepared(prepared, store);
   const runner = new TaskRunner({ repo, runId, baseCommit, store, adapters, emit, opts });
@@ -332,12 +349,13 @@ export async function executeRun(prepared: PreparedRun, opts: ExecuteOptions): P
 /** 記録を作って、そのまま実行する */
 export async function runTasks(config: RunConfig, opts: RunOptions): Promise<RunRecord> {
   let store = opts.store;
-  let baseCommit: string | undefined;
+  // 呼び出し側が解決済みのコミットを渡したら、それを優先する (prepareRun と同じ)
+  let baseCommit = opts.baseCommit;
   if (!store) {
     // ベースが間違っているときに .kantoku/ を作らないよう、DB を開く前に確かめる。
     // 確かめたコミットをそのまま使い、その間に参照が動いても別のコミットで動かさない
     const repo = await repoRoot(config.repo);
-    baseCommit = await resolveCommit(repo, config.base);
+    baseCommit ??= await resolveCommit(repo, config.base);
     store = Store.forRepo(repo);
   }
   try {

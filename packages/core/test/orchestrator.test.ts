@@ -403,6 +403,16 @@ describe("prepareRun と executeRun", () => {
     }
   });
 
+  test("runTasks に解決済みのコミットを渡すと、それで動かす", async () => {
+    const first = await git(repo, ["rev-list", "--max-parents=0", "HEAD"]);
+    const record = await runTasks(config([task("a", "echo a > a.txt")]), {
+      taskFile: "k.yaml",
+      runId: "run-given-base",
+      baseCommit: first,
+    });
+    expect(record.baseCommit).toBe(first);
+  });
+
   test("prepareRun に解決済みのコミットを渡すと、ベースを解決し直さない", async () => {
     const store = Store.forRepo(repo);
     try {
@@ -443,7 +453,7 @@ describe("prepareRun と executeRun", () => {
     }
   });
 
-  test("run.started の通知で例外が出ても、実行を running のまま残さない", async () => {
+  test("通知で例外が出ても、実行には影響させず onEventError に渡す", async () => {
     const store = Store.forRepo(repo);
     try {
       const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
@@ -451,12 +461,17 @@ describe("prepareRun と executeRun", () => {
         runId: "run-throw",
         store,
       });
-      const onEvent = (e: { type: string }) => {
-        if (e.type === "run.started") throw new Error("listener failed");
-      };
-      await expect(executeRun(prepared, { store, onEvent })).rejects.toThrow("listener failed");
-      expect(store.getRun("run-throw")).toMatchObject({ status: "interrupted" });
-      expect(store.getRun("run-throw")?.tasks[0]?.status).toBe("interrupted");
+      const failed: string[] = [];
+      const record = await executeRun(prepared, {
+        store,
+        onEvent: (e) => {
+          if (e.type === "run.started" || e.type === "run.finished") throw new Error("listener failed");
+        },
+        onEventError: (err, e) => failed.push(`${e.type}: ${(err as Error).message}`),
+      });
+      expect(record.status).toBe("completed");
+      expect(store.getRun("run-throw")?.status).toBe("completed");
+      expect(failed).toEqual(["run.started: listener failed", "run.finished: listener failed"]);
     } finally {
       store.close();
     }
