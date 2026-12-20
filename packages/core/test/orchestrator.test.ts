@@ -76,6 +76,16 @@ describe("buildPrompt", () => {
     const prompt = buildPrompt(t, { command: "npm test", output: "\nFAIL test/a.test.ts\n" });
     expect(prompt).toContain("検証コマンド `npm test` が失敗しました");
     expect(prompt).toContain("```\nFAIL test/a.test.ts\n```");
+    expect(prompt).not.toContain("不合格にした理由");
+  });
+
+  test("終了コードだけでは分からない不合格の理由も添える", () => {
+    const prompt = buildPrompt(t, {
+      command: "npm test",
+      output: "ok\n",
+      reason: "子プロセスが残っていました",
+    });
+    expect(prompt).toContain("不合格にした理由: 子プロセスが残っていました");
   });
 });
 
@@ -149,17 +159,22 @@ describe("runTasks", () => {
 
   test("検証コマンドが子を残して成功で終わったら、子を止めて不合格にする", async () => {
     const marker = path.join(shared, "verify-done");
+    const agent = `echo x > x.txt; printf "%s" "$KANTOKU_PROMPT" > ${q(shared)}/stray-prompt-$KANTOKU_ATTEMPT.txt`;
     const { record } = await run(
       config([
-        task("stray", "echo x > x.txt", {
+        task("stray", agent, {
           verify: `(sleep 1; touch ${q(marker)}) >/dev/null 2>&1 & exit 0`,
+          retries: 1,
         }),
       ]),
     );
     const t = record.tasks[0];
     expect(t?.status).toBe("failed");
     expect(t?.error).toContain("子プロセスが残っていた");
-    expect(t?.attempts[0]).toHaveProperty("verifyExitCode", 0);
+    expect(t?.attempts.map((a) => a.verifyExitCode)).toEqual([0, 0]);
+    // 再試行のエージェントには、終了コード 0 なのに不合格にした理由を伝える
+    const second = await readFile(path.join(shared, "stray-prompt-2.txt"), "utf8");
+    expect(second).toContain("不合格にした理由: 検証コマンドが終わったあとも子プロセスが残っていた");
     // 止めた子は、あとから worktree の外にも書き込まない
     await new Promise((r) => setTimeout(r, 1500));
     expect(existsSync(marker)).toBe(false);

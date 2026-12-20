@@ -160,6 +160,8 @@ export const WORKER_NOTE = [
 export interface VerifyFeedback {
   command: string;
   output: string;
+  /** 不合格にした理由。終了コードだけでは分からないとき (子が残っていたなど) にエージェントへ伝える */
+  reason?: string;
 }
 
 /** エージェントに渡すプロンプトを作る。再試行のときは検証の失敗内容を添える */
@@ -170,6 +172,7 @@ export function buildPrompt(task: TaskSpec, feedback?: VerifyFeedback): string {
       "",
       "[前回の試行の結果]",
       `検証コマンド \`${feedback.command}\` が失敗しました。出力の末尾は次のとおりです。原因を調べて修正してください。`,
+      ...(feedback.reason ? [`不合格にした理由: ${feedback.reason}`] : []),
       "```",
       feedback.output.trim(),
       "```",
@@ -593,7 +596,12 @@ class TaskRunner {
           ? "検証コマンドが終わったあとも子プロセスが残っていたため止めました。検証が最後まで行われていません"
           : `検証コマンドが終了コード ${verifyRes.exitCode} で失敗しました`;
       last = { status: "failed", diff, error: reason };
-      feedback = { command: task.verify, output: verifyRes.tail.slice(-4000) };
+      feedback = {
+        command: task.verify,
+        output: verifyRes.tail.slice(-4000),
+        // 終了コード 0 なのに不合格にした理由は、出力からは読み取れないので添える
+        ...(verifyRes.strayKilled && verifyRes.exitCode === 0 ? { reason } : {}),
+      };
       if (attempt <= task.retries) emit({ type: "task.retry", taskId: task.id, attempt, reason });
     }
     return last;
