@@ -6,6 +6,7 @@ export default defineConfig({
     // ワークスペース内のパッケージはビルドせずに src を直接読む
     alias: {
       "@kantoku/core": fileURLToPath(new URL("./packages/core/src/index.ts", import.meta.url)),
+      "@kantoku/api": fileURLToPath(new URL("./packages/api/src/index.ts", import.meta.url)),
     },
   },
   test: {

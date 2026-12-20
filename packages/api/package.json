@@ -1,0 +1,24 @@
+{
+  "name": "@kantoku/api",
+  "version": "0.1.0",
+  "description": "kantoku の HTTP API（Hono）",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=26"
+  },
+  "dependencies": {
+    "@kantoku/core": "workspace:*",
+    "hono": "^5.0.3"
+  }
+}

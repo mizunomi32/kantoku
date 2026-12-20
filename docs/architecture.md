@@ -166,6 +166,15 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - DB は WAL モードで `busy_timeout` を 5 秒にしている。別のプロセスが書き込んでいる間も読め、書き込みはロックが外れるまで待つ
 - 試行のログは `.kantoku/runs/<runId>/<taskId>/attempt-N.agent.log` と `attempt-N.verify.log`。パスは `attemptLogPath` で得る
 
+### API（フェーズ 1）
+
+`packages/api` の `createApp(deps)` が Hono のアプリを返す。サーバーの起動は daemon が行い、api は daemon の実装ではなく `ApiDeps`（トークン、実行の記録を読む `store`、daemon の情報）だけに依存する。
+
+- 認証: `/api/health` を含め、すべての `/api/*` で `Authorization: Bearer <token>` を確かめる。トークンはハッシュをとってから `timingSafeEqual` で比べる。`/api/health` も認証するのは、リポジトリのパスや pid を他のユーザーに見せないため。CLI は `.kantoku/daemon.json` からトークンを読めるので困らない
+- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `not_found`（404）、`internal_error`（500）
+- `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
+- `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
+
 ### 開発環境の決めごと
 
 - ソースの import は `.ts` 拡張子で書く。Node 26 はそのまま実行でき、ビルド時は tsc が `.js` に書き換える（`rewriteRelativeImportExtensions`）。Node の型除去で実行できない構文（`enum`、コンストラクター引数でのプロパティ宣言など）は `erasableSyntaxOnly` で禁止している
