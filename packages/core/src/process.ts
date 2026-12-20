@@ -52,7 +52,7 @@ export interface ProcessResult {
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** 1 行として扱う最大の長さ。これを超えた行は JSON として読まずに捨てる (ログには残る) */
-const MAX_LINE_CHARS = 1024 * 1024;
+export const MAX_LINE_CHARS = 1024 * 1024;
 
 /** 先頭から保持するイベントの数。セッション ID などは最初のイベントに入っている */
 const HEAD_EVENTS = 20;
@@ -97,7 +97,8 @@ class LineSplitter {
     let from = 0;
     for (let nl = s.indexOf("\n"); nl !== -1; nl = s.indexOf("\n", from)) {
       const piece = s.slice(from, nl);
-      if (!this.overflow) this.onLine(this.buf + piece);
+      // チャンクをまたいで上限を超えた行も、改行が届いた時点で長さを確かめて捨てる
+      if (!this.overflow && this.buf.length + piece.length <= MAX_LINE_CHARS) this.onLine(this.buf + piece);
       this.buf = "";
       this.overflow = false;
       from = nl + 1;

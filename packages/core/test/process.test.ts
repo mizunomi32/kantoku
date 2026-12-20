@@ -2,7 +2,13 @@ import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
-import { killAllProcesses, MAX_TIMEOUT_MS, runProcess, type SpawnSpec } from "../src/process.ts";
+import {
+  killAllProcesses,
+  MAX_LINE_CHARS,
+  MAX_TIMEOUT_MS,
+  runProcess,
+  type SpawnSpec,
+} from "../src/process.ts";
 import { tempDir } from "./helpers.ts";
 
 let dir: string;
@@ -144,6 +150,19 @@ describe("runProcess", () => {
     expect(Date.now() - started).toBeLessThan(5000);
     expect(res.events).toEqual([{ ok: 1 }]);
     expect((await readFile(path.join(dir, "out.log"))).length).toBe(65536 * 64 + 10);
+  });
+
+  test("チャンクをまたぐ行は、上限以内なら読み、超えたら捨てる", async () => {
+    // 上限ちょうどの JSON 行と、上限を 1 文字超える JSON 行を、改行の手前で分けて書く
+    const script = `const max = ${MAX_LINE_CHARS};
+      const line = (n) => '{"p":"' + 'x'.repeat(n - 8) + '"}';
+      const ok = line(max), big = line(max + 1);
+      const parts = [ok.slice(0, max - 10), ok.slice(max - 10) + '\\n' + big.slice(0, max - 10), big.slice(max - 10) + '\\n{"last":1}\\n'];
+      let i = 0; const tick = () => { if (i < parts.length) { process.stdout.write(parts[i++]); setTimeout(tick, 5); } }; tick();`;
+    const res = await runProcess({ command: process.execPath, args: ["-e", script], shell: false }, opts());
+    expect(res.events).toHaveLength(2);
+    expect((res.events[0] as { p: string }).p).toHaveLength(MAX_LINE_CHARS - 8);
+    expect(res.events[1]).toEqual({ last: 1 });
   });
 
   test("setTimeout に渡せない時間上限は拒否する", async () => {
