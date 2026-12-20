@@ -307,6 +307,11 @@ function ioFailure(res: ProcessResult): string | undefined {
 /** 準備済みの実行が、渡された保存先にまだ動かしていない状態で記録されているか確かめる */
 function checkPrepared(prepared: PreparedRun, store: Store): void {
   const record = store.getRun(prepared.runId);
+  // ほかの呼び出しがすでに動かし始めた実行は、タスクが pending でなくなっていても「すでに動いている」として断る
+  // (記録の食い違いとして断ると、呼び出し側が開始の失敗と取り違えて、動いている実行を閉じかねない)
+  if (record?.claimedAt !== undefined && record.repo === prepared.repo) {
+    throw new RunAlreadyStartedError(prepared.runId);
+  }
   const ids = prepared.config.tasks.map((t) => t.id);
   const ok =
     record !== undefined &&

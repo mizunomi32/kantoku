@@ -265,6 +265,26 @@ describe("runProcess", () => {
     },
   );
 
+  test.skipIf(!hasSetsid)("書き込み待ちの間にログを書けなくなっても、出力を待ち続けずに返す", async () => {
+    const pidFile = path.join(dir, "full.pid");
+    const started = Date.now();
+    // 出力を持ったまま残る子を作ってから、大きな出力でログの書き込み待ちにし、/dev/full への書き込みで失敗させる
+    const res = await runProcess(sh(`${escapedChild(pidFile)}; head -c 1000000 /dev/zero; exit 0`), {
+      ...opts({ closeGraceMs: 300 }),
+      logFile: "/dev/full",
+    });
+    try {
+      expect(res.logError).toBeDefined();
+      expect(Date.now() - started).toBeLessThan(5000);
+    } finally {
+      try {
+        process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+      } catch {
+        // 起動する前に止めた
+      }
+    }
+  });
+
   test("onSpawn が Error 以外を投げても、プロセスを止めて失敗を返す", async () => {
     const res = await runProcess(
       sh("sleep 5; echo late"),

@@ -271,6 +271,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       if (logError) return;
       logError = err.message;
       killGroup(child, "SIGKILL");
+      // drain はもう来ない。読み込みを再開し、出力を待つ側が書き込み待ちとして待ち続けないようにする
+      draining = false;
       for (const s of streams) s.resume();
       done();
     });

@@ -73,6 +73,8 @@ export interface RunRecord {
   endedAt?: string;
   /** 実行しているプロセスの ID。recoverInterrupted が、動いていない実行を見分けるのに使う */
   pid?: number;
+  /** executeRun が動かし始めた時刻 (Store.claimRun)。まだ誰も動かしていなければ無い */
+  claimedAt?: string;
   tasks: TaskRecord[];
 }
 
@@ -504,6 +506,7 @@ export class Store {
       startedAt: str(run.started_at) as string,
       endedAt: str(run.ended_at),
       pid: num(run.pid),
+      claimedAt: str(run.claimed_at),
       tasks,
     });
   }

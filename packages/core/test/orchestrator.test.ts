@@ -410,6 +410,8 @@ describe("prepareRun と executeRun", () => {
       // 写しを渡しても同じ
       await expect(executeRun({ ...prepared }, { store })).rejects.toThrow("すでに動かしています");
       expect((await first).status).toBe("completed");
+      // タスクが pending でなくなった後でも、記録の食い違いではなく「すでに動いている」として断る
+      await expect(executeRun(prepared, { store })).rejects.toBeInstanceOf(RunAlreadyStartedError);
     } finally {
       store.close();
     }
