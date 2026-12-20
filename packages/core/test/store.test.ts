@@ -324,6 +324,29 @@ describe("Store", () => {
       ).toEqual([]);
     });
 
+    test("getRun は、読んでいる途中にほかの接続が書き込んでも、ある時点の記録を返す", async () => {
+      const file = path.join(await tempDir("snapshot"), "kantoku.db");
+      const writer = open(file);
+      seed(writer, "r", "2026-12-20T10:00:00.000Z", 111);
+      // runs の行を読んだ直後に、ほかの接続が開始権を取ってタスクを進める
+      class Interleaved extends Store {
+        protected override afterRunRowRead(): void {
+          if (!writer.claimRun("r", endedAt)) return;
+          writer.updateTask("r", "a-task", { status: "running" });
+        }
+      }
+      const reader = new Interleaved(file);
+      stores.push(reader);
+      const before = reader.getRun("r");
+      // 読み取りは開始前の状態でそろっている (claimedAt なし・タスクは pending)
+      expect(before?.claimedAt).toBeUndefined();
+      expect(before?.tasks.map((t) => t.status)).toEqual(["pending", "pending"]);
+      // 書き込みは済んでいて、次に読めば開始後の状態でそろう
+      const after = reader.getRun("r");
+      expect(after?.claimedAt).toBe(endedAt);
+      expect(after?.tasks.find((t) => t.id === "a-task")?.status).toBe("running");
+    });
+
     test("claimRun は、running の実行に 1 度だけ成功する", () => {
       const store = open();
       seed(store, "r", "2026-12-20T10:00:00.000Z", 111);

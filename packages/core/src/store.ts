@@ -461,9 +461,13 @@ export class Store {
     }
   }
 
+  /** getRun が runs の行を読んだ直後に呼ばれる。テストで、読み取りの途中に別の書き込みを差し込むために使う */
+  protected afterRunRowRead(): void {}
+
   private readRun(runId: string): RunRecord | undefined {
     const run = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(runId) as Row | undefined;
     if (!run) return undefined;
+    this.afterRunRowRead();
     const attempts = this.db
       .prepare("SELECT * FROM attempts WHERE run_id = ? ORDER BY task_id, attempt")
       .all(runId) as Row[];
