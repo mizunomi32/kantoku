@@ -69,6 +69,8 @@ export interface RunRecord {
   status: RunStatus;
   startedAt: string;
   endedAt?: string;
+  /** 実行しているプロセスの ID。recoverInterrupted が、動いていない実行を見分けるのに使う */
+  pid?: number;
   tasks: TaskRecord[];
 }
 
@@ -133,7 +135,20 @@ const MIGRATIONS: string[] = [
   ALTER TABLE attempts ADD COLUMN verify_ran INTEGER NOT NULL DEFAULT 0;
   UPDATE attempts SET verify_ran = 1 WHERE verify_exit_code IS NOT NULL;
   `,
+  `
+  ALTER TABLE runs ADD COLUMN pid INTEGER;
+  `,
 ];
+
+/** プロセスが動いているか。権限がなくて確かめられないものは、動いているとみなす */
+export function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
 
 type Row = Record<string, SQLInputValue>;
 
@@ -195,8 +210,8 @@ export class Store {
     this.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at)
-           VALUES (:id, :repo, :baseRef, :baseCommit, :taskFile, :concurrency, :status, :startedAt)`,
+          `INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at, pid)
+           VALUES (:id, :repo, :baseRef, :baseCommit, :taskFile, :concurrency, :status, :startedAt, :pid)`,
         )
         .run({
           id: run.id,
@@ -207,6 +222,7 @@ export class Store {
           concurrency: run.concurrency,
           status: run.status,
           startedAt: run.startedAt,
+          pid: run.pid ?? null,
         });
       const insertTask = this.db.prepare(
         `INSERT INTO tasks (run_id, id, position, agent, status, branch, worktree)
@@ -232,6 +248,40 @@ export class Store {
       status,
       endedAt,
     });
+  }
+
+  /**
+   * 途中で止まった実行を片付ける。状態が running のままで、そのプロセスがもう動いていない実行を
+   * interrupted にし、終わっていないタスクと試行も閉じる。片付けた実行の ID を返す。
+   * daemon の起動時に呼ぶ。同じマシンの別のプロセス (kantoku run --local など) が動かしている実行には触れない
+   */
+  recoverInterrupted(endedAt: string, isAlive: (pid: number) => boolean = processAlive): string[] {
+    const running = this.db.prepare("SELECT id, pid FROM runs WHERE status = 'running'").all() as Row[];
+    const stale = running
+      .filter((r) => {
+        const pid = num(r.pid);
+        return pid === undefined || !isAlive(pid);
+      })
+      .map((r) => str(r.id) as string);
+    if (!stale.length) return [];
+    const unfinished = ["pending", "running", "verifying"].map((s) => `'${s}'`).join(", ");
+    this.transaction(() => {
+      const closeAttempts = this.db.prepare(
+        "UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL",
+      );
+      const closeTasks = this.db.prepare(
+        `UPDATE tasks SET status = 'interrupted' WHERE run_id = :runId AND status IN (${unfinished})`,
+      );
+      const closeRun = this.db.prepare(
+        "UPDATE runs SET status = 'interrupted', ended_at = :endedAt WHERE id = :runId AND status = 'running'",
+      );
+      for (const runId of stale) {
+        closeAttempts.run({ runId, endedAt });
+        closeTasks.run({ runId });
+        closeRun.run({ runId, endedAt });
+      }
+    });
+    return stale;
   }
 
   updateTask(
@@ -371,6 +421,7 @@ export class Store {
       status: str(run.status) as RunStatus,
       startedAt: str(run.started_at) as string,
       endedAt: str(run.ended_at),
+      pid: num(run.pid),
       tasks,
     });
   }

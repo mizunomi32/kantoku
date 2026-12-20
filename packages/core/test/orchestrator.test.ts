@@ -5,10 +5,15 @@ import { adapters } from "../src/agents.ts";
 import type { AgentSettings, RunConfig, TaskSpec } from "../src/config.ts";
 import { git } from "../src/git.ts";
 import {
+  attemptLogPath,
   buildPrompt,
+  createSlots,
+  executeRun,
   newRunId,
   type OrchestratorEvent,
+  prepareRun,
   runTasks,
+  type Slots,
   WORKER_NOTE,
   worktreePath,
 } from "../src/orchestrator.ts";
@@ -44,7 +49,7 @@ function config(tasks: TaskSpec[], concurrency = 2): RunConfig {
   return { repo, base: "HEAD", concurrency, tasks };
 }
 
-async function run(cfg: RunConfig, extra: { signal?: AbortSignal } = {}) {
+async function run(cfg: RunConfig, extra: { signal?: AbortSignal; slots?: Slots } = {}) {
   const events: OrchestratorEvent[] = [];
   const record = await runTasks(cfg, {
     taskFile: path.join(repo, "kantoku.yaml"),
@@ -98,9 +103,14 @@ describe("runTasks", () => {
     // 元のリポジトリの作業ツリーは汚れない (.kantoku/ は exclude に入る)
     expect(await git(repo, ["status", "--porcelain"])).toBe("");
 
-    expect(events[0]).toEqual({ type: "run.started", runId: "run-1", taskCount: 2, concurrency: 2 });
-    expect(events.at(-1)).toEqual({ type: "run.finished", runId: "run-1", status: "completed" });
+    expect(events[0]).toMatchObject({ type: "run.started", runId: "run-1", taskCount: 2, concurrency: 2 });
+    expect(events.at(-1)).toMatchObject({ type: "run.finished", runId: "run-1", status: "completed" });
     expect(events.filter((e) => e.type === "task.verifying")).toHaveLength(1);
+    // どのイベントにも実行 ID と時刻が付く
+    for (const e of events) {
+      expect(e.runId).toBe("run-1");
+      expect(new Date(e.at).toISOString()).toBe(e.at);
+    }
 
     // 状態は SQLite にも残る
     const store = Store.forRepo(repo);
@@ -125,7 +135,7 @@ describe("runTasks", () => {
     const second = await readFile(path.join(shared, "prompt-2.txt"), "utf8");
     expect(second).toContain("value.txt is not good");
     expect(await readFile(path.join(shared, "prompt-1.txt"), "utf8")).not.toContain("前回の試行");
-    expect(events.filter((e) => e.type === "task.retry")).toEqual([
+    expect(events.filter((e) => e.type === "task.retry")).toMatchObject([
       {
         type: "task.retry",
         taskId: "retry",
@@ -201,7 +211,7 @@ describe("runTasks", () => {
     expect(record.status).toBe("interrupted");
     expect(record.tasks.map((t) => t.status)).toEqual(["interrupted", "interrupted", "interrupted"]);
     expect(record.tasks[2]?.attempts).toEqual([]);
-    expect(events.at(-1)).toEqual({ type: "run.finished", runId: "run-1", status: "interrupted" });
+    expect(events.at(-1)).toMatchObject({ type: "run.finished", runId: "run-1", status: "interrupted" });
   });
 
   test("エージェントを起動できなければ error", async () => {
@@ -291,5 +301,132 @@ describe("runTasks", () => {
 
   test("worktree は .kantoku/worktrees/<runId>/<taskId> に作る", () => {
     expect(worktreePath("/repo", "r", "t")).toBe(path.join("/repo", ".kantoku", "worktrees", "r", "t"));
+  });
+
+  test("試行のログは .kantoku/runs/<runId>/<taskId>/attempt-N.<kind>.log", async () => {
+    expect(attemptLogPath("/repo", "r", "t", 2, "verify")).toBe(
+      path.join("/repo", ".kantoku", "runs", "r", "t", "attempt-2.verify.log"),
+    );
+    await run(config([task("logged", "echo hello", { verify: "echo checked" })]));
+    expect(await readFile(attemptLogPath(repo, "run-1", "logged", 1, "agent"), "utf8")).toContain("hello");
+    expect(await readFile(attemptLogPath(repo, "run-1", "logged", 1, "verify"), "utf8")).toContain("checked");
+  });
+
+  test("ベースが見つからなければ、.kantoku/ を作らずに失敗する", async () => {
+    await expect(run({ ...config([task("a", "true")]), base: "no-such-ref" })).rejects.toThrow();
+    await expect(readFile(path.join(repo, ".kantoku", "kantoku.db"))).rejects.toThrow(/ENOENT/);
+  });
+});
+
+describe("prepareRun と executeRun", () => {
+  test("prepareRun は記録だけを作り、executeRun で動かす", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-p",
+        store,
+      });
+      expect(prepared.runId).toBe("run-p");
+      const before = store.getRun("run-p");
+      expect(before).toMatchObject({ status: "running", pid: process.pid });
+      expect(before?.tasks.map((t) => t.status)).toEqual(["pending"]);
+
+      const record = await executeRun(prepared, { store });
+      expect(record.status).toBe("completed");
+      expect(record.tasks[0]?.status).toBe("passed");
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe("共有の枠", () => {
+  test("実行をまたいで、同時に動くエージェントの数を制限する", async () => {
+    const agent = [
+      `echo start >> ${q(path.join(shared, "log"))}`,
+      "sleep 0.3",
+      `echo end >> ${q(path.join(shared, "log"))}`,
+      "echo done > done.txt",
+    ].join("; ");
+    const slots = createSlots(1);
+    const both = await Promise.all(
+      ["run-a", "run-b"].map((runId) =>
+        runTasks(config([task("t1", agent), task("t2", agent)], 2), {
+          taskFile: "kantoku.yaml",
+          runId,
+          slots,
+        }),
+      ),
+    );
+    expect(both.flatMap((r) => r.tasks.map((t) => t.status))).toEqual([
+      "passed",
+      "passed",
+      "passed",
+      "passed",
+    ]);
+
+    let running = 0;
+    let max = 0;
+    for (const line of (await readFile(path.join(shared, "log"), "utf8")).trim().split("\n")) {
+      running += line === "start" ? 1 : -1;
+      max = Math.max(max, running);
+    }
+    expect(max).toBe(1);
+    expect(slots.active).toBe(0);
+  });
+
+  test("枠を待っている間に中断されたタスクは、試行せずに interrupted にする", async () => {
+    const slots = createSlots(1);
+    const hold = await slots.acquire();
+    const ac = new AbortController();
+    const pending = run(config([task("waiting", "echo x > x.txt")]), { signal: ac.signal, slots });
+    setTimeout(() => ac.abort(), 200);
+    const { record } = await pending;
+    expect(record.tasks[0]).toMatchObject({ status: "interrupted", attempts: [] });
+    expect(slots.waiting).toBe(0);
+    hold?.();
+    expect(slots.active).toBe(0);
+  });
+});
+
+describe("createSlots", () => {
+  test("待った順に枠を渡し、二重に解放しても数は狂わない", async () => {
+    const slots = createSlots(1);
+    const order: string[] = [];
+    const first = await slots.acquire();
+    const second = slots.acquire().then((r) => {
+      order.push("second");
+      return r;
+    });
+    const third = slots.acquire().then((r) => {
+      order.push("third");
+      return r;
+    });
+    expect(slots.waiting).toBe(2);
+    first?.();
+    first?.();
+    (await second)?.();
+    (await third)?.();
+    expect(order).toEqual(["second", "third"]);
+    expect(slots.active).toBe(0);
+  });
+
+  test("中断されたら undefined を返し、待ち行列から外す", async () => {
+    const slots = createSlots(1);
+    const held = await slots.acquire();
+    const ac = new AbortController();
+    const waiting = slots.acquire(ac.signal);
+    ac.abort();
+    expect(await waiting).toBeUndefined();
+    expect(slots.waiting).toBe(0);
+    expect(await slots.acquire(ac.signal)).toBeUndefined();
+    held?.();
+    expect(slots.active).toBe(0);
+  });
+
+  test("枠の数は 1 以上の整数", () => {
+    expect(() => createSlots(0)).toThrow(RangeError);
+    expect(() => createSlots(1.5)).toThrow(RangeError);
   });
 });

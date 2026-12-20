@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
@@ -15,8 +17,9 @@ function open(file = ":memory:"): Store {
   return s;
 }
 
-function seed(store: Store, id = "run-1", startedAt = "2026-12-20T10:00:00.000Z") {
+function seed(store: Store, id = "run-1", startedAt = "2026-12-20T10:00:00.000Z", pid?: number) {
   store.createRun({
+    ...(pid !== undefined ? { pid } : {}),
     id,
     repo: "/repo",
     baseRef: "main",
@@ -199,9 +202,89 @@ describe("Store", () => {
     expect(second.getRun("run-1")?.tasks).toHaveLength(2);
 
     const raw = new DatabaseSync(file);
-    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
     expect(raw.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     raw.close();
+  });
+
+  test("実行しているプロセスの ID を記録する", () => {
+    const store = open();
+    seed(store, "run-1", undefined, 4321);
+    expect(store.getRun("run-1")?.pid).toBe(4321);
+  });
+
+  describe("recoverInterrupted", () => {
+    const endedAt = "2026-12-20T12:00:00.000Z";
+
+    test("プロセスがもう動いていない実行と、その終わっていないタスク・試行を interrupted にする", () => {
+      const store = open();
+      seed(store, "dead", "2026-12-20T10:00:00.000Z", 111);
+      store.updateTask("dead", "a-task", { status: "passed" });
+      store.updateTask("dead", "b-task", { status: "verifying" });
+      store.startAttempt("dead", "b-task", 1, "2026-12-20T10:01:00.000Z");
+      seed(store, "alive", "2026-12-20T10:00:00.000Z", 222);
+      seed(store, "no-pid");
+      seed(store, "done", "2026-12-20T09:00:00.000Z", 111);
+      store.finishRun("done", "completed", "2026-12-20T09:30:00.000Z");
+
+      expect(store.recoverInterrupted(endedAt, (pid) => pid === 222).sort()).toEqual(["dead", "no-pid"]);
+
+      const dead = store.getRun("dead");
+      expect(dead).toMatchObject({ status: "interrupted", endedAt });
+      expect(dead?.tasks.map((t) => [t.id, t.status])).toEqual([
+        ["b-task", "interrupted"],
+        ["a-task", "passed"],
+      ]);
+      expect(dead?.tasks[0]?.attempts[0]?.endedAt).toBe(endedAt);
+      expect(store.getRun("no-pid")?.status).toBe("interrupted");
+      // 動いているプロセスの実行と、終わった実行には触れない
+      expect(store.getRun("alive")).toMatchObject({ status: "running" });
+      expect(store.getRun("alive")?.endedAt).toBeUndefined();
+      expect(store.getRun("done")).toMatchObject({
+        status: "completed",
+        endedAt: "2026-12-20T09:30:00.000Z",
+      });
+      // 2 回目は何もしない
+      expect(store.recoverInterrupted(endedAt, () => false)).toEqual(["alive"]);
+      expect(store.recoverInterrupted(endedAt, () => false)).toEqual([]);
+    });
+
+    test("既定では、このプロセスの実行を動いているとみなす", () => {
+      const store = open();
+      seed(store, "mine", undefined, process.pid);
+      expect(store.recoverInterrupted(endedAt)).toEqual([]);
+    });
+  });
+
+  test("別の接続が書き込んでいる間も読め、書き込みはロックが外れるまで待つ", async () => {
+    const dir = await tempDir("store");
+    const file = path.join(dir, "kantoku.db");
+    const store = open(file);
+    seed(store);
+
+    // 別のプロセスが書き込みのロックを 500ms 持つ
+    const script = `
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec("BEGIN IMMEDIATE");
+      db.exec("UPDATE runs SET concurrency = 9");
+      process.stdout.write("locked\\n");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      db.exec("COMMIT");
+      db.close();
+    `;
+    const child = spawn(process.execPath, ["-e", script, file], { stdio: ["ignore", "pipe", "inherit"] });
+    await once(child.stdout, "data");
+
+    // 書き込み中でも、確定済みの内容を読める
+    expect(store.getRun("run-1")?.concurrency).toBe(2);
+    // 書き込みは busy_timeout の間待って、成功する
+    const started = Date.now();
+    store.updateTask("run-1", "a-task", { status: "running" });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+    expect(store.getRun("run-1")).toMatchObject({ concurrency: 9 });
+    const [code] = await once(child, "exit");
+    expect(code).toBe(0);
   });
 
   test("forRepo はリポジトリの .kantoku/kantoku.db を使う", async () => {

@@ -72,12 +72,18 @@ describe("formatRun", () => {
 });
 
 describe("formatEvent", () => {
+  const meta = { runId: "r", at: "2026-12-20T10:00:00.000Z" };
+
   test("進捗を 1 行で表す", () => {
-    expect(formatEvent({ type: "task.attempt", taskId: "a", attempt: 2, agent: "codex" })).toBe(
+    expect(formatEvent({ ...meta, type: "run.started", taskCount: 3, concurrency: 2 })).toBe(
+      "実行 r: 3 件のタスクを最大 2 並列で実行します",
+    );
+    expect(formatEvent({ ...meta, type: "task.attempt", taskId: "a", attempt: 2, agent: "codex" })).toBe(
       "[a] 試行 2 を開始（codex）",
     );
     expect(
       formatEvent({
+        ...meta,
         type: "task.finished",
         taskId: "a",
         status: "failed",
@@ -85,6 +91,6 @@ describe("formatEvent", () => {
         error: "検証コマンドが終了コード 1 で失敗しました",
       }),
     ).toBe("[a] 検証失敗（1 files +2 -3）: 検証コマンドが終了コード 1 で失敗しました");
-    expect(formatEvent({ type: "run.finished", runId: "r", status: "completed" })).toBeUndefined();
+    expect(formatEvent({ ...meta, type: "run.finished", status: "completed" })).toBeUndefined();
   });
 });

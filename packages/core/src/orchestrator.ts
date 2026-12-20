@@ -15,27 +15,108 @@ import {
 import { type ProcessResult, runProcess } from "./process.ts";
 import { type RunRecord, Store, type TaskStatus } from "./store.ts";
 
-export type OrchestratorEvent =
-  | { type: "run.started"; runId: string; taskCount: number; concurrency: number }
+/** イベントの中身。送るときに runId と時刻を付ける */
+export type OrchestratorEventData =
+  | { type: "run.started"; taskCount: number; concurrency: number }
   | { type: "task.attempt"; taskId: string; attempt: number; agent: AgentKind }
   | { type: "task.verifying"; taskId: string; attempt: number }
   | { type: "task.retry"; taskId: string; attempt: number; reason: string }
   | { type: "task.finished"; taskId: string; status: TaskStatus; diff?: DiffStat; error?: string }
-  | { type: "run.finished"; runId: string; status: RunRecord["status"] };
+  | { type: "run.finished"; status: RunRecord["status"] };
 
-export interface RunOptions {
+export type OrchestratorEvent = OrchestratorEventData & {
+  /** 複数の実行を同時に流しても区別できるように、すべてのイベントに付ける */
+  runId: string;
+  /** ISO 8601 の時刻 */
+  at: string;
+};
+
+/**
+ * エージェントを動かす枠。実行をまたいで同時に動くエージェントの数を制限するのに使う。
+ * acquire は枠が空くまで待ち、解放する関数を返す。signal で中断されたら undefined を返す
+ */
+export interface Slots {
+  acquire(signal?: AbortSignal): Promise<(() => void) | undefined>;
+}
+
+/** 同時に limit 個までの枠を、待った順に渡す */
+export function createSlots(limit: number): Slots & { readonly active: number; readonly waiting: number } {
+  if (!(Number.isInteger(limit) && limit > 0))
+    throw new RangeError(`枠の数は 1 以上の整数にしてください: ${limit}`);
+  let active = 0;
+  const waiters: (() => void)[] = [];
+  const releaser = () => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = waiters.shift();
+      // 待っている人がいれば、枠をそのまま引き継ぐ
+      if (next) next();
+      else active--;
+    };
+  };
+  return {
+    get active() {
+      return active;
+    },
+    get waiting() {
+      return waiters.length;
+    },
+    acquire(signal) {
+      if (signal?.aborted) return Promise.resolve(undefined);
+      if (active < limit) {
+        active++;
+        return Promise.resolve(releaser());
+      }
+      return new Promise((resolve) => {
+        const grant = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(releaser());
+        };
+        const onAbort = () => {
+          const i = waiters.indexOf(grant);
+          if (i >= 0) waiters.splice(i, 1);
+          resolve(undefined);
+        };
+        waiters.push(grant);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+  };
+}
+
+export interface PrepareOptions {
   /** 記録に残すタスクファイルのパス */
   taskFile: string;
   runId?: string;
+  store: Store;
+}
+
+export interface ExecuteOptions {
+  store: Store;
   /** abort すると、実行中のエージェントを止め、残りのタスクを interrupted にする */
   signal?: AbortSignal;
   onEvent?: (event: OrchestratorEvent) => void;
-  /** 状態の保存先。省略するとリポジトリの .kantoku/kantoku.db */
-  store?: Store;
+  /** 実行をまたいで共有する枠。指定すると config.concurrency に加えてこれでも制限する */
+  slots?: Slots;
   /** テスト用にアダプターを差し替える */
   adapters?: Record<AgentKind, AgentAdapter>;
   /** SIGTERM から SIGKILL までの猶予 */
   killGraceMs?: number;
+}
+
+export interface RunOptions extends Omit<PrepareOptions, "store">, Omit<ExecuteOptions, "store"> {
+  /** 状態の保存先。省略するとリポジトリの .kantoku/kantoku.db */
+  store?: Store;
+}
+
+/** 記録を作り終えた、まだ動かしていない実行 */
+export interface PreparedRun {
+  runId: string;
+  repo: string;
+  baseCommit: string;
+  config: RunConfig;
 }
 
 /** エージェントに必ず伝える注意書き */
@@ -86,6 +167,24 @@ export function taskLogDir(repo: string, runId: string, taskId: string): string 
   return path.join(kantokuDir(repo), "runs", runId, taskId);
 }
 
+export type LogKind = "agent" | "verify";
+
+/** 試行ごとの生ログのファイル名 */
+export function attemptLogName(attempt: number, kind: LogKind): string {
+  return `attempt-${attempt}.${kind}.log`;
+}
+
+/** 試行ごとの生ログのパス */
+export function attemptLogPath(
+  repo: string,
+  runId: string,
+  taskId: string,
+  attempt: number,
+  kind: LogKind,
+): string {
+  return path.join(taskLogDir(repo, runId, taskId), attemptLogName(attempt, kind));
+}
+
 /** 上限つきで並列に処理する */
 async function runPool<T>(
   items: readonly T[],
@@ -130,51 +229,77 @@ async function headCommit(worktree: string): Promise<string | undefined> {
 }
 
 /**
- * タスクを並列に実行する。
- * タスクごとに worktree を作り、エージェントを動かし、変更をコミットして検証する。
- * 検証に失敗したら、出力を添えて再試行する。
+ * 実行の記録を作る。ベースのコミットを確かめ、タスクを pending で登録する。
+ * daemon は、これで実行 ID を決めてから executeRun をバックグラウンドで動かす
  */
-export async function runTasks(config: RunConfig, opts: RunOptions): Promise<RunRecord> {
+export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promise<PreparedRun> {
   const repo = await repoRoot(config.repo);
   const baseCommit = await resolveCommit(repo, config.base);
   const runId = opts.runId ?? newRunId();
-  const store = opts.store ?? Store.forRepo(repo);
-  const ownsStore = !opts.store;
+  await ensureExcluded(repo, ".kantoku/");
+  opts.store.createRun({
+    id: runId,
+    repo,
+    baseRef: config.base,
+    baseCommit,
+    taskFile: path.resolve(opts.taskFile),
+    concurrency: config.concurrency,
+    status: "running",
+    startedAt: now(),
+    pid: process.pid,
+    tasks: config.tasks.map((t) => ({
+      id: t.id,
+      agent: t.agent,
+      status: "pending" as const,
+      branch: `kantoku/${runId}/${t.id}`,
+      worktree: worktreePath(repo, runId, t.id),
+    })),
+  });
+  return { runId, repo, baseCommit, config };
+}
+
+/**
+ * prepareRun で作った実行を動かす。
+ * タスクごとに worktree を作り、エージェントを動かし、変更をコミットして検証する。
+ * 検証に失敗したら、出力を添えて再試行する。
+ */
+export async function executeRun(prepared: PreparedRun, opts: ExecuteOptions): Promise<RunRecord> {
+  const { runId, repo, baseCommit, config } = prepared;
+  const { store } = opts;
   const adapters = opts.adapters ?? defaultAdapters;
-  const emit = opts.onEvent ?? (() => {});
+  const onEvent = opts.onEvent ?? (() => {});
+  const emit = (data: OrchestratorEventData) => onEvent({ ...data, runId, at: now() });
 
+  emit({ type: "run.started", taskCount: config.tasks.length, concurrency: config.concurrency });
+  const runner = new TaskRunner({ repo, runId, baseCommit, store, adapters, emit, opts });
+  await runPool(config.tasks, config.concurrency, (task) => runner.run(task));
+
+  const status = opts.signal?.aborted ? "interrupted" : "completed";
+  store.finishRun(runId, status, now());
+  emit({ type: "run.finished", status });
+  const record = store.getRun(runId);
+  if (!record) throw new Error(`実行 ${runId} の記録が見つかりません`);
+  return record;
+}
+
+/** 記録を作って、そのまま実行する */
+export async function runTasks(config: RunConfig, opts: RunOptions): Promise<RunRecord> {
+  let store = opts.store;
+  if (!store) {
+    // ベースが間違っているときに .kantoku/ を作らないよう、DB を開く前に確かめる
+    const repo = await repoRoot(config.repo);
+    await resolveCommit(repo, config.base);
+    store = Store.forRepo(repo);
+  }
   try {
-    await ensureExcluded(repo, ".kantoku/");
-    store.createRun({
-      id: runId,
-      repo,
-      baseRef: config.base,
-      baseCommit,
-      taskFile: path.resolve(opts.taskFile),
-      concurrency: config.concurrency,
-      status: "running",
-      startedAt: now(),
-      tasks: config.tasks.map((t) => ({
-        id: t.id,
-        agent: t.agent,
-        status: "pending" as const,
-        branch: `kantoku/${runId}/${t.id}`,
-        worktree: worktreePath(repo, runId, t.id),
-      })),
+    const prepared = await prepareRun(config, {
+      taskFile: opts.taskFile,
+      store,
+      ...(opts.runId ? { runId: opts.runId } : {}),
     });
-    emit({ type: "run.started", runId, taskCount: config.tasks.length, concurrency: config.concurrency });
-
-    const runner = new TaskRunner({ repo, runId, baseCommit, store, adapters, emit, opts });
-    await runPool(config.tasks, config.concurrency, (task) => runner.run(task));
-
-    const status = opts.signal?.aborted ? "interrupted" : "completed";
-    store.finishRun(runId, status, now());
-    emit({ type: "run.finished", runId, status });
-    const record = store.getRun(runId);
-    if (!record) throw new Error(`実行 ${runId} の記録が見つかりません`);
-    return record;
+    return await executeRun(prepared, { ...opts, store });
   } finally {
-    if (ownsStore) store.close();
+    if (!opts.store) store.close();
   }
 }
 
@@ -184,8 +309,8 @@ interface RunnerContext {
   baseCommit: string;
   store: Store;
   adapters: Record<AgentKind, AgentAdapter>;
-  emit: (event: OrchestratorEvent) => void;
-  opts: RunOptions;
+  emit: (event: OrchestratorEventData) => void;
+  opts: ExecuteOptions;
 }
 
 interface TaskResult {
@@ -204,12 +329,16 @@ class TaskRunner {
   }
 
   async run(task: TaskSpec): Promise<void> {
-    const { store, runId, emit } = this.c;
+    const { store, runId, emit, opts } = this.c;
     let result: TaskResult;
+    // 共有の枠があれば、空くまで待つ。待っている間に中断されたら、何もせずに interrupted にする
+    const release = opts.slots ? await opts.slots.acquire(opts.signal) : () => {};
     try {
-      result = this.c.opts.signal?.aborted ? { status: "interrupted" } : await this.attempts(task);
+      result = !release || opts.signal?.aborted ? { status: "interrupted" } : await this.attempts(task);
     } catch (e) {
       result = { status: "error", error: (e as Error).message };
+    } finally {
+      release?.();
     }
     const commit = this.created.has(task.id)
       ? await headCommit(worktreePath(this.c.repo, runId, task.id))
@@ -256,7 +385,7 @@ class TaskRunner {
 
       deadline = Date.now() + task.timeoutMinutes * 60_000;
       const ctx = { task, prompt: buildPrompt(task, feedback), worktree, taskDir, attempt };
-      const agentRes = await runProcess(adapter.command(ctx), procOpts(`attempt-${attempt}.agent.log`));
+      const agentRes = await runProcess(adapter.command(ctx), procOpts(attemptLogName(attempt, "agent")));
       const outcome = await adapter.outcome(ctx, agentRes);
       store.updateAttempt(runId, task.id, attempt, {
         agentExitCode: agentRes.exitCode,
@@ -303,10 +432,10 @@ class TaskRunner {
       // エージェントの後の git の操作などで締切を過ぎていたら、検証は起動せずに時間切れとして扱う
       const verifyRes: ProcessResult =
         Date.now() >= deadline
-          ? await skippedVerify(path.join(taskDir, `attempt-${attempt}.verify.log`))
+          ? await skippedVerify(path.join(taskDir, attemptLogName(attempt, "verify")))
           : await runProcess(
               { command: task.verify, args: [], shell: true },
-              procOpts(`attempt-${attempt}.verify.log`),
+              procOpts(attemptLogName(attempt, "verify")),
             );
       store.updateAttempt(runId, task.id, attempt, {
         verifyExitCode:
