@@ -417,7 +417,7 @@ describe("prepareRun と executeRun", () => {
   test("プロセスの ID を記録できなければ、エージェントを止めてタスクを error にする", async () => {
     class NoPidStore extends Store {
       override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
-        if (args[3].pid !== undefined) throw new Error("disk full");
+        if ((args[3].pid ?? 0) > 0) throw new Error("disk full");
         super.updateAttempt(...args);
       }
     }

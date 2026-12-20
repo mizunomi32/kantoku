@@ -3,7 +3,7 @@ import { once } from "node:events";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
-import { MIGRATIONS, Store } from "../src/store.ts";
+import { MIGRATIONS, PID_SPAWNING, Store } from "../src/store.ts";
 import { tempDir } from "./helpers.ts";
 
 const stores: Store[] = [];
@@ -310,6 +310,18 @@ describe("Store", () => {
           () => false,
         ),
       ).toEqual(["orphan"]);
+
+      // 起動しかけ (pid を書く前に親が落ちた) の試行がある実行も片付けない
+      seed(store, "spawning", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("spawning", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("spawning", "a-task", 1, { pid: PID_SPAWNING });
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        ),
+      ).toEqual([]);
     });
 
     test("finishRun は、閉じ損ねた試行もあわせて閉じる", () => {

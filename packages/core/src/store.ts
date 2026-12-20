@@ -153,6 +153,12 @@ export function processAlive(pid: number): boolean {
   }
 }
 
+/**
+ * 試行の pid に入れる「起動しようとしている」印。起動してから実際の pid を書くまでの間に親が落ちても、
+ * recoverInterrupted がその実行を片付けないようにする
+ */
+export const PID_SPAWNING = -1;
+
 /** プロセスグループにまだプロセスが残っているか。権限がなくて確かめられないものは、残っているとみなす */
 export function processGroupAlive(pgid: number): boolean {
   try {
@@ -282,7 +288,7 @@ export class Store {
    * daemon の起動時に呼ぶ。次の実行には触れない (安全側に倒す)。
    * - 同じマシンの別のプロセス (kantoku run --local など) が動かしている実行
    * - pid のない実行。pid を記録する前の版の CLI が、まだ動かしているかもしれないため
-   * - 終わっていない試行のエージェントや検証のプロセスグループが残っている実行。親だけが落ちても、
+   * - 終わっていない試行のエージェントや検証のプロセスグループが残っている実行、起動しかけの試行がある実行。親だけが落ちても、
    *   子が worktree を使い続けていることがあるため
    * プロセスが動いているかは pid だけで見るので、再起動のあとなどで pid が別のプロセスに再利用されていると、
    * その実行は片付けられずに残る
@@ -302,7 +308,8 @@ export class Store {
       const pid = num(r.pid);
       if (pid === undefined || isAlive(pid)) continue;
       const children = (childPids.all(runId) as Row[]).map((a) => num(a.pid) as number);
-      if (children.some((pgid) => isGroupAlive(pgid))) continue;
+      // 起動しかけで pid が分からないものは、動いているかもしれないので残す
+      if (children.some((pgid) => pgid === PID_SPAWNING || isGroupAlive(pgid))) continue;
       if (this.closeRun(runId, endedAt)) closed.push(runId);
     }
     return closed;

@@ -13,7 +13,7 @@ import {
   resolveCommit,
 } from "./git.ts";
 import { type ProcessResult, runProcess } from "./process.ts";
-import { type RunRecord, Store, type TaskStatus } from "./store.ts";
+import { PID_SPAWNING, type RunRecord, Store, type TaskStatus } from "./store.ts";
 
 /** イベントの中身。送るときに runId と時刻を付ける */
 export type OrchestratorEventData =
@@ -436,15 +436,19 @@ class TaskRunner {
 
     // 時間上限は 1 回の試行 (エージェントと検証の合計) にかける
     let deadline = 0;
-    const procOpts = (attempt: number, logFile: string) => ({
-      cwd: worktree,
-      logFile: path.join(taskDir, logFile),
-      timeoutMs: Math.max(1, deadline - Date.now()),
-      // 親が落ちても子が残っていれば、recoverInterrupted がその実行を片付けないようにするため
-      onSpawn: (pid: number) => store.updateAttempt(runId, task.id, attempt, { pid }),
-      ...(opts.signal ? { signal: opts.signal } : {}),
-      ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
-    });
+    /** runProcess に渡す設定。起動する直前に呼び、試行に「起動しようとしている」印を付ける */
+    const procOpts = (attempt: number, logFile: string) => {
+      store.updateAttempt(runId, task.id, attempt, { pid: PID_SPAWNING });
+      return {
+        cwd: worktree,
+        logFile: path.join(taskDir, logFile),
+        timeoutMs: Math.max(1, deadline - Date.now()),
+        // 親が落ちても子が残っていれば、recoverInterrupted がその実行を片付けないようにするため
+        onSpawn: (pid: number) => store.updateAttempt(runId, task.id, attempt, { pid }),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+        ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
+      };
+    };
 
     let feedback: VerifyFeedback | undefined;
     let last: TaskResult = { status: "error", error: "試行が実行されませんでした" };
