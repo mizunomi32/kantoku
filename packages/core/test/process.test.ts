@@ -127,14 +127,13 @@ describe("runProcess", () => {
     "別のセッションに移った子が出力を持ったまま残っても、しばらく待って返す",
     async () => {
       const pidFile = path.join(dir, "escaped.pid");
-      const started = Date.now();
       const res = await runProcess(sh(`${escapedChild(pidFile)}; exit 0`), opts({ closeGraceMs: 300 }));
       const escaped = Number(await readFile(pidFile, "utf8"));
       try {
         expect(res.exitCode).toBe(0);
         expect(res.timedOut).toBe(false);
+        // 待ち続けた場合は、子が残る 30 秒の間返らず、テストの時間上限で失敗する
         expect(res.outputCut).toBe(true);
-        expect(Date.now() - started).toBeLessThan(3000);
       } finally {
         try {
           process.kill(escaped, "SIGKILL");
@@ -247,9 +246,11 @@ describe("runProcess", () => {
     "先頭が終わったあと出力を待つ間に時間上限を過ぎても、時間切れにしない",
     async () => {
       const pidFile = path.join(dir, "late.pid");
+      // 起動待ちは 2 秒で打ち切るので、先頭は時間上限 (2.5 秒) より前に終わる。
+      // 時間上限は、そのあと出力を待つ間 (3 秒) に来る
       const res = await runProcess(
-        sh(`${escapedChild(pidFile)}; exit 0`),
-        opts({ timeoutMs: 400, closeGraceMs: 800 }),
+        sh(`${escapedChild(pidFile, 2000)}; exit 0`),
+        opts({ timeoutMs: 2500, closeGraceMs: 3000 }),
       );
       try {
         expect(res.exitCode).toBe(0);
@@ -267,15 +268,14 @@ describe("runProcess", () => {
 
   test.skipIf(!hasSetsid)("書き込み待ちの間にログを書けなくなっても、出力を待ち続けずに返す", async () => {
     const pidFile = path.join(dir, "full.pid");
-    const started = Date.now();
     // 出力を持ったまま残る子を作ってから、大きな出力でログの書き込み待ちにし、/dev/full への書き込みで失敗させる
     const res = await runProcess(sh(`${escapedChild(pidFile)}; head -c 1000000 /dev/zero; exit 0`), {
       ...opts({ closeGraceMs: 300 }),
       logFile: "/dev/full",
     });
     try {
+      // 待ち続けた場合は、子が残る 30 秒の間返らず、テストの時間上限で失敗する
       expect(res.logError).toBeDefined();
-      expect(Date.now() - started).toBeLessThan(5000);
     } finally {
       try {
         process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");

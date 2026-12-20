@@ -38,12 +38,13 @@ export const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status ===
 
 /**
  * 別のセッションに移って出力を持ったまま 30 秒残る子を起動し、移り終えるまで待つシェルの断片。
- * 子は移ったあとで自分の pid を pidFile に書くので、それを (上限付きで) 待ってから先へ進む。
+ * 子は移ったあとで自分の pid を pidFile に書くので、それを (maxWaitMs を上限に) 待ってから先へ進む。
  * 固定の sleep だと、移る前に先頭が終わってグループごと止められることがある
  */
-export function escapedChild(pidFile: string): string {
+export function escapedChild(pidFile: string, maxWaitMs = 10_000): string {
+  const tries = Math.ceil(maxWaitMs / 50);
   return [
     `setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' &`,
-    `i=0; while [ ! -s ${pidFile} ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done`,
+    `i=0; while [ ! -s ${pidFile} ] && [ $i -lt ${tries} ]; do sleep 0.05; i=$((i+1)); done`,
   ].join(" ");
 }
