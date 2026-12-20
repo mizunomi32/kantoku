@@ -1,0 +1,282 @@
+import { access, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { parseArgs } from "node:util";
+import {
+  ConfigError,
+  deleteBranch,
+  GitError,
+  git,
+  loadConfig,
+  removeWorktree,
+  repoRoot,
+  runTasks,
+  Store,
+  VERSION,
+} from "@kantoku/core";
+import { formatEvent, formatRun, formatRunList, formatTable } from "./format.ts";
+
+export interface Io {
+  stdout: (s: string) => void;
+  stderr: (s: string) => void;
+  /** 相対パスの基準 */
+  cwd: string;
+  /** Ctrl-C などで中断するためのシグナル */
+  signal?: AbortSignal;
+}
+
+export const HELP = `kantoku ${VERSION} — コーディングエージェントを git worktree で並列に動かすオーケストレーター
+
+使い方:
+  kantoku init [file]              タスクファイルの雛形を作る（既定: kantoku.yaml）
+  kantoku run <file>               タスクファイルのタスクを実行する
+  kantoku status [runId]           実行の結果を表示する（runId を省略すると最新）
+  kantoku list                     過去の実行を一覧する
+  kantoku clean <runId>            実行で作った worktree を片付ける
+
+オプション:
+  -j, --concurrency <n>   run: 同時に動かすエージェントの数（タスクファイルの値を上書き）
+  --dry-run               run: 実行せずに計画だけ表示する
+  --repo <dir>            status / list / clean: 対象のリポジトリ（既定: カレントディレクトリ）
+  --json                  status: JSON で出力する
+  -n, --limit <n>         list: 表示する件数（既定: 20）
+  --delete-branches       clean: ブランチも削除する
+  --force                 clean: 実行中の記録でも片付ける
+  -h, --help              このヘルプを表示する
+  -v, --version           バージョンを表示する
+
+終了コード:
+  0  成功（run はすべてのタスクが成功）
+  1  エラー（設定の誤り、git の失敗など）
+  2  run で成功しなかったタスクがある
+`;
+
+export const TEMPLATE = `# kantoku のタスクファイル
+# 詳しくは https://github.com/mizunomi32/kantoku を参照してください。
+
+repo: .          # 対象の git リポジトリ（このファイルからの相対パス）
+base: HEAD       # worktree の起点にするブランチやコミット
+concurrency: 3   # 同時に動かすエージェントの数
+
+defaults:
+  agent: claude          # claude / codex / command
+  timeoutMinutes: 30     # 1 回の試行の時間上限
+  retries: 1             # 検証に失敗したときの再試行回数
+  # verify: npm test     # 作業後に worktree で実行する検証コマンド（終了コード 0 で合格）
+
+agents:
+  claude:
+    permissionMode: acceptEdits
+    # model: sonnet
+    # maxBudgetUsd: 2                       # 1 回の試行の費用の上限（USD）
+    # allowedTools: ["Bash(npm test)"]      # 確認なしで使わせるツール
+  codex:
+    sandbox: workspace-write
+    # model: <Codex のモデル名>
+
+tasks:
+  - id: readme-usage
+    prompt: |
+      README.md に使い方の節を追加してください。
+  # - id: add-tests
+  #   agent: codex
+  #   verify: npm test
+  #   prompt: |
+  #     テストが足りない箇所にテストを追加してください。
+`;
+
+class UsageError extends Error {}
+
+const exists = (p: string) =>
+  access(p).then(
+    () => true,
+    () => false,
+  );
+
+function positiveInt(value: string | undefined, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) throw new UsageError(`${name} は 1 以上の整数で指定してください`);
+  return n;
+}
+
+function timestamp(): string {
+  return new Date().toTimeString().slice(0, 8);
+}
+
+/** 履歴がまだないリポジトリでは、データベースを作らずに undefined を返す */
+async function openStore(repo: string): Promise<Store | undefined> {
+  const file = path.join(repo, ".kantoku", "kantoku.db");
+  return (await exists(file)) ? new Store(file) : undefined;
+}
+
+export async function main(argv: string[], io: Io): Promise<number> {
+  try {
+    return await dispatch(argv, io);
+  } catch (e) {
+    if (e instanceof UsageError) {
+      io.stderr(`${e.message}\n\n${HELP}`);
+      return 1;
+    }
+    if (e instanceof ConfigError || e instanceof GitError) {
+      io.stderr(`エラー: ${e.message}\n`);
+      return 1;
+    }
+    if (e instanceof TypeError && "code" in e && String(e.code).startsWith("ERR_PARSE_ARGS")) {
+      io.stderr(`${e.message}\n\n${HELP}`);
+      return 1;
+    }
+    throw e;
+  }
+}
+
+async function dispatch(argv: string[], io: Io): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      help: { type: "boolean", short: "h" },
+      version: { type: "boolean", short: "v" },
+      concurrency: { type: "string", short: "j" },
+      "dry-run": { type: "boolean" },
+      repo: { type: "string" },
+      json: { type: "boolean" },
+      limit: { type: "string", short: "n" },
+      "delete-branches": { type: "boolean" },
+      force: { type: "boolean" },
+    },
+  });
+  const [command, arg, ...rest] = positionals;
+  if (values.version) {
+    io.stdout(`${VERSION}\n`);
+    return 0;
+  }
+  if (values.help || !command) {
+    io.stdout(HELP);
+    return values.help ? 0 : 1;
+  }
+  if (rest.length) throw new UsageError(`余分な引数があります: ${rest.join(" ")}`);
+
+  const resolve = (p: string) => path.resolve(io.cwd, p);
+  const targetRepo = () => repoRoot(resolve(values.repo ?? "."));
+
+  switch (command) {
+    case "init": {
+      const file = resolve(arg ?? "kantoku.yaml");
+      if (await exists(file)) {
+        io.stderr(`${path.relative(io.cwd, file)} はすでにあります\n`);
+        return 1;
+      }
+      await writeFile(file, TEMPLATE);
+      io.stdout(
+        `${path.relative(io.cwd, file)} を作りました。タスクを書いて kantoku run で実行してください。\n`,
+      );
+      return 0;
+    }
+
+    case "run": {
+      if (!arg) throw new UsageError("タスクファイルを指定してください: kantoku run <file>");
+      const concurrency = positiveInt(values.concurrency, "--concurrency");
+      const file = resolve(arg);
+      const config = await loadConfig(file);
+      if (concurrency) config.concurrency = concurrency;
+
+      if (values["dry-run"]) {
+        const rows = [["タスク", "エージェント", "検証", "再試行", "時間上限"]];
+        for (const t of config.tasks) {
+          rows.push([t.id, t.agent, t.verify ?? "-", String(t.retries), `${t.timeoutMinutes} 分`]);
+        }
+        io.stdout(`リポジトリ: ${config.repo}\nベース: ${config.base}\n並列数: ${config.concurrency}\n\n`);
+        io.stdout(`${formatTable(rows)}\n`);
+        return 0;
+      }
+
+      const record = await runTasks(config, {
+        taskFile: file,
+        ...(io.signal ? { signal: io.signal } : {}),
+        onEvent: (e) => {
+          const line = formatEvent(e);
+          if (line) io.stderr(`${timestamp()} ${line}\n`);
+        },
+      });
+      io.stdout(`\n${formatRun(record)}\n`);
+      return record.tasks.every((t) => t.status === "passed") ? 0 : 2;
+    }
+
+    case "status": {
+      const store = await openStore(await targetRepo());
+      try {
+        const runId = arg ?? store?.latestRunId();
+        const record = runId ? store?.getRun(runId) : undefined;
+        if (!record) {
+          io.stderr(arg ? `実行 ${arg} は見つかりません\n` : "実行の履歴がありません\n");
+          return 1;
+        }
+        io.stdout(values.json ? `${JSON.stringify(record, null, 2)}\n` : `${formatRun(record)}\n`);
+        return 0;
+      } finally {
+        store?.close();
+      }
+    }
+
+    case "list": {
+      const limit = positiveInt(values.limit, "--limit") ?? 20;
+      const store = await openStore(await targetRepo());
+      try {
+        const runs = store?.listRuns(limit) ?? [];
+        io.stdout(runs.length ? `${formatRunList(runs)}\n` : "実行の履歴がありません\n");
+        return 0;
+      } finally {
+        store?.close();
+      }
+    }
+
+    case "clean": {
+      if (!arg) throw new UsageError("実行 ID を指定してください: kantoku clean <runId>");
+      const repo = await targetRepo();
+      const store = await openStore(repo);
+      try {
+        const record = store?.getRun(arg);
+        if (!record) {
+          io.stderr(`実行 ${arg} は見つかりません\n`);
+          return 1;
+        }
+        if (record.status === "running" && !values.force) {
+          io.stderr(
+            `実行 ${arg} は実行中として記録されています。止まっているなら --force を付けて実行してください\n`,
+          );
+          return 1;
+        }
+        for (const t of record.tasks) {
+          // 既存のブランチや worktree と衝突して作れなかったタスクは、他人のものなので消さない
+          if (!t.created) {
+            if (await exists(t.worktree)) {
+              io.stdout(`kantoku が作ったものではないので残します: ${path.relative(repo, t.worktree)}\n`);
+            }
+            continue;
+          }
+          if (await exists(t.worktree)) {
+            await removeWorktree(repo, t.worktree);
+            io.stdout(`worktree を削除: ${path.relative(repo, t.worktree)}\n`);
+          }
+          if (values["delete-branches"]) {
+            const found = await git(repo, ["branch", "--list", "--", t.branch]);
+            if (found) {
+              await deleteBranch(repo, t.branch);
+              io.stdout(`ブランチを削除: ${t.branch}\n`);
+            }
+          }
+        }
+        await git(repo, ["worktree", "prune"]);
+        if (!values["delete-branches"]) {
+          io.stdout("ブランチは残しています。消すときは --delete-branches を付けてください\n");
+        }
+        return 0;
+      } finally {
+        store?.close();
+      }
+    }
+
+    default:
+      throw new UsageError(`不明なコマンドです: ${command}`);
+  }
+}

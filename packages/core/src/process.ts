@@ -1,0 +1,266 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import { createWriteStream } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+
+/** 起動するプロセスの指定 */
+export interface SpawnSpec {
+  command: string;
+  args: string[];
+  /** true のとき command をシェル経由で実行する (args は使わない) */
+  shell: boolean;
+  /** process.env に追加する環境変数 */
+  env?: Record<string, string>;
+}
+
+export interface RunProcessOptions {
+  cwd: string;
+  /** stdout と stderr をそのまま書き出すファイル */
+  logFile: string;
+  /** これを超えたらプロセスグループごと止める */
+  timeoutMs: number;
+  /** 中断用のシグナル。abort されたらプロセスグループごと止める */
+  signal?: AbortSignal;
+  /** SIGTERM を送ってから SIGKILL を送るまでの猶予 */
+  killGraceMs?: number;
+  /** 保持する JSON イベントの最大数 (古いものから捨てる) */
+  maxEvents?: number;
+  /** 保持する出力の末尾の文字数 */
+  tailChars?: number;
+  /** stdout の JSON 行を 1 件読むたびに呼ばれる */
+  onEvent?: (event: unknown) => void;
+}
+
+export interface ProcessResult {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  aborted: boolean;
+  /** 起動できなかったとき (コマンドが見つからない等) のエラー */
+  spawnError?: string;
+  /** stdout と stderr を合わせた出力の末尾 */
+  tail: string;
+  /** ログファイルに書き込めなかったときのエラー。このときプロセスは止めている */
+  logError?: string;
+  /** stdout のうち JSON として読めた行 (末尾の maxEvents 件) */
+  events: unknown[];
+  /** JSON として読めた行の先頭の数件。events から捨てられても残る */
+  headEvents: unknown[];
+  durationMs: number;
+}
+
+/** setTimeout に渡せる最大の待ち時間 (2^31 - 1 ミリ秒、約 24.8 日) */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** 1 行として扱う最大の長さ。これを超えた行は JSON として読まずに捨てる (ログには残る) */
+export const MAX_LINE_CHARS = 1024 * 1024;
+
+/** 先頭から保持するイベントの数。セッション ID などは最初のイベントに入っている */
+const HEAD_EVENTS = 20;
+
+/** 実行中のプロセス。強制終了のときにまとめて止める */
+const active = new Set<ChildProcess>();
+
+function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  // 親が終了していても、グループに孫プロセスが残っていることがあるので終了状態は見ない
+  if (child.pid === undefined) return;
+  try {
+    // detached で起動しているので、負の pid でプロセスグループ全体に送る
+    process.kill(-child.pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // すでに終了している
+    }
+  }
+}
+
+/**
+ * runProcess で実行中のすべてのプロセスグループにシグナルを送る。
+ * 2 回目の Ctrl-C などで、猶予を待たずに終了するときに使う。
+ */
+export function killAllProcesses(signal: NodeJS.Signals = "SIGKILL"): void {
+  for (const child of active) killGroup(child, signal);
+}
+
+/** stdout の行を順に取り出す。改行の探索は新しく届いた部分だけで行う */
+class LineSplitter {
+  private buf = "";
+  private overflow = false;
+  private readonly onLine: (line: string) => void;
+
+  constructor(onLine: (line: string) => void) {
+    this.onLine = onLine;
+  }
+
+  push(s: string): void {
+    let from = 0;
+    for (let nl = s.indexOf("\n"); nl !== -1; nl = s.indexOf("\n", from)) {
+      const piece = s.slice(from, nl);
+      // チャンクをまたいで上限を超えた行も、改行が届いた時点で長さを確かめて捨てる
+      if (!this.overflow && this.buf.length + piece.length <= MAX_LINE_CHARS) this.onLine(this.buf + piece);
+      this.buf = "";
+      this.overflow = false;
+      from = nl + 1;
+    }
+    if (this.overflow) return;
+    this.buf += s.slice(from);
+    if (this.buf.length > MAX_LINE_CHARS) {
+      // 長すぎる行は JSON イベントとしては読まない。次の改行まで読み飛ばす
+      this.buf = "";
+      this.overflow = true;
+    }
+  }
+
+  end(): void {
+    if (this.buf && !this.overflow) this.onLine(this.buf);
+    this.buf = "";
+  }
+}
+
+/**
+ * プロセスを起動して終了を待つ。
+ * 出力はログファイルに書き出し、stdout の JSON 行 (stream-json / JSONL) を集める。
+ * 時間切れと中断のときは、子プロセスが起動した孫プロセスも含めて止める。
+ */
+export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<ProcessResult> {
+  const maxEvents = opts.maxEvents ?? 500;
+  const tailChars = opts.tailChars ?? 8000;
+  const killGraceMs = opts.killGraceMs ?? 10_000;
+  if (!(opts.timeoutMs > 0 && opts.timeoutMs <= MAX_TIMEOUT_MS)) {
+    return Promise.reject(
+      new RangeError(`timeoutMs は 1〜${MAX_TIMEOUT_MS} の範囲で指定してください: ${opts.timeoutMs}`),
+    );
+  }
+  const started = Date.now();
+
+  return new Promise((resolve) => {
+    const log = createWriteStream(opts.logFile, { flags: "a" });
+    const events: unknown[] = [];
+    const headEvents: unknown[] = [];
+    let tail = "";
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let logError: string | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    let exit: Pick<ProcessResult, "exitCode" | "signal" | "spawnError"> | undefined;
+
+    const appendTail = (s: string) => {
+      tail = (tail + s).slice(-tailChars);
+    };
+    const lines = new LineSplitter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      let event: unknown;
+      try {
+        event = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (headEvents.length < HEAD_EVENTS) headEvents.push(event);
+      events.push(event);
+      if (events.length > maxEvents) events.shift();
+      opts.onEvent?.(event);
+    });
+
+    const child = spawn(spec.command, spec.shell ? [] : spec.args, {
+      cwd: opts.cwd,
+      shell: spec.shell,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, ...spec.env },
+    });
+    active.add(child);
+
+    const stop = () => {
+      killGroup(child, "SIGTERM");
+      killTimer ??= setTimeout(() => killGroup(child, "SIGKILL"), killGraceMs);
+      killTimer.unref();
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, opts.timeoutMs);
+    const onAbort = () => {
+      aborted = true;
+      stop();
+    };
+    if (opts.signal?.aborted) onAbort();
+    else opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    // 文字の途中でチャンクが切れても化けないよう、stdout と stderr を別々に復号する
+    const outDecoder = new StringDecoder("utf8");
+    const errDecoder = new StringDecoder("utf8");
+    const streams = [child.stdout, child.stderr];
+    // ログの書き込みが追いつかないときは、両方の読み込みを止めてメモリーに溜めない
+    let draining = false;
+    const write = (chunk: Buffer) => {
+      if (logError) return;
+      if (!log.write(chunk) && !draining) {
+        draining = true;
+        for (const s of streams) s.pause();
+        log.once("drain", () => {
+          draining = false;
+          for (const s of streams) s.resume();
+        });
+      }
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      write(chunk);
+      const s = outDecoder.write(chunk);
+      appendTail(s);
+      lines.push(s);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      write(chunk);
+      appendTail(errDecoder.write(chunk));
+    });
+
+    const done = () => {
+      if (settled || !exit) return;
+      settled = true;
+      resolve({
+        exitCode: exit.exitCode,
+        signal: exit.signal,
+        ...(exit.spawnError ? { spawnError: exit.spawnError } : {}),
+        ...(logError ? { logError } : {}),
+        timedOut,
+        aborted,
+        tail,
+        events,
+        headEvents,
+        durationMs: Date.now() - started,
+      });
+    };
+
+    // ログを書けなくなったら (容量不足など)、出力を残せないのでプロセスを止めて失敗を返す
+    log.on("error", (err) => {
+      if (logError) return;
+      logError = err.message;
+      killGroup(child, "SIGKILL");
+      for (const s of streams) s.resume();
+      done();
+    });
+
+    const finish = (r: Pick<ProcessResult, "exitCode" | "signal" | "spawnError">) => {
+      if (exit) return;
+      exit = r;
+      active.delete(child);
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      const rest = outDecoder.end();
+      appendTail(rest + errDecoder.end());
+      lines.push(rest);
+      lines.end();
+      // 親が終了しても孫プロセスが残っていることがあるので、念のためグループに送る
+      if (timedOut || aborted) killGroup(child, "SIGKILL");
+      if (logError) done();
+      else log.end(done);
+    };
+
+    child.on("error", (err) => finish({ exitCode: null, signal: null, spawnError: err.message }));
+    child.on("close", (code, signal) => finish({ exitCode: code, signal }));
+  });
+}

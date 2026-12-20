@@ -1,0 +1,145 @@
+import type { OrchestratorEvent, RunRecord, RunSummary, TaskRecord, TaskStatus } from "@kantoku/core";
+
+export const STATUS_LABEL: Record<TaskStatus, string> = {
+  pending: "待機中",
+  running: "実行中",
+  verifying: "検証中",
+  passed: "成功",
+  failed: "検証失敗",
+  "no-changes": "変更なし",
+  timeout: "時間切れ",
+  error: "エラー",
+  interrupted: "中断",
+};
+
+const RUN_STATUS_LABEL: Record<RunRecord["status"], string> = {
+  running: "実行中",
+  completed: "完了",
+  interrupted: "中断",
+};
+
+/** 全角文字を幅 2 として数える (表の桁をそろえるため) */
+export function displayWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const wide =
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe30 && cp <= 0xfe4f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f300 && cp <= 0x1faff) ||
+      (cp >= 0x20000 && cp <= 0x3fffd);
+    w += wide ? 2 : 1;
+  }
+  return w;
+}
+
+export function formatTable(rows: string[][]): string {
+  const cols = Math.max(...rows.map((r) => r.length));
+  const widths = Array.from({ length: cols }, (_, c) =>
+    Math.max(...rows.map((r) => displayWidth(r[c] ?? ""))),
+  );
+  return rows
+    .map((r) =>
+      r
+        .map((cell, c) => cell + " ".repeat(Math.max(0, (widths[c] ?? 0) - displayWidth(cell))))
+        .join("  ")
+        .trimEnd(),
+    )
+    .join("\n");
+}
+
+function taskCost(t: TaskRecord): number {
+  return t.attempts.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
+}
+
+function formatDiff(t: TaskRecord): string {
+  if (!t.diff || t.diff.files === 0) return "-";
+  return `${t.diff.files} files +${t.diff.insertions} -${t.diff.deletions}`;
+}
+
+/** 実行結果のまとめ */
+export function formatRun(run: RunRecord): string {
+  const rows = [["タスク", "エージェント", "状態", "試行", "変更", "費用", "ブランチ"]];
+  for (const t of run.tasks) {
+    const cost = taskCost(t);
+    rows.push([
+      t.id,
+      t.agent,
+      STATUS_LABEL[t.status],
+      String(t.attempts.length),
+      formatDiff(t),
+      cost > 0 ? `$${cost.toFixed(2)}` : "-",
+      t.branch,
+    ]);
+  }
+  const lines = [
+    `実行 ${run.id}（${RUN_STATUS_LABEL[run.status]}）  ベース: ${run.baseRef} @ ${run.baseCommit.slice(0, 8)}`,
+    "",
+    formatTable(rows),
+  ];
+
+  const total = run.tasks.reduce((sum, t) => sum + taskCost(t), 0);
+  if (total > 0) lines.push("", `合計費用: $${total.toFixed(2)}（費用を報告するエージェントの分だけ）`);
+
+  const problems = run.tasks.filter((t) => t.error);
+  if (problems.length) {
+    lines.push("", "エラー:");
+    for (const t of problems) lines.push(`  ${t.id}: ${t.error}`);
+  }
+
+  const passed = run.tasks.find((t) => t.status === "passed");
+  if (passed) {
+    const base = run.baseCommit.slice(0, 8);
+    lines.push(
+      "",
+      "変更の確認とマージ:",
+      `  git diff ${base}...${passed.branch}`,
+      `  git merge --no-ff ${passed.branch}`,
+    );
+    const verified = run.tasks.filter((t) => t.status === "passed" && t.commit);
+    if (verified.length) {
+      // ブランチは後から動くことがあるので、検証に合格したコミットも示す
+      lines.push("", "合格したコミット（ブランチの先頭がこれと違えば、後から変更されています）:");
+      for (const t of verified) lines.push(`  ${t.id}: ${t.commit?.slice(0, 12)}`);
+    }
+    lines.push("", `片付け: kantoku clean ${run.id}`);
+  }
+  return lines.join("\n");
+}
+
+export function formatRunList(runs: RunSummary[]): string {
+  const rows = [["実行 ID", "状態", "タスク", "成功", "開始"]];
+  for (const r of runs) {
+    rows.push([r.id, RUN_STATUS_LABEL[r.status], String(r.taskCount), String(r.passedCount), r.startedAt]);
+  }
+  return formatTable(rows);
+}
+
+/** 実行中の進捗を 1 行で表す。表示しないイベントは undefined */
+export function formatEvent(e: OrchestratorEvent): string | undefined {
+  switch (e.type) {
+    case "run.started":
+      return `実行 ${e.runId}: ${e.taskCount} 件のタスクを最大 ${e.concurrency} 並列で実行します`;
+    case "task.attempt":
+      return `[${e.taskId}] 試行 ${e.attempt} を開始（${e.agent}）`;
+    case "task.verifying":
+      return `[${e.taskId}] 検証中`;
+    case "task.retry":
+      return `[${e.taskId}] ${e.reason}。再試行します`;
+    case "task.finished": {
+      const diff =
+        e.diff && e.diff.files > 0
+          ? `（${e.diff.files} files +${e.diff.insertions} -${e.diff.deletions}）`
+          : "";
+      const error = e.error ? `: ${e.error}` : "";
+      return `[${e.taskId}] ${STATUS_LABEL[e.status]}${diff}${error}`;
+    }
+    case "run.finished":
+      return undefined;
+  }
+}

@@ -1,0 +1,90 @@
+import type { RunRecord } from "@kantoku/core";
+import { describe, expect, test } from "vitest";
+import { displayWidth, formatEvent, formatRun, formatTable } from "../src/format.ts";
+
+describe("formatTable", () => {
+  test("全角文字を幅 2 として桁をそろえる", () => {
+    expect(displayWidth("abc")).toBe(3);
+    expect(displayWidth("成功")).toBe(4);
+    expect(
+      formatTable([
+        ["タスク", "状態"],
+        ["a", "成功"],
+        ["long-task", "-"],
+      ]),
+    ).toBe(["タスク     状態", "a          成功", "long-task  -"].join("\n"));
+  });
+});
+
+const run: RunRecord = {
+  id: "20261220-100000-abcd",
+  repo: "/repo",
+  baseRef: "main",
+  baseCommit: "0123456789abcdef",
+  taskFile: "/repo/kantoku.yaml",
+  concurrency: 2,
+  status: "completed",
+  startedAt: "2026-12-20T10:00:00.000Z",
+  tasks: [
+    {
+      id: "ok",
+      agent: "claude",
+      status: "passed",
+      branch: "kantoku/20261220-100000-abcd/ok",
+      worktree: "/wt/ok",
+      diff: { files: 2, insertions: 10, deletions: 1, commits: 1 },
+      attempts: [
+        { attempt: 1, startedAt: "x", costUsd: 0.5 },
+        { attempt: 2, startedAt: "y", costUsd: 0.25 },
+      ],
+    },
+    {
+      id: "bad",
+      agent: "codex",
+      status: "error",
+      branch: "kantoku/20261220-100000-abcd/bad",
+      worktree: "/wt/bad",
+      error: "エージェントを起動できません",
+      attempts: [{ attempt: 1, startedAt: "x" }],
+    },
+  ],
+};
+
+describe("formatRun", () => {
+  test("タスクの一覧・合計費用・エラー・マージの手順を表示する", () => {
+    const text = formatRun(run);
+    expect(text).toContain("実行 20261220-100000-abcd（完了）  ベース: main @ 01234567");
+    expect(text).toMatch(
+      /ok\s+claude\s+成功\s+2\s+2 files \+10 -1\s+\$0\.75\s+kantoku\/20261220-100000-abcd\/ok/,
+    );
+    expect(text).toMatch(/bad\s+codex\s+エラー\s+1\s+-\s+-/);
+    expect(text).toContain("合計費用: $0.75");
+    expect(text).toContain("  bad: エージェントを起動できません");
+    expect(text).toContain("git merge --no-ff kantoku/20261220-100000-abcd/ok");
+    expect(text).toContain("kantoku clean 20261220-100000-abcd");
+  });
+
+  test("成功したタスクがなければマージの手順は出さない", () => {
+    const text = formatRun({ ...run, tasks: [run.tasks[1] as RunRecord["tasks"][number]] });
+    expect(text).not.toContain("git merge");
+    expect(text).not.toContain("合計費用");
+  });
+});
+
+describe("formatEvent", () => {
+  test("進捗を 1 行で表す", () => {
+    expect(formatEvent({ type: "task.attempt", taskId: "a", attempt: 2, agent: "codex" })).toBe(
+      "[a] 試行 2 を開始（codex）",
+    );
+    expect(
+      formatEvent({
+        type: "task.finished",
+        taskId: "a",
+        status: "failed",
+        diff: { files: 1, insertions: 2, deletions: 3, commits: 1 },
+        error: "検証コマンドが終了コード 1 で失敗しました",
+      }),
+    ).toBe("[a] 検証失敗（1 files +2 -3）: 検証コマンドが終了コード 1 で失敗しました");
+    expect(formatEvent({ type: "run.finished", runId: "r", status: "completed" })).toBeUndefined();
+  });
+});

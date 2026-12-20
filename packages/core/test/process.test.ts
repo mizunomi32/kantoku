@@ -1,0 +1,198 @@
+import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { beforeEach, describe, expect, test } from "vitest";
+import {
+  killAllProcesses,
+  MAX_LINE_CHARS,
+  MAX_TIMEOUT_MS,
+  runProcess,
+  type SpawnSpec,
+} from "../src/process.ts";
+import { tempDir } from "./helpers.ts";
+
+let dir: string;
+beforeEach(async () => {
+  dir = await tempDir("proc");
+});
+
+const sh = (script: string): SpawnSpec => ({ command: script, args: [], shell: true });
+const opts = (extra: Partial<Parameters<typeof runProcess>[1]> = {}) => ({
+  cwd: dir,
+  logFile: path.join(dir, "out.log"),
+  timeoutMs: 10_000,
+  killGraceMs: 500,
+  ...extra,
+});
+
+/** プロセスが動いているか。終了済みで回収待ちのゾンビ (Linux の状態 Z) は止まったとみなす */
+function isAlive(pid: number): boolean {
+  try {
+    const state = readFileSync(`/proc/${pid}/stat`, "utf8").split(" ")[2];
+    return state !== "Z" && state !== "X";
+  } catch {
+    // /proc がない環境 (macOS など) ではシグナル 0 で確かめる
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+describe("runProcess", () => {
+  test("終了コードと出力を返し、ログファイルに書き出す", async () => {
+    const res = await runProcess(sh("echo hello; echo oops >&2; exit 3"), opts());
+    expect(res.exitCode).toBe(3);
+    expect(res.timedOut).toBe(false);
+    expect(res.tail).toContain("hello");
+    expect(res.tail).toContain("oops");
+    const log = await readFile(path.join(dir, "out.log"), "utf8");
+    expect(log).toContain("hello");
+    expect(log).toContain("oops");
+  });
+
+  test("引数はシェルを通さずに渡す", async () => {
+    const res = await runProcess(
+      {
+        command: "node",
+        args: ["-e", "console.log(process.argv[1])", "$(echo injected); rm -rf /"],
+        shell: false,
+      },
+      opts(),
+    );
+    expect(res.exitCode).toBe(0);
+    expect(res.tail.trim()).toBe("$(echo injected); rm -rf /");
+  });
+
+  test("stdout の JSON 行を集め、それ以外の行は無視する", async () => {
+    const seen: unknown[] = [];
+    const res = await runProcess(
+      sh(`echo '{"type":"a"}'; echo 'not json'; echo '{broken'; printf '{"type":"b"}'`),
+      opts({ onEvent: (e) => seen.push(e) }),
+    );
+    expect(res.events).toEqual([{ type: "a" }, { type: "b" }]);
+    expect(seen).toEqual(res.events);
+  });
+
+  test("保持する JSON イベントは新しいものだけ残す", async () => {
+    const res = await runProcess(
+      sh(`for i in 1 2 3 4 5; do echo "{\\"n\\":$i}"; done`),
+      opts({ maxEvents: 2 }),
+    );
+    expect(res.events).toEqual([{ n: 4 }, { n: 5 }]);
+  });
+
+  test("環境変数を追加できる", async () => {
+    const res = await runProcess(
+      { command: 'printf %s "$KANTOKU_TEST"', args: [], shell: true, env: { KANTOKU_TEST: "value" } },
+      opts(),
+    );
+    expect(res.tail).toBe("value");
+  });
+
+  test("時間切れのときは孫プロセスも含めて止める", async () => {
+    const pidFile = path.join(dir, "grandchild.pid");
+    const res = await runProcess(sh(`sleep 30 & echo $! > ${pidFile}; wait`), opts({ timeoutMs: 300 }));
+    expect(res.timedOut).toBe(true);
+    expect(res.exitCode).not.toBe(0);
+    const grandchild = Number(await readFile(pidFile, "utf8"));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(isAlive(grandchild)).toBe(false);
+  });
+
+  test("SIGTERM を無視するプロセスは猶予の後に SIGKILL で止める", async () => {
+    const res = await runProcess(sh("trap '' TERM; sleep 30"), opts({ timeoutMs: 200, killGraceMs: 200 }));
+    expect(res.timedOut).toBe(true);
+    expect(res.durationMs).toBeLessThan(5_000);
+  });
+
+  test("AbortSignal で中断できる", async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 200);
+    const res = await runProcess(sh("sleep 30"), opts({ signal: ac.signal }));
+    expect(res.aborted).toBe(true);
+    expect(res.timedOut).toBe(false);
+  });
+
+  test("中断済みのシグナルを渡すとすぐに止める", async () => {
+    const res = await runProcess(sh("sleep 30"), opts({ signal: AbortSignal.abort() }));
+    expect(res.aborted).toBe(true);
+    expect(res.durationMs).toBeLessThan(5_000);
+  });
+
+  test("チャンクの境界で割れた複数バイト文字も化けずに読める", async () => {
+    // 「あ」(E3 81 82) を 1 バイトずつ間を空けて書く
+    const script = `const b = Buffer.from('{"t":"あ"}\\nいう'); let i = 0;
+      const tick = () => { if (i < b.length) { process.stdout.write(b.subarray(i, ++i)); setTimeout(tick, 2); } };
+      tick();`;
+    const res = await runProcess({ command: process.execPath, args: ["-e", script], shell: false }, opts());
+    expect(res.events).toEqual([{ t: "あ" }]);
+    expect(res.tail).toBe('{"t":"あ"}\nいう');
+    expect(await readFile(path.join(dir, "out.log"), "utf8")).toBe('{"t":"あ"}\nいう');
+  });
+
+  test("先頭のイベントは maxEvents で捨てられても headEvents に残る", async () => {
+    const res = await runProcess(
+      sh(`for i in 1 2 3 4 5; do echo "{\\"n\\":$i}"; done`),
+      opts({ maxEvents: 2 }),
+    );
+    expect(res.events).toEqual([{ n: 4 }, { n: 5 }]);
+    expect(res.headEvents.slice(0, 2)).toEqual([{ n: 1 }, { n: 2 }]);
+  });
+
+  test("改行のない長い出力を JSON として読まず、ログには残す", async () => {
+    const script =
+      "const s = 'x'.repeat(65536); for (let i = 0; i < 64; i++) process.stdout.write(s); process.stdout.write('\\n{\\\"ok\\\":1}\\n');";
+    const started = Date.now();
+    const res = await runProcess({ command: process.execPath, args: ["-e", script], shell: false }, opts());
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(res.events).toEqual([{ ok: 1 }]);
+    expect((await readFile(path.join(dir, "out.log"))).length).toBe(65536 * 64 + 10);
+  });
+
+  test("チャンクをまたぐ行は、上限以内なら読み、超えたら捨てる", async () => {
+    // 上限ちょうどの JSON 行と、上限を 1 文字超える JSON 行を、改行の手前で分けて書く
+    const script = `const max = ${MAX_LINE_CHARS};
+      const line = (n) => '{"p":"' + 'x'.repeat(n - 8) + '"}';
+      const ok = line(max), big = line(max + 1);
+      const parts = [ok.slice(0, max - 10), ok.slice(max - 10) + '\\n' + big.slice(0, max - 10), big.slice(max - 10) + '\\n{"last":1}\\n'];
+      let i = 0; const tick = () => { if (i < parts.length) { process.stdout.write(parts[i++]); setTimeout(tick, 5); } }; tick();`;
+    const res = await runProcess({ command: process.execPath, args: ["-e", script], shell: false }, opts());
+    expect(res.events).toHaveLength(2);
+    expect((res.events[0] as { p: string }).p).toHaveLength(MAX_LINE_CHARS - 8);
+    expect(res.events[1]).toEqual({ last: 1 });
+  });
+
+  test("setTimeout に渡せない時間上限は拒否する", async () => {
+    await expect(runProcess(sh("true"), opts({ timeoutMs: MAX_TIMEOUT_MS + 1 }))).rejects.toThrow(RangeError);
+    await expect(runProcess(sh("true"), opts({ timeoutMs: 0 }))).rejects.toThrow(RangeError);
+  });
+
+  test("ログを書けないときはプロセスを止めて logError を返す", async () => {
+    const res = await runProcess(sh("sleep 30"), opts({ logFile: path.join(dir, "no-such-dir", "out.log") }));
+    expect(res.logError).toMatch(/ENOENT/);
+    expect(res.durationMs).toBeLessThan(5000);
+  });
+
+  test("killAllProcesses で実行中のプロセスグループをすぐに止める", async () => {
+    const pidFile = path.join(dir, "child.pid");
+    const pending = runProcess(sh(`trap '' TERM; sleep 30 & echo $! > ${pidFile}; wait`), opts());
+    for (let i = 0; i < 50 && !(await readFile(pidFile, "utf8").catch(() => "")); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const pid = Number(await readFile(pidFile, "utf8"));
+    killAllProcesses();
+    const res = await pending;
+    expect(res.signal).toBe("SIGKILL");
+    await new Promise((r) => setTimeout(r, 100));
+    expect(isAlive(pid)).toBe(false);
+  });
+
+  test("コマンドが見つからないときは spawnError を返す", async () => {
+    const res = await runProcess({ command: "kantoku-no-such-command", args: [], shell: false }, opts());
+    expect(res.spawnError).toMatch(/ENOENT/);
+    expect(res.exitCode).toBeNull();
+  });
+});
