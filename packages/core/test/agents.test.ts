@@ -33,7 +33,17 @@ function ctx(
 }
 
 function result(events: unknown[], tail = ""): ProcessResult {
-  return { exitCode: 0, signal: null, timedOut: false, aborted: false, tail, events, durationMs: 1 };
+  const headEvents = events.slice(0, 20);
+  return {
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+    aborted: false,
+    tail,
+    events,
+    headEvents,
+    durationMs: 1,
+  };
 }
 
 test("すべての種類のアダプターがある", () => {
@@ -203,6 +213,14 @@ describe("codex", () => {
       summary: "ファイルの最終メッセージ",
       error: "rate limited; stream closed",
     });
+  });
+
+  test("thread.started が events から捨てられていても、スレッド ID を読める", async () => {
+    const out = await codexAdapter.outcome(ctx("codex"), {
+      ...result([{ type: "item.completed", item: { type: "agent_message", text: "最後" } }]),
+      headEvents: [{ type: "thread.started", thread_id: "t-head" }],
+    });
+    expect(out).toEqual({ sessionId: "t-head", summary: "最後" });
   });
 
   test("最終メッセージのファイルがなければ、イベントの最後のメッセージを使う", async () => {

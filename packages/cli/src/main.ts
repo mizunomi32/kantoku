@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { killAllProcesses } from "@kantoku/core";
 import { main } from "./cli.ts";
 
 const controller = new AbortController();
@@ -9,6 +10,8 @@ process.on("SIGINT", () => {
     process.stderr.write("\n中断します。実行中のエージェントを止めています…（もう一度 Ctrl-C で強制終了）\n");
     controller.abort();
   } else {
+    // 猶予を待たずに終了する。子プロセスは detached なので、残さないよう先に SIGKILL を送る
+    killAllProcesses("SIGKILL");
     process.exit(130);
   }
 });

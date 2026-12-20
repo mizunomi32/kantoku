@@ -104,6 +104,15 @@ async function runPool<T>(
 
 const now = () => new Date().toISOString();
 
+/** worktree の HEAD。worktree がなければ undefined */
+async function headCommit(worktree: string): Promise<string | undefined> {
+  try {
+    return await resolveCommit(worktree, "HEAD");
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * タスクを並列に実行する。
  * タスクごとに worktree を作り、エージェントを動かし、変更をコミットして検証する。
@@ -171,6 +180,8 @@ interface TaskResult {
 
 class TaskRunner {
   private readonly c: RunnerContext;
+  /** worktree を作れたタスク */
+  private readonly created = new Set<string>();
 
   constructor(c: RunnerContext) {
     this.c = c;
@@ -184,8 +195,12 @@ class TaskRunner {
     } catch (e) {
       result = { status: "error", error: (e as Error).message };
     }
+    const commit = this.created.has(task.id)
+      ? await headCommit(worktreePath(this.c.repo, runId, task.id))
+      : undefined;
     store.updateTask(runId, task.id, {
       status: result.status,
+      ...(commit ? { commit } : {}),
       ...(result.diff ? { diff: result.diff } : {}),
       ...(result.error ? { error: result.error } : {}),
     });
@@ -199,11 +214,16 @@ class TaskRunner {
     const taskDir = taskLogDir(repo, runId, task.id);
     await mkdir(taskDir, { recursive: true });
     await addWorktree(repo, worktree, `kantoku/${runId}/${task.id}`, baseCommit);
+    // 既存のブランチや worktree と衝突して作れなかったものは、clean で消さない
+    store.updateTask(runId, task.id, { created: true });
+    this.created.add(task.id);
 
+    // 時間上限は 1 回の試行 (エージェントと検証の合計) にかける
+    let deadline = 0;
     const procOpts = (logFile: string) => ({
       cwd: worktree,
       logFile: path.join(taskDir, logFile),
-      timeoutMs: task.timeoutMinutes * 60_000,
+      timeoutMs: Math.max(1, deadline - Date.now()),
       ...(opts.signal ? { signal: opts.signal } : {}),
       ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
     });
@@ -218,6 +238,7 @@ class TaskRunner {
       store.updateTask(runId, task.id, { status: "running" });
       emit({ type: "task.attempt", taskId: task.id, attempt, agent: task.agent });
 
+      deadline = Date.now() + task.timeoutMinutes * 60_000;
       const ctx = { task, prompt: buildPrompt(task, feedback), worktree, taskDir, attempt };
       const agentRes = await runProcess(adapter.command(ctx), procOpts(`attempt-${attempt}.agent.log`));
       const outcome = await adapter.outcome(ctx, agentRes);
@@ -226,6 +247,7 @@ class TaskRunner {
         timedOut: agentRes.timedOut,
         ...outcome,
         ...(agentRes.spawnError ? { error: agentRes.spawnError } : {}),
+        ...(agentRes.logError ? { error: `ログを書き込めません: ${agentRes.logError}` } : {}),
       });
 
       if (agentRes.spawnError) {
@@ -235,10 +257,14 @@ class TaskRunner {
 
       // 時間切れや中断のときも、途中までの変更は残しておく
       await commitAll(worktree, `kantoku: ${task.id} (attempt ${attempt})`);
-      const diff = await diffStat(worktree, baseCommit);
-      const hasChanges = diff.files > 0;
+      let diff = await diffStat(worktree, baseCommit);
 
-      if (agentRes.aborted) {
+      if (agentRes.logError) {
+        store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
+        return { status: "error", diff, error: `ログを書き込めません: ${agentRes.logError}` };
+      }
+      // git の操作を待っている間に中断されることもある
+      if (agentRes.aborted || opts.signal?.aborted) {
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
         return { status: "interrupted", diff };
       }
@@ -252,7 +278,7 @@ class TaskRunner {
 
       if (!task.verify) {
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        if (hasChanges) return { status: "passed", diff };
+        if (diff.files > 0) return { status: "passed", diff };
         return agentFailed ? { status: "error", diff, error: agentError } : { status: "no-changes", diff };
       }
 
@@ -263,17 +289,25 @@ class TaskRunner {
         procOpts(`attempt-${attempt}.verify.log`),
       );
       store.updateAttempt(runId, task.id, attempt, {
-        verifyExitCode: verifyRes.timedOut || verifyRes.aborted ? null : verifyRes.exitCode,
+        verifyExitCode:
+          verifyRes.timedOut || verifyRes.aborted || verifyRes.logError ? null : verifyRes.exitCode,
         endedAt: now(),
       });
+      // 検証がファイルを書き換えることもある (フォーマッターなど)。
+      // 合格した内容とブランチを一致させ、中断や時間切れのときも変更を残すため、ここでもコミットする
+      if (await commitAll(worktree, `kantoku: ${task.id} (attempt ${attempt}, verify)`)) {
+        diff = await diffStat(worktree, baseCommit);
+      }
 
-      if (verifyRes.aborted) return { status: "interrupted", diff };
+      if (verifyRes.logError)
+        return { status: "error", diff, error: `ログを書き込めません: ${verifyRes.logError}` };
+      if (verifyRes.aborted || opts.signal?.aborted) return { status: "interrupted", diff };
       if (!verifyRes.timedOut && verifyRes.exitCode === 0) {
-        return hasChanges ? { status: "passed", diff } : { status: "no-changes", diff };
+        return diff.files > 0 ? { status: "passed", diff } : { status: "no-changes", diff };
       }
 
       const reason = verifyRes.timedOut
-        ? `検証コマンドが ${task.timeoutMinutes} 分以内に終わりませんでした`
+        ? `検証コマンドが、試行の時間上限 (${task.timeoutMinutes} 分) までに終わりませんでした`
         : `検証コマンドが終了コード ${verifyRes.exitCode} で失敗しました`;
       last = { status: "failed", diff, error: reason };
       feedback = { command: task.verify, output: verifyRes.tail.slice(-4000) };

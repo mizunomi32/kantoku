@@ -67,8 +67,17 @@ export async function commitAll(worktree: string, message: string): Promise<bool
   const status = await git(worktree, ["status", "--porcelain"]);
   if (!status) return false;
   await git(worktree, ["add", "-A"]);
-  // エージェントの作業を記録するのが目的なので、リポジトリの commit フックは走らせない
-  await git(worktree, [...COMMITTER, "commit", "--no-verify", "-m", message]);
+  // エージェントの作業を記録するのが目的なので、リポジトリのフックは走らせない。
+  // --no-verify では prepare-commit-msg などが止まらないため、フックの場所ごと無効にする
+  await git(worktree, [
+    ...COMMITTER,
+    "-c",
+    "core.hooksPath=/dev/null",
+    "commit",
+    "--no-verify",
+    "-m",
+    message,
+  ]);
   return true;
 }
 

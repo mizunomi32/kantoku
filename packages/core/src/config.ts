@@ -3,6 +3,13 @@ import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
+/** 時間上限の最大 (1 週間)。Node.js のタイマーは約 24.8 日までしか待てない */
+export const MAX_TIMEOUT_MINUTES = 7 * 24 * 60;
+const TimeoutMinutes = z
+  .number()
+  .positive()
+  .max(MAX_TIMEOUT_MINUTES, `${MAX_TIMEOUT_MINUTES} 分 (1 週間) 以内にしてください`);
+
 /** タスク ID。ブランチ名とディレクトリ名に使うので文字を制限する */
 const TaskId = z
   .string()
@@ -52,7 +59,7 @@ const TaskEntry = z.strictObject({
   verify: z.string().min(1).optional(),
   /** 検証に失敗したときの再試行回数 */
   retries: z.int().min(0).max(10).optional(),
-  timeoutMinutes: z.number().positive().optional(),
+  timeoutMinutes: TimeoutMinutes.optional(),
   /** このタスクだけのエージェント設定 */
   agents: AgentsSection.optional(),
 });
@@ -66,7 +73,7 @@ export const TaskFileSchema = z.strictObject({
       agent: AgentKind.default("claude"),
       verify: z.string().min(1).optional(),
       retries: z.int().min(0).max(10).default(1),
-      timeoutMinutes: z.number().positive().default(30),
+      timeoutMinutes: TimeoutMinutes.default(30),
     })
     .prefault({}),
   agents: AgentsSection.prefault({}),

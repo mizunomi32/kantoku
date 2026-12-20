@@ -111,7 +111,7 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 | `defaults.agent`          | `claude` | `claude` / `codex` / `command`                                                                             |
 | `defaults.verify`         | なし     | 作業後に worktree で実行する検証コマンド                                                                   |
 | `defaults.retries`        | `1`      | 検証に失敗したときの再試行回数                                                                             |
-| `defaults.timeoutMinutes` | `30`     | 1 回の試行の時間上限                                                                                       |
+| `defaults.timeoutMinutes` | `30`     | 1 回の試行（エージェントと検証の合計）の時間上限。最大 10080（1 週間）                                     |
 | `agents.claude`           |          | `model`、`permissionMode`（既定 `acceptEdits`）、`allowedTools`、`maxBudgetUsd`、`extraArgs`               |
 | `agents.codex`            |          | `model`、`sandbox`（既定 `workspace-write`）、`extraArgs`                                                  |
 | `agents.command`          |          | `run`: 実行するシェルコマンド。プロンプトは環境変数 `KANTOKU_PROMPT` で渡す                                |

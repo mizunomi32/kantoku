@@ -52,6 +52,7 @@ describe("Store", () => {
           status: "pending",
           branch: "kantoku/run-1/b-task",
           worktree: "/wt/b",
+          created: false,
           attempts: [],
         },
         {
@@ -60,11 +61,34 @@ describe("Store", () => {
           status: "pending",
           branch: "kantoku/run-1/a-task",
           worktree: "/wt/a",
+          created: false,
           attempts: [],
         },
       ],
     });
     expect(store.getRun("no-such-run")).toBeUndefined();
+  });
+
+  test("検証が終了コードなしで終わった試行と、検証しなかった試行を区別する", () => {
+    const store = open();
+    seed(store);
+    store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:00:01.000Z");
+    store.startAttempt("run-1", "a-task", 2, "2026-12-20T10:00:02.000Z");
+    store.updateAttempt("run-1", "a-task", 1, { verifyExitCode: null });
+    store.updateAttempt("run-1", "a-task", 2, { agentExitCode: 0 });
+    const [first, second] = store.getRun("run-1")?.tasks.find((t) => t.id === "a-task")?.attempts ?? [];
+    expect(first).toHaveProperty("verifyExitCode", null);
+    expect(second).not.toHaveProperty("verifyExitCode");
+  });
+
+  test("worktree を作ったことと、最後のコミットを記録する", () => {
+    const store = open();
+    seed(store);
+    store.updateTask("run-1", "a-task", { created: true, commit: "deadbeef" });
+    expect(store.getRun("run-1")?.tasks.find((t) => t.id === "a-task")).toMatchObject({
+      created: true,
+      commit: "deadbeef",
+    });
   });
 
   test("タスクと試行の状態を更新する", () => {
@@ -175,7 +199,7 @@ describe("Store", () => {
     expect(second.getRun("run-1")?.tasks).toHaveLength(2);
 
     const raw = new DatabaseSync(file);
-    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
     expect(raw.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     raw.close();
   });

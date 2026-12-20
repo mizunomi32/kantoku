@@ -36,6 +36,7 @@ export interface AttemptRecord {
   endedAt?: string;
   agentExitCode?: number | null;
   timedOut?: boolean;
+  /** 検証の終了コード。検証が時間切れや中断で終わったときは null、検証しなかったときはなし */
   verifyExitCode?: number | null;
   costUsd?: number;
   sessionId?: string;
@@ -49,6 +50,10 @@ export interface TaskRecord {
   status: TaskStatus;
   branch: string;
   worktree: string;
+  /** worktree とブランチを kantoku が作ったか。clean はこれが true のものだけを消す */
+  created?: boolean;
+  /** 最後に記録したコミット。passed なら検証に合格した内容のコミット */
+  commit?: string;
   diff?: DiffStat;
   error?: string;
   attempts: AttemptRecord[];
@@ -121,6 +126,12 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (run_id, task_id, attempt),
     FOREIGN KEY (run_id, task_id) REFERENCES tasks(run_id, id) ON DELETE CASCADE
   );
+  `,
+  `
+  ALTER TABLE tasks ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE tasks ADD COLUMN commit_sha TEXT;
+  ALTER TABLE attempts ADD COLUMN verify_ran INTEGER NOT NULL DEFAULT 0;
+  UPDATE attempts SET verify_ran = 1 WHERE verify_exit_code IS NOT NULL;
   `,
 ];
 
@@ -226,10 +237,24 @@ export class Store {
   updateTask(
     runId: string,
     taskId: string,
-    patch: { status?: TaskStatus; diff?: DiffStat; error?: string | null },
+    patch: {
+      status?: TaskStatus;
+      diff?: DiffStat;
+      error?: string | null;
+      created?: boolean;
+      commit?: string;
+    },
   ): void {
     const sets: string[] = [];
     const params: Row = { runId, taskId };
+    if (patch.created !== undefined) {
+      sets.push("created = :created");
+      params.created = Number(patch.created);
+    }
+    if (patch.commit !== undefined) {
+      sets.push("commit_sha = :commit");
+      params.commit = patch.commit;
+    }
     if (patch.status !== undefined) {
       sets.push("status = :status");
       params.status = patch.status;
@@ -280,6 +305,8 @@ export class Store {
       sets.push(`${columns[key]} = :${key}`);
       params[key] = typeof value === "boolean" ? Number(value) : (value as SQLInputValue);
     }
+    // 検証が終了コードなしで終わった (null) ことと、検証しなかったことを区別する
+    if ("verifyExitCode" in patch && patch.verifyExitCode !== undefined) sets.push("verify_ran = 1");
     if (!sets.length) return;
     this.db
       .prepare(
@@ -304,6 +331,8 @@ export class Store {
         status: str(t.status) as TaskStatus,
         branch: str(t.branch) as string,
         worktree: str(t.worktree) as string,
+        created: num(t.created) === 1,
+        commit: str(t.commit_sha),
         diff:
           files === undefined
             ? undefined
@@ -323,7 +352,7 @@ export class Store {
               endedAt: str(a.ended_at),
               agentExitCode: a.agent_exit_code === null ? null : num(a.agent_exit_code),
               timedOut: a.timed_out === null ? undefined : num(a.timed_out) === 1,
-              verifyExitCode: a.verify_exit_code === null ? undefined : num(a.verify_exit_code),
+              verifyExitCode: num(a.verify_ran) === 1 ? (num(a.verify_exit_code) ?? null) : undefined,
               costUsd: num(a.cost_usd),
               sessionId: str(a.session_id),
               summary: str(a.summary),

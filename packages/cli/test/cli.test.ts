@@ -1,6 +1,6 @@
 import { access, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { loadConfig, VERSION } from "@kantoku/core";
+import { loadConfig, Store, VERSION } from "@kantoku/core";
 import { beforeEach, describe, expect, test } from "vitest";
 import { TEMPLATE } from "../src/cli.ts";
 import { cli, git, initRepo } from "./helpers.ts";
@@ -135,6 +135,26 @@ describe("run", () => {
     expect(cleanBranches.stdout).toContain(`ブランチを削除: kantoku/${runId}/alpha`);
     expect(await git(repo, ["branch", "--list", `kantoku/${runId}/*`])).toBe("");
     expect(await git(repo, ["status", "--porcelain"])).toBe("");
+  });
+
+  test("clean は、衝突して作れなかったタスクの既存ブランチと worktree を消さない", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    expect(res.stdout).toMatch(/合格したコミット/);
+    // 記録を書き換えて、alpha は kantoku が作っていないことにする (衝突した場合と同じ状態)
+    const store = Store.forRepo(repo);
+    store.db.prepare("UPDATE tasks SET created = 0 WHERE run_id = ? AND id = 'alpha'").run(runId);
+    store.close();
+
+    const clean = await cli(repo, "clean", runId, "--delete-branches");
+    expect(clean.code).toBe(0);
+    expect(clean.stdout).toContain(
+      `kantoku が作ったものではないので残します: .kantoku/worktrees/${runId}/alpha`,
+    );
+    expect(clean.stdout).not.toContain(`ブランチを削除: kantoku/${runId}/alpha`);
+    expect(clean.stdout).toContain(`ブランチを削除: kantoku/${runId}/beta`);
+    expect(await git(repo, ["branch", "--list", `kantoku/${runId}/alpha`])).not.toBe("");
   });
 
   test("成功しなかったタスクがあれば終了コード 2", async () => {

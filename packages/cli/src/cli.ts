@@ -247,6 +247,13 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           return 1;
         }
         for (const t of record.tasks) {
+          // 既存のブランチや worktree と衝突して作れなかったタスクは、他人のものなので消さない
+          if (!t.created) {
+            if (await exists(t.worktree)) {
+              io.stdout(`kantoku が作ったものではないので残します: ${path.relative(repo, t.worktree)}\n`);
+            }
+            continue;
+          }
           if (await exists(t.worktree)) {
             await removeWorktree(repo, t.worktree);
             io.stdout(`worktree を削除: ${path.relative(repo, t.worktree)}\n`);

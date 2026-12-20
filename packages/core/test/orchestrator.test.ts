@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { chmod, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
 import { adapters } from "../src/agents.ts";
@@ -22,6 +22,9 @@ beforeEach(async () => {
   // worktree の外に置く、テスト用の共有ディレクトリ
   shared = await tempDir("shared");
 });
+
+/** シェルに埋め込むパスを引用する (一時ディレクトリに空白が含まれても壊れないように) */
+const q = (p: string) => `'${p.replaceAll("'", `'\\''`)}'`;
 
 /** シェルコマンドをエージェントとして動かすタスク */
 function task(id: string, run: string, extra: Partial<TaskSpec> = {}): TaskSpec {
@@ -108,7 +111,7 @@ describe("runTasks", () => {
   test("検証に失敗したら、失敗内容をプロンプトに添えて再試行する", async () => {
     const agent = [
       'if [ "$KANTOKU_ATTEMPT" = 1 ]; then echo bad > value.txt; else echo good > value.txt; fi',
-      `printf "%s" "$KANTOKU_PROMPT" > ${shared}/prompt-$KANTOKU_ATTEMPT.txt`,
+      `printf "%s" "$KANTOKU_PROMPT" > ${q(shared)}/prompt-$KANTOKU_ATTEMPT.txt`,
     ].join("; ");
     const verify = 'grep -q good value.txt || { echo "value.txt is not good"; exit 1; }';
     const { record, events } = await run(config([task("retry", agent, { verify, retries: 2 })]));
@@ -167,9 +170,9 @@ describe("runTasks", () => {
 
   test("同時に動かすエージェントの数を守る", async () => {
     const agent = [
-      `echo start >> ${shared}/log`,
+      `echo start >> ${q(path.join(shared, "log"))}`,
       "sleep 0.3",
-      `echo end >> ${shared}/log`,
+      `echo end >> ${q(path.join(shared, "log"))}`,
       "echo done > done.txt",
     ].join("; ");
     const tasks = ["t1", "t2", "t3", "t4", "t5"].map((id) => task(id, agent));
@@ -223,6 +226,40 @@ describe("runTasks", () => {
     const { record } = await run(config([task("dup", "echo a > a.txt"), task("ok", "echo b > b.txt")]));
     expect(record.tasks.map((t) => t.status)).toEqual(["error", "passed"]);
     expect(record.tasks[0]?.error).toMatch(/git worktree add/);
+    // 作れなかったタスクの worktree とブランチは kantoku のものではないので、clean で消さない
+    expect(record.tasks.map((t) => t.created)).toEqual([false, true]);
+    expect(record.tasks[0]?.commit).toBeUndefined();
+  });
+
+  test("検証が書き換えた内容もコミットし、合格したコミットを記録する", async () => {
+    const { record } = await run(
+      config([task("fmt", "echo raw > a.txt", { verify: "echo formatted > a.txt" })]),
+    );
+    const t = record.tasks[0];
+    expect(t?.status).toBe("passed");
+    expect(await showFile("kantoku/run-1/fmt", "a.txt")).toBe("formatted");
+    expect(t?.diff?.commits).toBe(2);
+    expect(t?.commit).toBe(await git(repo, ["rev-parse", "kantoku/run-1/fmt"]));
+    expect(await git(worktreePath(repo, "run-1", "fmt"), ["status", "--porcelain"])).toBe("");
+  });
+
+  test("時間上限はエージェントと検証の合計にかける", async () => {
+    const { record } = await run(
+      config([task("budget", "sleep 0.4; echo x > x.txt", { verify: "sleep 0.4", timeoutMinutes: 0.01 })]),
+    );
+    expect(record.tasks[0]).toMatchObject({
+      status: "failed",
+      error: expect.stringMatching(/時間上限/),
+    });
+    expect(record.tasks[0]?.attempts[0]).toHaveProperty("verifyExitCode", null);
+  });
+
+  test("リポジトリのコミットフックが失敗しても、変更をコミットできる", async () => {
+    const hook = path.join(repo, ".git", "hooks", "prepare-commit-msg");
+    await writeFile(hook, "#!/bin/sh\nexit 1\n");
+    await chmod(hook, 0o755);
+    const { record } = await run(config([task("hooked", "echo a > a.txt")]));
+    expect(record.tasks[0]?.status).toBe("passed");
   });
 
   test("worktree は .kantoku/worktrees/<runId>/<taskId> に作る", () => {

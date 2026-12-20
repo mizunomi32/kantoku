@@ -115,9 +115,11 @@ export const codexAdapter: AgentAdapter = {
     const out: AgentOutcome = {};
     const errors: string[] = [];
     let lastMessage: string | undefined;
+    // thread.started は最初のイベントなので、events から捨てられていても headEvents に残っている
+    const started = result.headEvents.find((e) => isRecord(e) && e.type === "thread.started");
+    if (isRecord(started)) put(out, "sessionId", started.thread_id, "string");
     for (const e of result.events) {
       if (!isRecord(e)) continue;
-      if (e.type === "thread.started") put(out, "sessionId", e.thread_id, "string");
       if (e.type === "error" && typeof e.message === "string") errors.push(e.message);
       if (e.type === "turn.failed" && isRecord(e.error) && typeof e.error.message === "string") {
         errors.push(e.error.message);

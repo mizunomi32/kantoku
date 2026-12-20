@@ -100,9 +100,14 @@ export function formatRun(run: RunRecord): string {
       "変更の確認とマージ:",
       `  git diff ${base}...${passed.branch}`,
       `  git merge --no-ff ${passed.branch}`,
-      "",
-      `片付け: kantoku clean ${run.id}`,
     );
+    const verified = run.tasks.filter((t) => t.status === "passed" && t.commit);
+    if (verified.length) {
+      // ブランチは後から動くことがあるので、検証に合格したコミットも示す
+      lines.push("", "合格したコミット（ブランチの先頭がこれと違えば、後から変更されています）:");
+      for (const t of verified) lines.push(`  ${t.id}: ${t.commit?.slice(0, 12)}`);
+    }
+    lines.push("", `片付け: kantoku clean ${run.id}`);
   }
   return lines.join("\n");
 }
