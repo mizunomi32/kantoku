@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -16,6 +17,7 @@ beforeEach(async () => {
   dir = await tempDir("proc");
 });
 
+const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
 const sh = (script: string): SpawnSpec => ({ command: script, args: [], shell: true });
 const opts = (extra: Partial<Parameters<typeof runProcess>[1]> = {}) => ({
   cwd: dir,
@@ -123,26 +125,30 @@ describe("runProcess", () => {
     expect(isAlive(leftover)).toBe(false);
   });
 
-  test("別のセッションに移った子が出力を持ったまま残っても、しばらく待って返す", async () => {
-    const pidFile = path.join(dir, "escaped.pid");
-    const started = Date.now();
-    const res = await runProcess(
-      sh(`setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' & sleep 0.2; exit 0`),
-      opts({ closeGraceMs: 300 }),
-    );
-    const escaped = Number(await readFile(pidFile, "utf8"));
-    try {
-      expect(res.exitCode).toBe(0);
-      expect(res.timedOut).toBe(false);
-      expect(Date.now() - started).toBeLessThan(3000);
-    } finally {
+  test.skipIf(!hasSetsid)(
+    "別のセッションに移った子が出力を持ったまま残っても、しばらく待って返す",
+    async () => {
+      const pidFile = path.join(dir, "escaped.pid");
+      const started = Date.now();
+      const res = await runProcess(
+        sh(`setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' & sleep 0.2; exit 0`),
+        opts({ closeGraceMs: 300 }),
+      );
+      const escaped = Number(await readFile(pidFile, "utf8"));
       try {
-        process.kill(escaped, "SIGKILL");
-      } catch {
-        // すでに終わっている
+        expect(res.exitCode).toBe(0);
+        expect(res.timedOut).toBe(false);
+        expect(res.outputCut).toBe(true);
+        expect(Date.now() - started).toBeLessThan(3000);
+      } finally {
+        try {
+          process.kill(escaped, "SIGKILL");
+        } catch {
+          // すでに終わっている
+        }
       }
-    }
-  });
+    },
+  );
 
   test("onSpawn で待った時間も時間上限に含める", async () => {
     // コマンドは待っている間に終わるが、終わったのは時間上限の後
@@ -240,6 +246,46 @@ describe("runProcess", () => {
     expect(res.recordError).toBe("store failed");
     expect(res.tail).not.toContain("late");
     expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  test.skipIf(!hasSetsid)(
+    "先頭が終わったあと出力を待つ間に時間上限を過ぎても、時間切れにしない",
+    async () => {
+      const pidFile = path.join(dir, "late.pid");
+      const res = await runProcess(
+        sh(`setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' & sleep 0.2; exit 0`),
+        opts({ timeoutMs: 400, closeGraceMs: 800 }),
+      );
+      try {
+        expect(res.exitCode).toBe(0);
+        expect(res.timedOut).toBe(false);
+        expect(res.outputCut).toBe(true);
+      } finally {
+        try {
+          process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+        } catch {
+          // すでに終わっている
+        }
+      }
+    },
+  );
+
+  test("onSpawn が Error 以外を投げても、プロセスを止めて失敗を返す", async () => {
+    const res = await runProcess(
+      sh("sleep 5; echo late"),
+      opts({
+        onSpawn: () => {
+          throw null;
+        },
+      }),
+    );
+    expect(res.recordError).toBe("null");
+    expect(res.tail).not.toContain("late");
+  });
+
+  test("出力をすべて読めたときは outputCut を付けない", async () => {
+    const res = await runProcess(sh("echo done"), opts());
+    expect(res.outputCut).toBeUndefined();
   });
 
   test("setTimeout に渡せない時間上限は拒否する", async () => {

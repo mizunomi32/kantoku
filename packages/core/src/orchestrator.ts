@@ -120,12 +120,33 @@ export interface RunOptions extends Omit<PrepareOptions, "store">, Omit<ExecuteO
   store?: Store;
 }
 
-/** 記録を作り終えた、まだ動かしていない実行 */
+/** 記録を作り終えた、まだ動かしていない実行。登録した内容と動かす内容がずれないよう、凍結してある */
 export interface PreparedRun {
-  runId: string;
-  repo: string;
-  baseCommit: string;
-  config: RunConfig;
+  readonly runId: string;
+  readonly repo: string;
+  readonly baseCommit: string;
+  readonly config: RunConfig;
+}
+
+/**
+ * 同じ実行を、別の呼び出しがすでに動かしている。
+ * この実行は動いているので、呼び出し側は closeRun などで閉じてはいけない
+ */
+export class RunAlreadyStartedError extends Error {
+  override name = "RunAlreadyStartedError";
+  readonly runId: string;
+  constructor(runId: string) {
+    super(`実行 ${runId} はすでに動かしています`);
+    this.runId = runId;
+  }
+}
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const v of Object.values(value)) deepFreeze(v);
+  }
+  return value;
 }
 
 /** エージェントに必ず伝える注意書き */
@@ -249,8 +270,8 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
   const repo = await repoRoot(config.repo);
   const baseCommit = opts.baseCommit ?? (await resolveCommit(repo, config.base));
   const runId = opts.runId ?? newRunId();
-  // 登録した内容と動かす内容がずれないよう、呼び出し側の設定から切り離した写しを使う
-  const snapshot = structuredClone(config);
+  // 登録した内容と動かす内容がずれないよう、呼び出し側の設定から切り離して凍結した写しを使う
+  const snapshot = deepFreeze(structuredClone(config));
   await ensureExcluded(repo, ".kantoku/");
   opts.store.createRun({
     id: runId,
@@ -270,13 +291,16 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
       worktree: worktreePath(repo, runId, t.id),
     })),
   });
-  return { runId, repo, baseCommit, config: snapshot };
+  return Object.freeze({ runId, repo, baseCommit, config: snapshot });
 }
 
 /** ログや記録の書き込みに失敗して、プロセスを止めたときのエラー */
 function ioFailure(res: ProcessResult): string | undefined {
   if (res.logError) return `ログを書き込めません: ${res.logError}`;
   if (res.recordError) return `プロセスを記録できません: ${res.recordError}`;
+  if (res.outputCut) {
+    return "出力を最後まで読めません: 別のプロセスグループに移った子が出力を開いたまま残っています";
+  }
   return undefined;
 }
 
@@ -289,15 +313,21 @@ function checkPrepared(prepared: PreparedRun, store: Store): void {
     record.repo === prepared.repo &&
     record.baseCommit === prepared.baseCommit &&
     record.status === "running" &&
+    record.concurrency === prepared.config.concurrency &&
     record.tasks.length === ids.length &&
-    record.tasks.every((t, i) => t.id === ids[i] && t.status === "pending" && t.attempts.length === 0);
+    record.tasks.every(
+      (t, i) =>
+        t.id === ids[i] &&
+        t.agent === prepared.config.tasks[i]?.agent &&
+        t.status === "pending" &&
+        t.attempts.length === 0,
+    );
   if (!ok) {
     throw new Error(
       `実行 ${prepared.runId} の記録が準備したときと違います。prepareRun と同じ保存先を渡してください`,
     );
   }
-  if (!store.claimRun(prepared.runId, now()))
-    throw new Error(`実行 ${prepared.runId} はすでに動かしています`);
+  if (!store.claimRun(prepared.runId, now())) throw new RunAlreadyStartedError(prepared.runId);
 }
 
 /**

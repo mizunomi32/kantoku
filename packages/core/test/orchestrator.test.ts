@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
@@ -12,6 +13,7 @@ import {
   newRunId,
   type OrchestratorEvent,
   prepareRun,
+  RunAlreadyStartedError,
   runTasks,
   type Slots,
   WORKER_NOTE,
@@ -365,6 +367,36 @@ describe("prepareRun と executeRun", () => {
     }
   });
 
+  test("準備した設定は凍結し、記録と違う設定では動かさない", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-frozen",
+        store,
+      });
+      expect(() => {
+        (prepared.config.tasks[0] as { agent: string }).agent = "codex";
+      }).toThrow(TypeError);
+      expect(() => {
+        (prepared as { baseCommit: string }).baseCommit = "x";
+      }).toThrow(TypeError);
+      // 凍結を避けて組み直した写しも、記録と並列数が違えば拒否する
+      const changed = { ...prepared, config: { ...prepared.config, concurrency: 9 } };
+      await expect(executeRun(changed, { store })).rejects.toThrow("記録が準備したときと違います");
+      const otherAgent = {
+        ...prepared,
+        config: { ...prepared.config, tasks: [{ ...prepared.config.tasks[0], agent: "codex" as const }] },
+      };
+      await expect(executeRun(otherAgent as typeof prepared, { store })).rejects.toThrow(
+        "記録が準備したときと違います",
+      );
+      expect((await executeRun(prepared, { store })).status).toBe("completed");
+    } finally {
+      store.close();
+    }
+  });
+
   test("同じ PreparedRun を二度動かそうとすると失敗する", async () => {
     const store = Store.forRepo(repo);
     try {
@@ -374,7 +406,8 @@ describe("prepareRun と executeRun", () => {
         store,
       });
       const first = executeRun(prepared, { store });
-      await expect(executeRun(prepared, { store })).rejects.toThrow("すでに動かしています");
+      // 閉じてよい失敗と区別できるよう、専用のエラーを投げる
+      await expect(executeRun(prepared, { store })).rejects.toBeInstanceOf(RunAlreadyStartedError);
       // 写しを渡しても同じ
       await expect(executeRun({ ...prepared }, { store })).rejects.toThrow("すでに動かしています");
       expect((await first).status).toBe("completed");
@@ -508,6 +541,30 @@ describe("prepareRun と executeRun", () => {
       store.close();
     }
   });
+
+  test.skipIf(spawnSync("sh", ["-c", "command -v setsid"]).status !== 0)(
+    "出力を最後まで読めなかった試行は、結果をそのまま信じず error にする",
+    async () => {
+      const pidFile = path.join(repo, "..", `escaped-${path.basename(repo)}.pid`);
+      try {
+        const record = await runTasks(
+          config([
+            task("a", `echo a > a.txt; setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' & sleep 0.2`),
+          ]),
+          { taskFile: "k.yaml" },
+        );
+        const t = record.tasks[0];
+        expect(t?.status).toBe("error");
+        expect(t?.error).toContain("出力を最後まで読めません");
+      } finally {
+        try {
+          process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+        } catch {
+          // すでに終わっている
+        }
+      }
+    },
+  );
 
   test("プロセスの ID を記録できなければ、エージェントを止めてタスクを error にする", async () => {
     class NoPidStore extends Store {

@@ -50,6 +50,11 @@ export interface ProcessResult {
   logError?: string;
   /** onSpawn が失敗したときのエラー。記録のないプロセスを残さないよう、このときもプロセスは止めている */
   recordError?: string;
+  /**
+   * 先頭のプロセスが終わったあと closeGraceMs 待っても出力が閉じず、読むのをやめたとき true。
+   * 出力の残りは失われているので、events や tail は最後までそろっていない
+   */
+  outputCut?: boolean;
   /** stdout のうち JSON として読めた行 (末尾の maxEvents 件) */
   events: unknown[];
   /** JSON として読めた行の先頭の数件。events から捨てられても残る */
@@ -156,6 +161,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let recordError: string | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let closeTimer: NodeJS.Timeout | undefined;
+    let outputCut = false;
     let exit: Pick<ProcessResult, "exitCode" | "signal" | "spawnError"> | undefined;
 
     const appendTail = (s: string) => {
@@ -194,7 +200,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       try {
         opts.onSpawn?.(child.pid);
       } catch (e) {
-        recordError = (e as Error).message;
+        recordError = e instanceof Error ? e.message : String(e);
         killGroup(child, "SIGKILL");
       }
     }
@@ -250,6 +256,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         ...(exit.spawnError ? { spawnError: exit.spawnError } : {}),
         ...(logError ? { logError } : {}),
         ...(recordError ? { recordError } : {}),
+        ...(outputCut ? { outputCut } : {}),
         timedOut,
         aborted,
         tail,
@@ -291,13 +298,22 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     child.on("error", (err) => finish({ exitCode: null, signal: null, spawnError: err.message }));
     // 出力を受け継いだ孫プロセスが残ると、パイプが閉じず close が来ない。先頭が終わった時点でグループごと止める
     child.on("exit", (code, signal) => {
+      // 先頭が終わったあとは時間切れにしない。出力を待つ間に上限を過ぎても、正常な終了を timeout にしない
+      clearTimeout(timer);
       killGroup(child, "SIGKILL");
       // setsid などで別のグループに移った子孫は止められず、出力を持ったまま残ることがある。
       // 待ち続けると実行の枠を返せないので、しばらく待って閉じなければ読むのをやめて返す
-      closeTimer = setTimeout(() => {
+      const giveUp = () => {
+        // ログの書き込み待ちで読むのを止めているだけなら、読み終わるまで待ち直す
+        if (draining) {
+          closeTimer = setTimeout(giveUp, closeGraceMs);
+          return;
+        }
+        outputCut = true;
         for (const s of streams) s.destroy();
         finish({ exitCode: code, signal });
-      }, closeGraceMs);
+      };
+      closeTimer = setTimeout(giveUp, closeGraceMs);
     });
     child.on("close", (code, signal) => finish({ exitCode: code, signal }));
   });
