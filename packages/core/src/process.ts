@@ -268,8 +268,9 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       appendTail(rest + errDecoder.end());
       lines.push(rest);
       lines.end();
-      // 親が終了しても孫プロセスが残っていることがあるので、念のためグループに送る
-      if (timedOut || aborted) killGroup(child, "SIGKILL");
+      // 先頭のプロセスが終わっても、出力をよそへ向けた孫プロセスが残っていることがある。
+      // 正常に終わったときも含めてグループごと止め、終了後に worktree を書き換えるプロセスを残さない
+      killGroup(child, "SIGKILL");
       if (logError) done();
       else log.end(done);
     };

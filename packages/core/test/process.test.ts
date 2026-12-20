@@ -102,6 +102,15 @@ describe("runProcess", () => {
     expect(isAlive(grandchild)).toBe(false);
   });
 
+  test("正常に終わったときも、出力をよそへ向けて残った孫プロセスを止める", async () => {
+    const pidFile = path.join(dir, "leftover.pid");
+    const res = await runProcess(sh(`sleep 30 >/dev/null 2>&1 & echo $! > ${pidFile}; exit 0`), opts());
+    expect(res.exitCode).toBe(0);
+    const leftover = Number(await readFile(pidFile, "utf8"));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(isAlive(leftover)).toBe(false);
+  });
+
   test("SIGTERM を無視するプロセスは猶予の後に SIGKILL で止める", async () => {
     const res = await runProcess(sh("trap '' TERM; sleep 30"), opts({ timeoutMs: 200, killGraceMs: 200 }));
     expect(res.timedOut).toBe(true);
