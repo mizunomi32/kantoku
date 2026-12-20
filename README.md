@@ -117,6 +117,8 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 | `agents.command`          |          | `run`: 実行するシェルコマンド。プロンプトは環境変数 `KANTOKU_PROMPT` で渡す                                |
 | `tasks[]`                 |          | `id`、`prompt` は必須。`agent`、`verify`、`retries`、`timeoutMinutes`、`agents` でタスクごとに上書きできる |
 
+`verify` を設定しないタスクは合否を判定せず、エージェントが変更を残せば `passed`、残さなければ `no-changes` になります。エージェントが終わったときに残っていた子プロセス（開発サーバーなど）は止めますが、それだけでは失敗にしません。作業が最後まで終わったかを確かめたいときは `verify` を設定してください。
+
 ### 実行データの置き場所
 
 すべて対象リポジトリの `.kantoku/` に置きます。`.kantoku/` は自動で `.git/info/exclude` に追加するので、リポジトリの管理対象には入りません。
