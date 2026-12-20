@@ -1,0 +1,98 @@
+import { execFile } from "node:child_process";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+export class GitError extends Error {
+  override name = "GitError";
+}
+
+/** git を実行して stdout を返す。シェルは通さない */
+export async function git(cwd: string, args: string[]): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 });
+    return stdout.trimEnd();
+  } catch (e) {
+    const err = e as { stderr?: string; message: string };
+    const detail = (err.stderr || err.message).trim();
+    throw new GitError(`git ${args.join(" ")} が失敗しました: ${detail}`);
+  }
+}
+
+/** リポジトリの最上位ディレクトリ。git リポジトリでなければ GitError */
+export async function repoRoot(dir: string): Promise<string> {
+  return git(dir, ["rev-parse", "--show-toplevel"]);
+}
+
+export async function resolveCommit(repo: string, ref: string): Promise<string> {
+  return git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
+}
+
+/** entry を .git/info/exclude に追加する。リポジトリで管理しているファイルは変更しない */
+export async function ensureExcluded(repo: string, entry: string): Promise<void> {
+  const commonDir = path.resolve(repo, await git(repo, ["rev-parse", "--git-common-dir"]));
+  const excludeFile = path.join(commonDir, "info", "exclude");
+  await mkdir(path.dirname(excludeFile), { recursive: true });
+  let current = "";
+  try {
+    current = await readFile(excludeFile, "utf8");
+  } catch {
+    // ファイルがなければ新しく作る
+  }
+  if (current.split(/\r?\n/).some((line) => line.trim() === entry)) return;
+  const prefix = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
+  await appendFile(excludeFile, `${prefix}${entry}\n`);
+}
+
+export async function addWorktree(repo: string, dir: string, branch: string, commit: string): Promise<void> {
+  await mkdir(path.dirname(dir), { recursive: true });
+  await git(repo, ["worktree", "add", "-b", branch, "--", dir, commit]);
+}
+
+export async function removeWorktree(repo: string, dir: string): Promise<void> {
+  await git(repo, ["worktree", "remove", "--force", "--", dir]);
+}
+
+export async function deleteBranch(repo: string, branch: string): Promise<void> {
+  await git(repo, ["branch", "-D", "--", branch]);
+}
+
+/** kantoku がコミットするときの作者 */
+const COMMITTER = ["-c", "user.name=kantoku", "-c", "user.email=kantoku@users.noreply.github.com"];
+
+/** 未コミットの変更をすべてコミットする。コミットしたら true */
+export async function commitAll(worktree: string, message: string): Promise<boolean> {
+  const status = await git(worktree, ["status", "--porcelain"]);
+  if (!status) return false;
+  await git(worktree, ["add", "-A"]);
+  // エージェントの作業を記録するのが目的なので、リポジトリの commit フックは走らせない
+  await git(worktree, [...COMMITTER, "commit", "--no-verify", "-m", message]);
+  return true;
+}
+
+export interface DiffStat {
+  files: number;
+  insertions: number;
+  deletions: number;
+  commits: number;
+}
+
+/** base コミットから worktree の HEAD までの変更量 */
+export async function diffStat(worktree: string, base: string): Promise<DiffStat> {
+  const numstat = await git(worktree, ["diff", "--numstat", `${base}..HEAD`]);
+  let files = 0;
+  let insertions = 0;
+  let deletions = 0;
+  for (const line of numstat.split("\n")) {
+    if (!line.trim()) continue;
+    const [add, del] = line.split("\t");
+    files++;
+    // バイナリファイルは "-" になるので 0 として数える
+    insertions += Number(add) || 0;
+    deletions += Number(del) || 0;
+  }
+  const commits = Number(await git(worktree, ["rev-list", "--count", `${base}..HEAD`]));
+  return { files, insertions, deletions, commits };
+}

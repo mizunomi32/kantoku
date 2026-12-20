@@ -1,3 +1,5 @@
 export const VERSION = "0.1.0";
 
 export * from "./config.ts";
+export * from "./git.ts";
+export * from "./process.ts";
