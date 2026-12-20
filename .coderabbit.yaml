@@ -11,6 +11,9 @@ reviews:
     # PR を積み重ねるので、feat/ ブランチがベースの PR もレビューする
     base_branches:
       - "^feat/"
+    # 依存の更新は CI で確かめる。無料枠を使わないよう、Dependabot の PR はレビューしない
+    ignore_usernames:
+      - "dependabot[bot]"
   path_instructions:
     - path: "packages/core/**"
       instructions: |
