@@ -192,6 +192,77 @@ describe("GET .../log?follow=1", () => {
   });
 });
 
+describe("途中で切れた文字", () => {
+  // エージェントが文字の途中で止められると、ログの最後が文字の途中で終わることがある
+  const partial = Buffer.concat([Buffer.from("done\n"), Buffer.from("あ").subarray(0, 2)]);
+
+  test("試行の途中なら続きを待ち、終わっていれば最後まで返す", async () => {
+    const file = attemptLogPath(repo, "run-1", "a", 1, "agent");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, partial);
+
+    const running = await app().request(url(), { headers: auth });
+    expect(await running.text()).toBe("done\n");
+    expect(running.headers.get("x-log-offset")).toBe("5");
+
+    store.updateAttempt("run-1", "a", 1, { endedAt: "2026-12-20T10:01:00.000Z" });
+    const ended = await app().request(url("?offset=5"), { headers: auth });
+    expect(await ended.text()).toBe("\uFFFD");
+    expect(ended.headers.get("x-log-offset")).toBe("7");
+    expect(ended.headers.get("x-log-size")).toBe("7");
+  });
+
+  test("追従でも、end の前に最後まで送る", async () => {
+    const file = attemptLogPath(repo, "run-1", "a", 1, "agent");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, partial);
+    store.updateAttempt("run-1", "a", 1, { endedAt: "2026-12-20T10:01:00.000Z" });
+    const messages = await readSse(await app().request(url("?follow=1"), { headers: auth }));
+    expect(messages.at(-1)).toMatchObject({ event: "end", data: JSON.stringify({ offset: 7 }) });
+  });
+});
+
+describe("追従のエラーと範囲外の位置", () => {
+  test("読み出しに失敗したら、記録して event: error を送って閉じる", async () => {
+    await writeLog("x\n");
+    const errors: unknown[] = [];
+    let calls = 0;
+    const flaky = {
+      listRuns: () => [],
+      getRun: (id: string) => {
+        // ルートでの確認は通し、追従の中で失敗させる
+        if (++calls > 1) throw new Error("database is locked");
+        return store.getRun(id);
+      },
+    };
+    const broken = createApp({
+      token: TOKEN,
+      store: flaky,
+      info: { version: "0", repo, pid: 1 },
+      logPollMs: 50,
+      logError: (e) => errors.push(e),
+    });
+    const res = await broken.request(url("?follow=1"), { headers: auth });
+    const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+    let text = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += new TextDecoder().decode(value);
+    }
+    expect(text).toContain("event: error");
+    expect(text).toContain("internal_error");
+    expect(errors).toHaveLength(1);
+  });
+
+  test("末尾より先を指定しても、位置を戻すイベントは送らない", async () => {
+    await writeLog("abc");
+    store.updateAttempt("run-1", "a", 1, { endedAt: "2026-12-20T10:01:00.000Z" });
+    const messages = await readSse(await app().request(url("?follow=1&offset=100"), { headers: auth }));
+    expect(messages.map((m) => m.event)).toEqual(["end"]);
+  });
+});
+
 describe("ログの読み出し", () => {
   test("UTF-8 の文字の途中では切らない", async () => {
     const buf = Buffer.from("aあ", "utf8"); // a + 3 バイト

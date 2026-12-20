@@ -11,6 +11,7 @@ import {
   isSafeId,
   logPath,
   MAX_LOG_CHUNK,
+  MIN_LOG_READ_GAP_MS,
   parseLogKind,
   parseNonNegativeInt,
   readLogChunk,
@@ -119,7 +120,8 @@ export function createApp(deps: ApiDeps) {
       const file = logPath(deps.info.repo, runId, taskId, attempt, kind);
 
       if (c.req.query("follow") !== "1") {
-        const chunk = await readLogChunk(file, offset);
+        const final = attemptFinished(run, taskId, attempt);
+        const chunk = await readLogChunk(file, offset, MAX_LOG_CHUNK, final);
         if (!chunk) return c.json(apiError("log_not_found", "ログはまだありません"), 404);
         c.header("X-Log-Offset", String(chunk.next));
         c.header("X-Log-Size", String(chunk.size));
@@ -129,28 +131,43 @@ export function createApp(deps: ApiDeps) {
       // 再接続のときは Last-Event-ID (送った位置) から続ける
       const resume = parseNonNegativeInt(c.req.header("Last-Event-ID"), offset) ?? offset;
       const pollMs = deps.logPollMs ?? DEFAULT_LOG_POLL_MS;
+      const gapMs = Math.min(MIN_LOG_READ_GAP_MS, pollMs);
       return streamSSE(c, async (stream) => {
         const ac = new AbortController();
         stream.onAbort(() => ac.abort());
         let position = resume;
-        while (!ac.signal.aborted) {
-          // 終わったかどうかは読む前に確かめる。終わっていれば、この読み出しで最後まで送れる
-          const finished = attemptFinished(deps.store.getRun(runId), taskId, attempt);
-          for (;;) {
-            const chunk = await readLogChunk(file, position, MAX_LOG_CHUNK);
-            if (!chunk || chunk.next === position) break;
-            position = chunk.next;
-            await stream.writeSSE({
-              event: "log",
-              id: String(position),
-              data: JSON.stringify({ text: chunk.text, offset: position }),
-            });
+        try {
+          while (!ac.signal.aborted) {
+            const started = Date.now();
+            // 終わったかどうかは読む前に確かめる。終わっていれば、この読み出しで最後まで送れる
+            const finished = attemptFinished(deps.store.getRun(runId), taskId, attempt);
+            while (!ac.signal.aborted) {
+              const chunk = await readLogChunk(file, position, MAX_LOG_CHUNK, finished);
+              // 進まなければ読み終わり (末尾より先を指定されたときも、位置を戻さない)
+              if (!chunk || chunk.next <= position) break;
+              position = chunk.next;
+              await stream.writeSSE({
+                event: "log",
+                id: String(position),
+                data: JSON.stringify({ text: chunk.text, offset: position }),
+              });
+            }
+            if (ac.signal.aborted) return;
+            if (finished) {
+              await stream.writeSSE({ event: "end", data: JSON.stringify({ offset: position }) });
+              return;
+            }
+            await waitForChange(file, pollMs, ac.signal);
+            const rest = gapMs - (Date.now() - started);
+            if (rest > 0 && !ac.signal.aborted) await stream.sleep(rest);
           }
-          if (finished) {
-            await stream.writeSSE({ event: "end", data: JSON.stringify({ offset: position }) });
-            return;
-          }
-          await waitForChange(file, pollMs, ac.signal);
+        } catch (e) {
+          // 読み出しや記録の読み込みに失敗した。クライアントが繋ぎ直し続けないよう、終わりを伝えて閉じる
+          logError(e);
+          await stream.writeSSE({
+            event: "error",
+            data: JSON.stringify(apiError("internal_error", "ログを読めませんでした")),
+          });
         }
       });
     });
