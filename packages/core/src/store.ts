@@ -1,0 +1,375 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { AgentKind } from "./config.ts";
+import type { DiffStat } from "./git.ts";
+
+export type RunStatus = "running" | "completed" | "interrupted";
+
+export type TaskStatus =
+  | "pending"
+  | "running"
+  | "verifying"
+  /** 変更があり、検証に合格した (検証なしの場合は変更があった) */
+  | "passed"
+  /** 再試行しても検証に合格しなかった */
+  | "failed"
+  /** エージェントが何も変更しなかった */
+  | "no-changes"
+  | "timeout"
+  /** エージェントの起動や git の操作に失敗した */
+  | "error"
+  | "interrupted";
+
+export const FINISHED_TASK_STATUSES: readonly TaskStatus[] = [
+  "passed",
+  "failed",
+  "no-changes",
+  "timeout",
+  "error",
+  "interrupted",
+];
+
+export interface AttemptRecord {
+  attempt: number;
+  startedAt: string;
+  endedAt?: string;
+  agentExitCode?: number | null;
+  timedOut?: boolean;
+  verifyExitCode?: number | null;
+  costUsd?: number;
+  sessionId?: string;
+  summary?: string;
+  error?: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  agent: AgentKind;
+  status: TaskStatus;
+  branch: string;
+  worktree: string;
+  diff?: DiffStat;
+  error?: string;
+  attempts: AttemptRecord[];
+}
+
+export interface RunRecord {
+  id: string;
+  repo: string;
+  baseRef: string;
+  baseCommit: string;
+  taskFile: string;
+  concurrency: number;
+  status: RunStatus;
+  startedAt: string;
+  endedAt?: string;
+  tasks: TaskRecord[];
+}
+
+export interface RunSummary {
+  id: string;
+  status: RunStatus;
+  startedAt: string;
+  endedAt?: string;
+  taskCount: number;
+  passedCount: number;
+}
+
+/** スキーマのバージョンごとの変更。追加するときは末尾に足す */
+const MIGRATIONS: string[] = [
+  `
+  CREATE TABLE runs (
+    id          TEXT PRIMARY KEY,
+    repo        TEXT NOT NULL,
+    base_ref    TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    task_file   TEXT NOT NULL,
+    concurrency INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    started_at  TEXT NOT NULL,
+    ended_at    TEXT
+  );
+  CREATE TABLE tasks (
+    run_id          TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    id              TEXT NOT NULL,
+    position        INTEGER NOT NULL,
+    agent           TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    branch          TEXT NOT NULL,
+    worktree        TEXT NOT NULL,
+    diff_files      INTEGER,
+    diff_insertions INTEGER,
+    diff_deletions  INTEGER,
+    diff_commits    INTEGER,
+    error           TEXT,
+    PRIMARY KEY (run_id, id)
+  );
+  CREATE TABLE attempts (
+    run_id           TEXT NOT NULL,
+    task_id          TEXT NOT NULL,
+    attempt          INTEGER NOT NULL,
+    started_at       TEXT NOT NULL,
+    ended_at         TEXT,
+    agent_exit_code  INTEGER,
+    timed_out        INTEGER,
+    verify_exit_code INTEGER,
+    cost_usd         REAL,
+    session_id       TEXT,
+    summary          TEXT,
+    error            TEXT,
+    PRIMARY KEY (run_id, task_id, attempt),
+    FOREIGN KEY (run_id, task_id) REFERENCES tasks(run_id, id) ON DELETE CASCADE
+  );
+  `,
+];
+
+type Row = Record<string, SQLInputValue>;
+
+const str = (v: SQLInputValue | undefined): string | undefined => (typeof v === "string" ? v : undefined);
+const num = (v: SQLInputValue | undefined): number | undefined =>
+  typeof v === "number" ? v : typeof v === "bigint" ? Number(v) : undefined;
+
+/** undefined のプロパティを取り除く (exactOptionalPropertyTypes に合わせるため) */
+function compact<T extends object>(o: T): T {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
+}
+
+/** 実行の記録を SQLite に保存する。1 つのリポジトリにつき 1 つのファイル */
+export class Store {
+  readonly file: string;
+  readonly db: DatabaseSync;
+
+  constructor(file: string) {
+    this.file = file;
+    if (file !== ":memory:") mkdirSync(path.dirname(file), { recursive: true });
+    this.db = new DatabaseSync(file);
+    // 実行中に別のプロセス (kantoku status など) から読めるようにする
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+    this.migrate();
+  }
+
+  /** リポジトリの .kantoku/kantoku.db を開く */
+  static forRepo(repo: string): Store {
+    return new Store(path.join(repo, ".kantoku", "kantoku.db"));
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    const { user_version } = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
+    for (let v = user_version; v < MIGRATIONS.length; v++) {
+      this.transaction(() => {
+        this.db.exec(MIGRATIONS[v] as string);
+        this.db.exec(`PRAGMA user_version = ${v + 1}`);
+      });
+    }
+  }
+
+  private transaction(fn: () => void): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      fn();
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  /** 実行とそのタスクをまとめて登録する */
+  createRun(run: Omit<RunRecord, "endedAt" | "tasks"> & { tasks: Omit<TaskRecord, "attempts">[] }): void {
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at)
+           VALUES (:id, :repo, :baseRef, :baseCommit, :taskFile, :concurrency, :status, :startedAt)`,
+        )
+        .run({
+          id: run.id,
+          repo: run.repo,
+          baseRef: run.baseRef,
+          baseCommit: run.baseCommit,
+          taskFile: run.taskFile,
+          concurrency: run.concurrency,
+          status: run.status,
+          startedAt: run.startedAt,
+        });
+      const insertTask = this.db.prepare(
+        `INSERT INTO tasks (run_id, id, position, agent, status, branch, worktree)
+         VALUES (:runId, :id, :position, :agent, :status, :branch, :worktree)`,
+      );
+      run.tasks.forEach((t, position) => {
+        insertTask.run({
+          runId: run.id,
+          id: t.id,
+          position,
+          agent: t.agent,
+          status: t.status,
+          branch: t.branch,
+          worktree: t.worktree,
+        });
+      });
+    });
+  }
+
+  finishRun(runId: string, status: RunStatus, endedAt: string): void {
+    this.db.prepare("UPDATE runs SET status = :status, ended_at = :endedAt WHERE id = :runId").run({
+      runId,
+      status,
+      endedAt,
+    });
+  }
+
+  updateTask(
+    runId: string,
+    taskId: string,
+    patch: { status?: TaskStatus; diff?: DiffStat; error?: string | null },
+  ): void {
+    const sets: string[] = [];
+    const params: Row = { runId, taskId };
+    if (patch.status !== undefined) {
+      sets.push("status = :status");
+      params.status = patch.status;
+    }
+    if (patch.diff !== undefined) {
+      sets.push(
+        "diff_files = :files, diff_insertions = :insertions, diff_deletions = :deletions, diff_commits = :commits",
+      );
+      Object.assign(params, patch.diff);
+    }
+    if (patch.error !== undefined) {
+      sets.push("error = :error");
+      params.error = patch.error;
+    }
+    if (!sets.length) return;
+    this.db.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE run_id = :runId AND id = :taskId`).run(params);
+  }
+
+  startAttempt(runId: string, taskId: string, attempt: number, startedAt: string): void {
+    this.db
+      .prepare(
+        "INSERT INTO attempts (run_id, task_id, attempt, started_at) VALUES (:runId, :taskId, :attempt, :startedAt)",
+      )
+      .run({ runId, taskId, attempt, startedAt });
+  }
+
+  updateAttempt(
+    runId: string,
+    taskId: string,
+    attempt: number,
+    patch: Omit<Partial<AttemptRecord>, "attempt">,
+  ): void {
+    const columns: Record<keyof typeof patch, string> = {
+      startedAt: "started_at",
+      endedAt: "ended_at",
+      agentExitCode: "agent_exit_code",
+      timedOut: "timed_out",
+      verifyExitCode: "verify_exit_code",
+      costUsd: "cost_usd",
+      sessionId: "session_id",
+      summary: "summary",
+      error: "error",
+    };
+    const sets: string[] = [];
+    const params: Row = { runId, taskId, attempt };
+    for (const [key, value] of Object.entries(patch) as [keyof typeof patch, unknown][]) {
+      if (value === undefined) continue;
+      sets.push(`${columns[key]} = :${key}`);
+      params[key] = typeof value === "boolean" ? Number(value) : (value as SQLInputValue);
+    }
+    if (!sets.length) return;
+    this.db
+      .prepare(
+        `UPDATE attempts SET ${sets.join(", ")} WHERE run_id = :runId AND task_id = :taskId AND attempt = :attempt`,
+      )
+      .run(params);
+  }
+
+  getRun(runId: string): RunRecord | undefined {
+    const run = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(runId) as Row | undefined;
+    if (!run) return undefined;
+    const attempts = this.db
+      .prepare("SELECT * FROM attempts WHERE run_id = ? ORDER BY task_id, attempt")
+      .all(runId) as Row[];
+    const tasks = (
+      this.db.prepare("SELECT * FROM tasks WHERE run_id = ? ORDER BY position").all(runId) as Row[]
+    ).map((t): TaskRecord => {
+      const files = num(t.diff_files);
+      return compact({
+        id: str(t.id) as string,
+        agent: str(t.agent) as AgentKind,
+        status: str(t.status) as TaskStatus,
+        branch: str(t.branch) as string,
+        worktree: str(t.worktree) as string,
+        diff:
+          files === undefined
+            ? undefined
+            : {
+                files,
+                insertions: num(t.diff_insertions) ?? 0,
+                deletions: num(t.diff_deletions) ?? 0,
+                commits: num(t.diff_commits) ?? 0,
+              },
+        error: str(t.error),
+        attempts: attempts
+          .filter((a) => a.task_id === t.id)
+          .map((a) =>
+            compact({
+              attempt: num(a.attempt) as number,
+              startedAt: str(a.started_at) as string,
+              endedAt: str(a.ended_at),
+              agentExitCode: a.agent_exit_code === null ? null : num(a.agent_exit_code),
+              timedOut: a.timed_out === null ? undefined : num(a.timed_out) === 1,
+              verifyExitCode: a.verify_exit_code === null ? undefined : num(a.verify_exit_code),
+              costUsd: num(a.cost_usd),
+              sessionId: str(a.session_id),
+              summary: str(a.summary),
+              error: str(a.error),
+            }),
+          ),
+      });
+    });
+    return compact({
+      id: str(run.id) as string,
+      repo: str(run.repo) as string,
+      baseRef: str(run.base_ref) as string,
+      baseCommit: str(run.base_commit) as string,
+      taskFile: str(run.task_file) as string,
+      concurrency: num(run.concurrency) as number,
+      status: str(run.status) as RunStatus,
+      startedAt: str(run.started_at) as string,
+      endedAt: str(run.ended_at),
+      tasks,
+    });
+  }
+
+  /** 実行の一覧を新しい順に返す */
+  listRuns(limit = 20): RunSummary[] {
+    const rows = this.db
+      .prepare(
+        `SELECT r.id, r.status, r.started_at, r.ended_at,
+                COUNT(t.id) AS task_count,
+                SUM(CASE WHEN t.status = 'passed' THEN 1 ELSE 0 END) AS passed_count
+         FROM runs r LEFT JOIN tasks t ON t.run_id = r.id
+         GROUP BY r.id ORDER BY r.started_at DESC, r.id DESC LIMIT ?`,
+      )
+      .all(limit) as Row[];
+    return rows.map((r) =>
+      compact({
+        id: str(r.id) as string,
+        status: str(r.status) as RunStatus,
+        startedAt: str(r.started_at) as string,
+        endedAt: str(r.ended_at),
+        taskCount: num(r.task_count) ?? 0,
+        passedCount: num(r.passed_count) ?? 0,
+      }),
+    );
+  }
+
+  latestRunId(): string | undefined {
+    return this.listRuns(1)[0]?.id;
+  }
+}
