@@ -6,7 +6,11 @@ import { z } from "zod";
 /** タスク ID。ブランチ名とディレクトリ名に使うので文字を制限する */
 const TaskId = z
   .string()
-  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "英数字と . _ - の 64 文字以内で、先頭は英数字にしてください");
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "英数字と . _ - の 64 文字以内で、先頭は英数字にしてください")
+  // Git の ref 名の規則 (git check-ref-format) で使えない形も拒否する
+  .refine((id) => !id.includes(".."), "ID に .. は使えません")
+  .refine((id) => !id.endsWith("."), "ID の末尾に . は使えません")
+  .refine((id) => !id.endsWith(".lock"), "ID の末尾に .lock は使えません");
 
 export const AgentKind = z.enum(["claude", "codex", "command"]);
 export type AgentKind = z.infer<typeof AgentKind>;

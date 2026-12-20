@@ -119,6 +119,16 @@ tasks:
     expect(config.tasks[0]?.agentOptions.command).toEqual({ run: "./fake-agent.sh" });
   });
 
+  test("Git のブランチ名に使える ID だけを受け付ける", () => {
+    const parse = (id: string) => () => parseConfig(`tasks:\n  - id: "${id}"\n    prompt: A`, BASE);
+    for (const id of ["valid", "a-b.c", "v1.2", "x.lock.y"]) {
+      expect(parse(id)).not.toThrow();
+    }
+    expect(parse("a.lock")).toThrow(/\.lock/);
+    expect(parse("a..b")).toThrow(/\.\./);
+    expect(parse("a.")).toThrow(/末尾に \. /);
+  });
+
   test.each([
     ["tasks が空", "tasks: []", /1 件以上/],
     ["tasks がない", "concurrency: 2", /tasks/],
