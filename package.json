@@ -7,7 +7,7 @@
     "node": ">=26"
   },
   "scripts": {
-    "build": "tsc -b packages/cli packages/api",
+    "build": "tsc -b packages/cli packages/api packages/daemon",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "biome check .",
     "format": "biome check --write .",

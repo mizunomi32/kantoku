@@ -7,6 +7,7 @@ export default defineConfig({
     alias: {
       "@kantoku/core": fileURLToPath(new URL("./packages/core/src/index.ts", import.meta.url)),
       "@kantoku/api": fileURLToPath(new URL("./packages/api/src/index.ts", import.meta.url)),
+      "@kantoku/daemon": fileURLToPath(new URL("./packages/daemon/src/index.ts", import.meta.url)),
     },
   },
   test: {

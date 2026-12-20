@@ -263,25 +263,34 @@ export class Store {
         return pid === undefined || !isAlive(pid);
       })
       .map((r) => str(r.id) as string);
-    if (!stale.length) return [];
-    const unfinished = ["pending", "running", "verifying"].map((s) => `'${s}'`).join(", ");
-    this.transaction(() => {
-      const closeAttempts = this.db.prepare(
-        "UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL",
-      );
-      const closeTasks = this.db.prepare(
-        `UPDATE tasks SET status = 'interrupted' WHERE run_id = :runId AND status IN (${unfinished})`,
-      );
-      const closeRun = this.db.prepare(
-        "UPDATE runs SET status = 'interrupted', ended_at = :endedAt WHERE id = :runId AND status = 'running'",
-      );
-      for (const runId of stale) {
-        closeAttempts.run({ runId, endedAt });
-        closeTasks.run({ runId });
-        closeRun.run({ runId, endedAt });
-      }
-    });
+    for (const runId of stale) this.closeRun(runId, endedAt);
     return stale;
+  }
+
+  /**
+   * 実行を interrupted で閉じる。終わっていないタスクは interrupted にし、終わっていない試行には終了時刻を入れる。
+   * running でない実行には何もしない。閉じたら true
+   */
+  closeRun(runId: string, endedAt: string): boolean {
+    let closed = false;
+    this.transaction(() => {
+      const run = this.db
+        .prepare(
+          "UPDATE runs SET status = 'interrupted', ended_at = :endedAt WHERE id = :runId AND status = 'running'",
+        )
+        .run({ runId, endedAt });
+      closed = Number(run.changes) > 0;
+      if (!closed) return;
+      this.db
+        .prepare("UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL")
+        .run({ runId, endedAt });
+      this.db
+        .prepare(
+          "UPDATE tasks SET status = 'interrupted' WHERE run_id = :runId AND status IN ('pending', 'running', 'verifying')",
+        )
+        .run({ runId });
+    });
+    return closed;
   }
 
   updateTask(

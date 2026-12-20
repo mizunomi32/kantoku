@@ -213,6 +213,20 @@ describe("Store", () => {
     expect(store.getRun("run-1")?.pid).toBe(4321);
   });
 
+  test("closeRun は running の実行だけを閉じる", () => {
+    const store = open();
+    seed(store);
+    store.updateTask("run-1", "a-task", { status: "passed" });
+    store.startAttempt("run-1", "b-task", 1, "2026-12-20T10:01:00.000Z");
+    expect(store.closeRun("run-1", "2026-12-20T11:00:00.000Z")).toBe(true);
+    const run = store.getRun("run-1");
+    expect(run).toMatchObject({ status: "interrupted", endedAt: "2026-12-20T11:00:00.000Z" });
+    expect(run?.tasks.map((t) => t.status)).toEqual(["interrupted", "passed"]);
+    expect(run?.tasks[0]?.attempts[0]?.endedAt).toBe("2026-12-20T11:00:00.000Z");
+    expect(store.closeRun("run-1", "2026-12-20T12:00:00.000Z")).toBe(false);
+    expect(store.getRun("run-1")?.endedAt).toBe("2026-12-20T11:00:00.000Z");
+  });
+
   describe("recoverInterrupted", () => {
     const endedAt = "2026-12-20T12:00:00.000Z";
 

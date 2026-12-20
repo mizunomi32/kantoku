@@ -175,6 +175,33 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
 
+### daemon（フェーズ 1）
+
+`packages/daemon` の `startDaemon({ repo })` が、1 つのリポジトリを担当する daemon を起動する。
+
+- **RunManager**
+  - `submit` は `prepareRun` で記録を作った時点で実行 ID を返し、`executeRun` を裏で動かす
+  - `cancel` はその実行の `AbortController` を止める
+  - 実行をまたいだエージェントの数は `maxAgents`（既定 3）までに抑える。core の `slots` を全実行で共有する
+  - 担当と違うリポジトリの実行は断る
+  - 想定外のエラーで終わった実行は、`Store.closeRun` で `interrupted` にする
+- **EventHub**
+  - 全実行のイベントに daemon 内の連番 `seq` を振り、直近 1000 件を残す
+  - `since(seq)` は、その後のイベントと、欠けずに返せたか（`complete`）を返す
+  - 最後の連番より大きい `seq`（再起動前の daemon のもの）は `complete: false` にして、状態を取り直させる
+- **接続情報**
+  - `.kantoku/daemon.json`（`{ pid, host, port, token, startedAt, version }`）を 0600 で作る
+  - 作るときは排他的に作る（`wx`）。動いている daemon のファイルがあれば起動しない。プロセスがもういないファイルは置き換える
+  - トークンは起動ごとに `randomBytes(32)` から作る
+- **起動**
+  - 待ち受けるのは既定で `127.0.0.1` の空いているポート。ループバック以外の host では警告を出す
+  - 起動時に `Store.recoverInterrupted` で前の daemon の実行を片付ける。エージェントのプロセスが残っている可能性があることも警告する（プロセスを止めるところまではしない。pid が再利用されて別のプロセスを止める危険があるため）
+- **停止**: `stop()`（`stopOnSignals` で SIGTERM / SIGINT に結びつける）は次の順で止める
+  1. 新しい実行を断る
+  2. 登録の途中のものを待つ
+  3. 動いている実行を止めて `interrupted` にする
+  4. HTTP サーバーを閉じ、`daemon.json` を消す
+
 ### 開発環境の決めごと
 
 - ソースの import は `.ts` 拡張子で書く。Node 26 はそのまま実行でき、ビルド時は tsc が `.js` に書き換える（`rewriteRelativeImportExtensions`）。Node の型除去で実行できない構文（`enum`、コンストラクター引数でのプロパティ宣言など）は `erasableSyntaxOnly` で禁止している

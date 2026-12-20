@@ -1,0 +1,115 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { type OrchestratorEvent, Store } from "@kantoku/core";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { DaemonClosedError, RepoMismatchError, RunManager } from "../src/manager.ts";
+import { config, initRepo, maxConcurrent, q, task, tempDir } from "./helpers.ts";
+
+let repo: string;
+let shared: string;
+let store: Store;
+let events: OrchestratorEvent[];
+let manager: RunManager;
+
+function newManager(maxAgents = 3) {
+  return new RunManager({ repo, store, maxAgents, killGraceMs: 200, onEvent: (e) => events.push(e) });
+}
+
+beforeEach(async () => {
+  repo = await initRepo();
+  shared = await tempDir("shared");
+  store = Store.forRepo(repo);
+  events = [];
+  manager = newManager();
+});
+afterEach(async () => {
+  await manager.shutdown();
+  store.close();
+});
+
+describe("RunManager", () => {
+  test("submit は実行 ID をすぐ返し、裏で動かす", async () => {
+    const { runId } = await manager.submit(config(repo, [task("a", "sleep 0.5; echo a > a.txt")]), {
+      taskFile: "kantoku.yaml",
+    });
+    expect(manager.active()).toEqual([runId]);
+    expect(store.getRun(runId)?.status).toBe("running");
+
+    const record = await manager.wait(runId);
+    expect(record?.tasks[0]?.status).toBe("passed");
+    expect(manager.active()).toEqual([]);
+    expect(events.every((e) => e.runId === runId)).toBe(true);
+    expect(events.at(-1)).toMatchObject({ type: "run.finished", status: "completed" });
+  });
+
+  test("実行をまたいで、同時に動くエージェントの数を maxAgents までにする", async () => {
+    manager = newManager(1);
+    const log = path.join(shared, "log");
+    const agent = `echo start >> ${q(log)}; sleep 0.3; echo end >> ${q(log)}; echo x > x.txt`;
+    const runs = await Promise.all(
+      ["r1", "r2"].map((runId) =>
+        manager.submit(config(repo, [task("a", agent), task("b", agent)]), { taskFile: "k.yaml", runId }),
+      ),
+    );
+    expect(manager.active().sort()).toEqual(["r1", "r2"]);
+    const records = await Promise.all(runs.map((r) => manager.wait(r.runId)));
+    expect(records.flatMap((r) => r?.tasks.map((t) => t.status))).toEqual([
+      "passed",
+      "passed",
+      "passed",
+      "passed",
+    ]);
+    expect(maxConcurrent(await readFile(log, "utf8"))).toBe(1);
+  });
+
+  test("cancel で実行を止める。動いていない実行は false", async () => {
+    const { runId } = await manager.submit(config(repo, [task("long", "sleep 30")]), { taskFile: "k.yaml" });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(manager.cancel(runId)).toBe(true);
+    const record = await manager.wait(runId);
+    expect(record?.status).toBe("interrupted");
+    expect(record?.tasks[0]?.status).toBe("interrupted");
+    expect(manager.cancel(runId)).toBe(false);
+    expect(manager.cancel("nope")).toBe(false);
+  });
+
+  test("shutdown は動いている実行を止めて待ち、以後の submit を断る", async () => {
+    const { runId } = await manager.submit(config(repo, [task("long", "sleep 30")]), { taskFile: "k.yaml" });
+    await new Promise((r) => setTimeout(r, 300));
+    await manager.shutdown();
+    expect(store.getRun(runId)?.status).toBe("interrupted");
+    expect(manager.active()).toEqual([]);
+    await expect(manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" })).rejects.toThrow(
+      DaemonClosedError,
+    );
+  });
+
+  test("登録の途中で shutdown しても、running のまま残る実行はない", async () => {
+    for (const delay of [0, 1, 5, 20]) {
+      const m = newManager();
+      const runId = `late-${delay}`;
+      const submitting = m.submit(config(repo, [task("long", "sleep 30")]), { taskFile: "k.yaml", runId });
+      await new Promise((r) => setTimeout(r, delay));
+      await m.shutdown();
+      // 登録の前に止まれば断り、登録の後なら試行せずに interrupted にする
+      const result = await submitting.then(
+        () => "accepted",
+        (e: unknown) => (e instanceof DaemonClosedError ? "rejected" : e),
+      );
+      expect(["accepted", "rejected"]).toContain(result);
+      const record = store.getRun(runId);
+      if (result === "accepted") expect(record?.status).toBe("interrupted");
+      else expect(record).toBeUndefined();
+      expect(m.active()).toEqual([]);
+    }
+    expect(store.listRuns().filter((r) => r.status === "running")).toEqual([]);
+  });
+
+  test("担当と違うリポジトリの実行は受け付けない", async () => {
+    const other = await initRepo();
+    await expect(manager.submit(config(other, [task("a", "true")]), { taskFile: "k.yaml" })).rejects.toThrow(
+      RepoMismatchError,
+    );
+    expect(store.listRuns()).toEqual([]);
+  });
+});
