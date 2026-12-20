@@ -76,7 +76,9 @@ export function createApp(deps: ApiDeps) {
       const run = deps.store.getRun(runId);
       if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
       return c.json({ run }, 200);
-    });
+    })
+    // 親のアプリにマウントされると notFound は引き継がれないので、ルートとして 404 を返す
+    .all("*", (c) => c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404));
 
   app.notFound((c) => c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404));
   app.onError((err, c) => {

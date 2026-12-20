@@ -1,4 +1,5 @@
 import { Store } from "@kantoku/core";
+import { Hono } from "hono";
 import { testClient } from "hono/testing";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { createApp, MAX_RUN_LIMIT, tokenMatches } from "../src/app.ts";
@@ -105,6 +106,14 @@ describe("ルート", () => {
     const res = await app().request("/api/nothing", { headers: auth });
     expect(res.status).toBe(404);
     expect(await res.json()).toMatchObject({ error: { code: "not_found" } });
+  });
+
+  test("親のアプリにマウントしても、ないパスは JSON の 404", async () => {
+    const parent = new Hono().route("/", app());
+    const res = await parent.request("/api/nothing", { headers: auth });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error: { code: "not_found" } });
+    expect((await parent.request("/api/nothing")).status).toBe(401);
   });
 
   test("想定外のエラーは 500 にし、記録する", async () => {
