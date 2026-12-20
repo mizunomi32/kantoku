@@ -51,6 +51,11 @@ export async function addWorktree(repo: string, dir: string, branch: string, com
   await git(repo, ["worktree", "add", "-b", branch, "--", dir, commit]);
 }
 
+/** worktree にコミットしていない変更があるか */
+export async function hasUncommittedChanges(worktree: string): Promise<boolean> {
+  return (await git(worktree, ["status", "--porcelain"])) !== "";
+}
+
 export async function removeWorktree(repo: string, dir: string): Promise<void> {
   await git(repo, ["worktree", "remove", "--force", "--", dir]);
 }

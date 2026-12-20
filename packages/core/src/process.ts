@@ -191,10 +191,14 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         killGroup(child, "SIGKILL");
       }
     }
-    const timer = setTimeout(() => {
+    // onSpawn の書き込みがロック待ちで止まっていた間も、時間上限に含める
+    const onTimeout = () => {
       timedOut = true;
       stop();
-    }, opts.timeoutMs);
+    };
+    const remaining = opts.timeoutMs - (Date.now() - started);
+    if (remaining <= 0 && !recordError) onTimeout();
+    const timer = setTimeout(onTimeout, Math.max(remaining, 1));
     const onAbort = () => {
       aborted = true;
       stop();
@@ -270,12 +274,15 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       lines.end();
       // 先頭のプロセスが終わっても、出力をよそへ向けた孫プロセスが残っていることがある。
       // 正常に終わったときも含めてグループごと止め、終了後に worktree を書き換えるプロセスを残さない
+      // (exit でも止めているが、exit が来ずに close だけが来る場合に備える)
       killGroup(child, "SIGKILL");
       if (logError) done();
       else log.end(done);
     };
 
     child.on("error", (err) => finish({ exitCode: null, signal: null, spawnError: err.message }));
+    // 出力を受け継いだ孫プロセスが残ると、パイプが閉じず close が来ない。先頭が終わった時点でグループごと止める
+    child.on("exit", () => killGroup(child, "SIGKILL"));
     child.on("close", (code, signal) => finish({ exitCode: code, signal }));
   });
 }

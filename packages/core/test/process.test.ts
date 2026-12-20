@@ -111,6 +111,33 @@ describe("runProcess", () => {
     expect(isAlive(leftover)).toBe(false);
   });
 
+  test("出力を受け継いだ孫プロセスが残っても、先頭が終われば待たずに返す", async () => {
+    const pidFile = path.join(dir, "inherit.pid");
+    const started = Date.now();
+    const res = await runProcess(sh(`sleep 30 & echo $! > ${pidFile}; exit 0`), opts());
+    expect(res.exitCode).toBe(0);
+    expect(res.timedOut).toBe(false);
+    expect(Date.now() - started).toBeLessThan(3000);
+    const leftover = Number(await readFile(pidFile, "utf8"));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(isAlive(leftover)).toBe(false);
+  });
+
+  test("onSpawn で待った時間も時間上限に含める", async () => {
+    // コマンドは待っている間に終わるが、終わったのは時間上限の後
+    const res = await runProcess(
+      sh("sleep 0.3"),
+      opts({
+        timeoutMs: 200,
+        onSpawn: () => {
+          // 同期の書き込みがロック待ちで止まった場合と同じく、イベントループを止める
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);
+        },
+      }),
+    );
+    expect(res.timedOut).toBe(true);
+  });
+
   test("SIGTERM を無視するプロセスは猶予の後に SIGKILL で止める", async () => {
     const res = await runProcess(sh("trap '' TERM; sleep 30"), opts({ timeoutMs: 200, killGraceMs: 200 }));
     expect(res.timedOut).toBe(true);

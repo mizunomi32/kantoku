@@ -140,6 +140,7 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE runs ADD COLUMN pid INTEGER;
   ALTER TABLE attempts ADD COLUMN pid INTEGER;
+  ALTER TABLE runs ADD COLUMN claimed_at TEXT;
   `,
 ];
 
@@ -322,6 +323,19 @@ export class Store {
         "UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND task_id = :taskId AND ended_at IS NULL",
       )
       .run({ runId, taskId, endedAt });
+  }
+
+  /**
+   * 実行を動かし始める権利を取る。running で、まだ誰も取っていなければ取って true を返す。
+   * DB の上で 1 度だけ成功するので、同じ DB を別の名前で開いても、同じ実行を二重に動かさない
+   */
+  claimRun(runId: string, at: string): boolean {
+    const result = this.db
+      .prepare(
+        "UPDATE runs SET claimed_at = :at WHERE id = :runId AND status = 'running' AND claimed_at IS NULL",
+      )
+      .run({ runId, at });
+    return Number(result.changes) === 1;
   }
 
   /**

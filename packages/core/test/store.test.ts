@@ -324,6 +324,17 @@ describe("Store", () => {
       ).toEqual([]);
     });
 
+    test("claimRun は、running の実行に 1 度だけ成功する", () => {
+      const store = open();
+      seed(store, "r", "2026-12-20T10:00:00.000Z", 111);
+      expect(store.claimRun("r", endedAt)).toBe(true);
+      expect(store.claimRun("r", endedAt)).toBe(false);
+      seed(store, "done", "2026-12-20T10:00:00.000Z", 111);
+      store.finishRun("done", "completed", endedAt);
+      expect(store.claimRun("done", endedAt)).toBe(false);
+      expect(store.claimRun("missing", endedAt)).toBe(false);
+    });
+
     test("finishRun は、閉じ損ねた試行もあわせて閉じる", () => {
       const store = open();
       seed(store, "r", "2026-12-20T10:00:00.000Z", 111);

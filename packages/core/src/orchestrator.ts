@@ -91,6 +91,8 @@ export interface PrepareOptions {
   taskFile: string;
   runId?: string;
   store: Store;
+  /** 呼び出し側で解決済みのベースのコミット。渡すと、ベースを解決し直さずにこれを使う */
+  baseCommit?: string;
 }
 
 export interface ExecuteOptions {
@@ -238,7 +240,7 @@ async function headCommit(worktree: string): Promise<string | undefined> {
  */
 export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promise<PreparedRun> {
   const repo = await repoRoot(config.repo);
-  const baseCommit = await resolveCommit(repo, config.base);
+  const baseCommit = opts.baseCommit ?? (await resolveCommit(repo, config.base));
   const runId = opts.runId ?? newRunId();
   // 登録した内容と動かす内容がずれないよう、呼び出し側の設定から切り離した写しを使う
   const snapshot = structuredClone(config);
@@ -271,27 +273,6 @@ function ioFailure(res: ProcessResult): string | undefined {
   return undefined;
 }
 
-/**
- * このプロセスで動かし始めた実行。PreparedRun の写しを渡されても二重に動かさないよう、
- * 保存先と実行 ID で覚える。メモリー上の DB は接続ごとに別物なので、Store ごとに分ける
- */
-const startedByFile = new Set<string>();
-const startedInMemory = new WeakMap<Store, Set<string>>();
-
-function claimRun(store: Store, runId: string): boolean {
-  if (store.file === ":memory:") {
-    const ids = startedInMemory.get(store) ?? new Set<string>();
-    startedInMemory.set(store, ids);
-    if (ids.has(runId)) return false;
-    ids.add(runId);
-    return true;
-  }
-  const key = `${path.resolve(store.file)}\0${runId}`;
-  if (startedByFile.has(key)) return false;
-  startedByFile.add(key);
-  return true;
-}
-
 /** 準備済みの実行が、渡された保存先にまだ動かしていない状態で記録されているか確かめる */
 function checkPrepared(prepared: PreparedRun, store: Store): void {
   const record = store.getRun(prepared.runId);
@@ -308,7 +289,8 @@ function checkPrepared(prepared: PreparedRun, store: Store): void {
       `実行 ${prepared.runId} の記録が準備したときと違います。prepareRun と同じ保存先を渡してください`,
     );
   }
-  if (!claimRun(store, prepared.runId)) throw new Error(`実行 ${prepared.runId} はすでに動かしています`);
+  if (!store.claimRun(prepared.runId, now()))
+    throw new Error(`実行 ${prepared.runId} はすでに動かしています`);
 }
 
 /**
@@ -350,10 +332,12 @@ export async function executeRun(prepared: PreparedRun, opts: ExecuteOptions): P
 /** 記録を作って、そのまま実行する */
 export async function runTasks(config: RunConfig, opts: RunOptions): Promise<RunRecord> {
   let store = opts.store;
+  let baseCommit: string | undefined;
   if (!store) {
-    // ベースが間違っているときに .kantoku/ を作らないよう、DB を開く前に確かめる
+    // ベースが間違っているときに .kantoku/ を作らないよう、DB を開く前に確かめる。
+    // 確かめたコミットをそのまま使い、その間に参照が動いても別のコミットで動かさない
     const repo = await repoRoot(config.repo);
-    await resolveCommit(repo, config.base);
+    baseCommit = await resolveCommit(repo, config.base);
     store = Store.forRepo(repo);
   }
   try {
@@ -361,6 +345,7 @@ export async function runTasks(config: RunConfig, opts: RunOptions): Promise<Run
       taskFile: opts.taskFile,
       store,
       ...(opts.runId ? { runId: opts.runId } : {}),
+      ...(baseCommit ? { baseCommit } : {}),
     });
     return await executeRun(prepared, { ...opts, store });
   } finally {

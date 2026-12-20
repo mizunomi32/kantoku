@@ -1,4 +1,4 @@
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
 import { adapters } from "../src/agents.ts";
@@ -368,6 +368,44 @@ describe("prepareRun と executeRun", () => {
       // 写しを渡しても同じ
       await expect(executeRun({ ...prepared }, { store })).rejects.toThrow("すでに動かしています");
       expect((await first).status).toBe("completed");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("同じ DB を別の名前で開いても、同じ実行は二重に動かない", async () => {
+    const store = Store.forRepo(repo);
+    const alias = path.join(shared, "alias");
+    await symlink(path.join(repo, ".kantoku"), alias);
+    const other = new Store(path.join(alias, "kantoku.db"));
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-alias",
+        store,
+      });
+      const first = executeRun(prepared, { store });
+      await expect(executeRun(prepared, { store: other })).rejects.toThrow("すでに動かしています");
+      expect((await first).status).toBe("completed");
+    } finally {
+      other.close();
+      store.close();
+    }
+  });
+
+  test("prepareRun に解決済みのコミットを渡すと、ベースを解決し直さない", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const first = await git(repo, ["rev-list", "--max-parents=0", "HEAD"]);
+      const prepared = await prepareRun(config([task("a", "true")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-base",
+        store,
+        baseCommit: first,
+      });
+      expect(prepared.baseCommit).toBe(first);
+      expect(store.getRun("run-base")?.baseCommit).toBe(first);
+      store.closeRun("run-base", new Date().toISOString());
     } finally {
       store.close();
     }
