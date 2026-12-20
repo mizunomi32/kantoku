@@ -328,6 +328,11 @@ function checkPrepared(prepared: PreparedRun, store: Store): void {
         t.attempts.length === 0,
     );
   if (!ok) {
+    // 読んだあとで、ほかの呼び出しが動かし始めたのかもしれない。claimed_at は一度付くと消えないので、読み直して確かめる
+    const latest = store.getRun(prepared.runId);
+    if (latest?.claimedAt !== undefined && latest.repo === prepared.repo) {
+      throw new RunAlreadyStartedError(prepared.runId);
+    }
     throw new Error(
       `実行 ${prepared.runId} の記録が準備したときと違います。prepareRun と同じ保存先を渡してください`,
     );

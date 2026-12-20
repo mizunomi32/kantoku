@@ -448,7 +448,20 @@ export class Store {
       .run(params);
   }
 
+  /**
+   * 実行の記録を返す。runs・tasks・attempts を 1 つの読み取りトランザクションで読むので、
+   * 別のプロセスが途中で書き込んでも、ある時点の記録として食い違わない
+   */
   getRun(runId: string): RunRecord | undefined {
+    this.db.exec("BEGIN");
+    try {
+      return this.readRun(runId);
+    } finally {
+      this.db.exec("COMMIT");
+    }
+  }
+
+  private readRun(runId: string): RunRecord | undefined {
     const run = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(runId) as Row | undefined;
     if (!run) return undefined;
     const attempts = this.db

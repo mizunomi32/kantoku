@@ -366,6 +366,33 @@ describe("prepareRun と executeRun", () => {
     }
   });
 
+  test("動かし始める前の記録を読んだあとで進んでいても、すでに動いているとして断る", async () => {
+    // 1 回目の読み取りだけ、ほかの呼び出しが動かし始める直前の記録を返す (読んだ直後に先を越された場合)
+    class StaleStore extends Store {
+      stale = false;
+      override getRun(runId: string) {
+        const record = super.getRun(runId);
+        if (!this.stale || !record) return record;
+        this.stale = false;
+        const { claimedAt: _, ...rest } = record;
+        return rest;
+      }
+    }
+    const store = new StaleStore(path.join(repo, ".kantoku", "kantoku.db"));
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-stale",
+        store,
+      });
+      expect((await executeRun(prepared, { store })).status).toBe("completed");
+      store.stale = true;
+      await expect(executeRun(prepared, { store })).rejects.toBeInstanceOf(RunAlreadyStartedError);
+    } finally {
+      store.close();
+    }
+  });
+
   test("準備した設定は凍結し、記録と違う設定では動かさない", async () => {
     const store = Store.forRepo(repo);
     try {
