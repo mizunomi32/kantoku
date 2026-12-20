@@ -22,6 +22,11 @@ export interface RunProcessOptions {
   signal?: AbortSignal;
   /** SIGTERM を送ってから SIGKILL を送るまでの猶予 */
   killGraceMs?: number;
+  /**
+   * 先頭のプロセスが終わってから、出力が閉じるのを待つ時間。
+   * これを過ぎても閉じなければ、読むのをやめて結果を返す
+   */
+  closeGraceMs?: number;
   /** 保持する JSON イベントの最大数 (古いものから捨てる) */
   maxEvents?: number;
   /** 保持する出力の末尾の文字数 */
@@ -131,6 +136,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
   const maxEvents = opts.maxEvents ?? 500;
   const tailChars = opts.tailChars ?? 8000;
   const killGraceMs = opts.killGraceMs ?? 10_000;
+  const closeGraceMs = opts.closeGraceMs ?? 2_000;
   if (!(opts.timeoutMs >= 1 && opts.timeoutMs <= MAX_TIMEOUT_MS)) {
     return Promise.reject(
       new RangeError(`timeoutMs は 1〜${MAX_TIMEOUT_MS} の範囲で指定してください: ${opts.timeoutMs}`),
@@ -149,6 +155,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let logError: string | undefined;
     let recordError: string | undefined;
     let killTimer: NodeJS.Timeout | undefined;
+    let closeTimer: NodeJS.Timeout | undefined;
     let exit: Pick<ProcessResult, "exitCode" | "signal" | "spawnError"> | undefined;
 
     const appendTail = (s: string) => {
@@ -267,6 +274,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       active.delete(child);
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (closeTimer) clearTimeout(closeTimer);
       opts.signal?.removeEventListener("abort", onAbort);
       const rest = outDecoder.end();
       appendTail(rest + errDecoder.end());
@@ -282,7 +290,15 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
 
     child.on("error", (err) => finish({ exitCode: null, signal: null, spawnError: err.message }));
     // 出力を受け継いだ孫プロセスが残ると、パイプが閉じず close が来ない。先頭が終わった時点でグループごと止める
-    child.on("exit", () => killGroup(child, "SIGKILL"));
+    child.on("exit", (code, signal) => {
+      killGroup(child, "SIGKILL");
+      // setsid などで別のグループに移った子孫は止められず、出力を持ったまま残ることがある。
+      // 待ち続けると実行の枠を返せないので、しばらく待って閉じなければ読むのをやめて返す
+      closeTimer = setTimeout(() => {
+        for (const s of streams) s.destroy();
+        finish({ exitCode: code, signal });
+      }, closeGraceMs);
+    });
     child.on("close", (code, signal) => finish({ exitCode: code, signal }));
   });
 }

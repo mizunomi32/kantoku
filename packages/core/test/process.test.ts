@@ -123,6 +123,27 @@ describe("runProcess", () => {
     expect(isAlive(leftover)).toBe(false);
   });
 
+  test("別のセッションに移った子が出力を持ったまま残っても、しばらく待って返す", async () => {
+    const pidFile = path.join(dir, "escaped.pid");
+    const started = Date.now();
+    const res = await runProcess(
+      sh(`setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' & sleep 0.2; exit 0`),
+      opts({ closeGraceMs: 300 }),
+    );
+    const escaped = Number(await readFile(pidFile, "utf8"));
+    try {
+      expect(res.exitCode).toBe(0);
+      expect(res.timedOut).toBe(false);
+      expect(Date.now() - started).toBeLessThan(3000);
+    } finally {
+      try {
+        process.kill(escaped, "SIGKILL");
+      } catch {
+        // すでに終わっている
+      }
+    }
+  });
+
   test("onSpawn で待った時間も時間上限に含める", async () => {
     // コマンドは待っている間に終わるが、終わったのは時間上限の後
     const res = await runProcess(
