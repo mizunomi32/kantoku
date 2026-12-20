@@ -1,5 +1,4 @@
-import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
 import {
@@ -14,7 +13,7 @@ import {
   repoRoot,
   resolveCommit,
 } from "../src/git.ts";
-import { initRepo } from "./helpers.ts";
+import { initRepo, tempDir } from "./helpers.ts";
 
 let repo: string;
 beforeEach(async () => {
@@ -32,7 +31,7 @@ describe("git", () => {
     expect(await repoRoot(repo)).toBe(repo);
     expect(await resolveCommit(repo, "HEAD")).toMatch(/^[0-9a-f]{40}$/);
     await expect(resolveCommit(repo, "no-such-branch")).rejects.toBeInstanceOf(GitError);
-    const notRepo = await mkdtemp(path.join(tmpdir(), "kantoku-nogit-"));
+    const notRepo = await tempDir("nogit");
     await expect(repoRoot(notRepo)).rejects.toBeInstanceOf(GitError);
   });
 

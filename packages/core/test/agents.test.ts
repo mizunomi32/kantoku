@@ -1,14 +1,14 @@
-import { chmod, mkdir, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
 import { type AgentContext, adapters, claudeAdapter, codexAdapter, commandAdapter } from "../src/agents.ts";
 import type { AgentSettings, TaskSpec } from "../src/config.ts";
 import { type ProcessResult, runProcess } from "../src/process.ts";
+import { tempDir } from "./helpers.ts";
 
 let dir: string;
 beforeEach(async () => {
-  dir = await mkdtemp(path.join(tmpdir(), "kantoku-agents-"));
+  dir = await tempDir("agents");
 });
 
 function ctx(

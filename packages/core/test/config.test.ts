@@ -1,8 +1,8 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 import { ConfigError, loadConfig, parseConfig } from "../src/config.ts";
+import { tempDir } from "./helpers.ts";
 
 const BASE = "/work/project";
 
@@ -144,7 +144,7 @@ tasks:
 
 describe("loadConfig", () => {
   test("repo の相対パスはタスクファイルの場所を基準にする", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "kantoku-config-"));
+    const dir = await tempDir("config");
     const file = path.join(dir, "kantoku.yaml");
     await writeFile(file, "repo: ./app\ntasks:\n  - id: a\n    prompt: A\n");
     const config = await loadConfig(file);

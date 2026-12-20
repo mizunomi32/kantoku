@@ -1,13 +1,13 @@
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
 import { runProcess, type SpawnSpec } from "../src/process.ts";
+import { tempDir } from "./helpers.ts";
 
 let dir: string;
 beforeEach(async () => {
-  dir = await mkdtemp(path.join(tmpdir(), "kantoku-proc-"));
+  dir = await tempDir("proc");
 });
 
 const sh = (script: string): SpawnSpec => ({ command: script, args: [], shell: true });

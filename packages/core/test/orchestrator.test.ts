@@ -1,0 +1,231 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { beforeEach, describe, expect, test } from "vitest";
+import { adapters } from "../src/agents.ts";
+import type { AgentSettings, RunConfig, TaskSpec } from "../src/config.ts";
+import { git } from "../src/git.ts";
+import {
+  buildPrompt,
+  newRunId,
+  type OrchestratorEvent,
+  runTasks,
+  WORKER_NOTE,
+  worktreePath,
+} from "../src/orchestrator.ts";
+import { Store } from "../src/store.ts";
+import { initRepo, tempDir } from "./helpers.ts";
+
+let repo: string;
+let shared: string;
+beforeEach(async () => {
+  repo = await initRepo();
+  // worktree の外に置く、テスト用の共有ディレクトリ
+  shared = await tempDir("shared");
+});
+
+/** シェルコマンドをエージェントとして動かすタスク */
+function task(id: string, run: string, extra: Partial<TaskSpec> = {}): TaskSpec {
+  const agentOptions: AgentSettings = { claude: {}, codex: {}, command: { run } };
+  return {
+    id,
+    prompt: `${id} をやって`,
+    agent: "command",
+    retries: 0,
+    timeoutMinutes: 1,
+    agentOptions,
+    ...extra,
+  };
+}
+
+function config(tasks: TaskSpec[], concurrency = 2): RunConfig {
+  return { repo, base: "HEAD", concurrency, tasks };
+}
+
+async function run(cfg: RunConfig, extra: { signal?: AbortSignal } = {}) {
+  const events: OrchestratorEvent[] = [];
+  const record = await runTasks(cfg, {
+    taskFile: path.join(repo, "kantoku.yaml"),
+    runId: "run-1",
+    killGraceMs: 200,
+    onEvent: (e) => events.push(e),
+    ...extra,
+  });
+  return { record, events };
+}
+
+const showFile = (branch: string, file: string) => git(repo, ["show", `${branch}:${file}`]);
+
+describe("buildPrompt", () => {
+  const t = task("a", "true", { prompt: "  機能を追加して\n\n" });
+
+  test("タスクのプロンプトに注意書きを付ける", () => {
+    expect(buildPrompt(t)).toBe(`  機能を追加して\n\n${WORKER_NOTE}`);
+  });
+
+  test("再試行のときは検証の失敗内容を添える", () => {
+    const prompt = buildPrompt(t, { command: "npm test", output: "\nFAIL test/a.test.ts\n" });
+    expect(prompt).toContain("検証コマンド `npm test` が失敗しました");
+    expect(prompt).toContain("```\nFAIL test/a.test.ts\n```");
+  });
+});
+
+test("newRunId は日時と乱数からなる", () => {
+  expect(newRunId(new Date(2026, 11, 20, 9, 5, 7))).toMatch(/^20261220-090507-[0-9a-f]{4}$/);
+});
+
+describe("runTasks", () => {
+  test("タスクごとの worktree で作業し、変更をブランチにコミットする", async () => {
+    const { record, events } = await run(
+      config([
+        task("alpha", 'echo "alpha" > alpha.txt', { verify: "test -f alpha.txt" }),
+        task("beta", 'printf "%s" "$KANTOKU_PROMPT" > prompt.txt'),
+      ]),
+    );
+
+    expect(record.status).toBe("completed");
+    expect(record.tasks.map((t) => [t.id, t.status])).toEqual([
+      ["alpha", "passed"],
+      ["beta", "passed"],
+    ]);
+    expect(record.tasks[0]?.diff).toEqual({ files: 1, insertions: 1, deletions: 0, commits: 1 });
+    expect(record.tasks[0]?.attempts).toMatchObject([{ attempt: 1, agentExitCode: 0, verifyExitCode: 0 }]);
+
+    expect(await showFile("kantoku/run-1/alpha", "alpha.txt")).toBe("alpha");
+    expect(await showFile("kantoku/run-1/beta", "prompt.txt")).toContain(WORKER_NOTE);
+    // 元のリポジトリの作業ツリーは汚れない (.kantoku/ は exclude に入る)
+    expect(await git(repo, ["status", "--porcelain"])).toBe("");
+
+    expect(events[0]).toEqual({ type: "run.started", runId: "run-1", taskCount: 2, concurrency: 2 });
+    expect(events.at(-1)).toEqual({ type: "run.finished", runId: "run-1", status: "completed" });
+    expect(events.filter((e) => e.type === "task.verifying")).toHaveLength(1);
+
+    // 状態は SQLite にも残る
+    const store = Store.forRepo(repo);
+    expect(store.getRun("run-1")?.tasks.map((t) => t.status)).toEqual(["passed", "passed"]);
+    store.close();
+  });
+
+  test("検証に失敗したら、失敗内容をプロンプトに添えて再試行する", async () => {
+    const agent = [
+      'if [ "$KANTOKU_ATTEMPT" = 1 ]; then echo bad > value.txt; else echo good > value.txt; fi',
+      `printf "%s" "$KANTOKU_PROMPT" > ${shared}/prompt-$KANTOKU_ATTEMPT.txt`,
+    ].join("; ");
+    const verify = 'grep -q good value.txt || { echo "value.txt is not good"; exit 1; }';
+    const { record, events } = await run(config([task("retry", agent, { verify, retries: 2 })]));
+
+    const t = record.tasks[0];
+    expect(t?.status).toBe("passed");
+    expect(t?.attempts.map((a) => a.verifyExitCode)).toEqual([1, 0]);
+    expect(t?.diff?.commits).toBe(2);
+    expect(await showFile("kantoku/run-1/retry", "value.txt")).toBe("good");
+
+    const second = await readFile(path.join(shared, "prompt-2.txt"), "utf8");
+    expect(second).toContain("value.txt is not good");
+    expect(await readFile(path.join(shared, "prompt-1.txt"), "utf8")).not.toContain("前回の試行");
+    expect(events.filter((e) => e.type === "task.retry")).toEqual([
+      {
+        type: "task.retry",
+        taskId: "retry",
+        attempt: 1,
+        reason: "検証コマンドが終了コード 1 で失敗しました",
+      },
+    ]);
+  });
+
+  test("再試行しても検証に合格しなければ failed", async () => {
+    const { record } = await run(config([task("never", "echo x >> x.txt", { verify: "false", retries: 1 })]));
+    expect(record.tasks[0]).toMatchObject({
+      status: "failed",
+      error: "検証コマンドが終了コード 1 で失敗しました",
+    });
+    expect(record.tasks[0]?.attempts).toHaveLength(2);
+  });
+
+  test("何も変更しなければ no-changes、変更なしで異常終了すれば error", async () => {
+    const { record } = await run(
+      config([
+        task("idle", "echo nothing to do"),
+        task("idle-verified", "true", { verify: "true" }),
+        task("crash", "echo boom >&2; exit 3"),
+      ]),
+    );
+    expect(record.tasks.map((t) => [t.id, t.status, t.error])).toEqual([
+      ["idle", "no-changes", undefined],
+      ["idle-verified", "no-changes", undefined],
+      ["crash", "error", "エージェントが終了コード 3 で終了しました"],
+    ]);
+  });
+
+  test("時間切れなら timeout。それまでの変更はコミットして残す", async () => {
+    const { record } = await run(
+      config([task("slow", "echo partial > partial.txt; sleep 30", { timeoutMinutes: 0.005, retries: 2 })]),
+    );
+    expect(record.tasks[0]).toMatchObject({ status: "timeout" });
+    expect(record.tasks[0]?.attempts).toMatchObject([{ timedOut: true }]);
+    expect(await showFile("kantoku/run-1/slow", "partial.txt")).toBe("partial");
+  });
+
+  test("同時に動かすエージェントの数を守る", async () => {
+    const agent = [
+      `echo start >> ${shared}/log`,
+      "sleep 0.3",
+      `echo end >> ${shared}/log`,
+      "echo done > done.txt",
+    ].join("; ");
+    const tasks = ["t1", "t2", "t3", "t4", "t5"].map((id) => task(id, agent));
+    const { record } = await run(config(tasks, 2));
+    expect(record.tasks.every((t) => t.status === "passed")).toBe(true);
+
+    let running = 0;
+    let max = 0;
+    for (const line of (await readFile(path.join(shared, "log"), "utf8")).trim().split("\n")) {
+      running += line === "start" ? 1 : -1;
+      max = Math.max(max, running);
+    }
+    expect(max).toBe(2);
+  });
+
+  test("中断すると、実行中のエージェントを止め、残りのタスクも interrupted にする", async () => {
+    const ac = new AbortController();
+    const started = run(
+      config([task("long-1", "sleep 30"), task("long-2", "sleep 30"), task("queued", "true")], 2),
+      {
+        signal: ac.signal,
+      },
+    );
+    setTimeout(() => ac.abort(), 500);
+    const { record, events } = await started;
+    expect(record.status).toBe("interrupted");
+    expect(record.tasks.map((t) => t.status)).toEqual(["interrupted", "interrupted", "interrupted"]);
+    expect(record.tasks[2]?.attempts).toEqual([]);
+    expect(events.at(-1)).toEqual({ type: "run.finished", runId: "run-1", status: "interrupted" });
+  });
+
+  test("エージェントを起動できなければ error", async () => {
+    const missing = {
+      ...adapters,
+      command: {
+        ...adapters.command,
+        command: () => ({ command: "kantoku-no-such-agent", args: [], shell: false }),
+      },
+    };
+    const record = await runTasks(config([task("missing", "unused")]), {
+      taskFile: "kantoku.yaml",
+      runId: "run-1",
+      adapters: missing,
+    });
+    expect(record.tasks[0]).toMatchObject({ status: "error" });
+    expect(record.tasks[0]?.error).toMatch(/起動できません.*ENOENT/);
+  });
+
+  test("同じブランチがすでにあれば、そのタスクは error にして他は続ける", async () => {
+    await git(repo, ["branch", "kantoku/run-1/dup"]);
+    const { record } = await run(config([task("dup", "echo a > a.txt"), task("ok", "echo b > b.txt")]));
+    expect(record.tasks.map((t) => t.status)).toEqual(["error", "passed"]);
+    expect(record.tasks[0]?.error).toMatch(/git worktree add/);
+  });
+
+  test("worktree は .kantoku/worktrees/<runId>/<taskId> に作る", () => {
+    expect(worktreePath("/repo", "r", "t")).toBe(path.join("/repo", ".kantoku", "worktrees", "r", "t"));
+  });
+});

@@ -1,9 +1,8 @@
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
 import { Store } from "../src/store.ts";
+import { tempDir } from "./helpers.ts";
 
 const stores: Store[] = [];
 afterEach(() => {
@@ -166,7 +165,7 @@ describe("Store", () => {
   });
 
   test("ファイルに保存し、開き直しても読める。スキーマのバージョンを記録する", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "kantoku-store-"));
+    const dir = await tempDir("store");
     const file = path.join(dir, "nested", "kantoku.db");
     const first = new Store(file);
     seed(first);
@@ -182,7 +181,7 @@ describe("Store", () => {
   });
 
   test("forRepo はリポジトリの .kantoku/kantoku.db を使う", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "kantoku-store-"));
+    const dir = await tempDir("store");
     const store = Store.forRepo(dir);
     stores.push(store);
     expect(store.file).toBe(path.join(dir, ".kantoku", "kantoku.db"));
