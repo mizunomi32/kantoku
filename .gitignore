@@ -1,0 +1,30 @@
+# 依存パッケージとビルド成果物
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+
+# kantoku の実行データ (worktree・エージェントのログ・状態DB)
+.kantoku/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# 秘密情報
+.env
+.env.*
+!.env.example
+
+# ログ
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# エディタ・OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db

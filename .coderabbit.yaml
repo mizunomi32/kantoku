@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "ja-JP"
+tone_instructions: "簡潔に、根拠を添えて指摘してください。"
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "packages/core/**"
+      instructions: |
+        オーケストレーター本体です。Hono や React などのフレームワークに依存しないことを確認してください。
+        子プロセスの終了・タイムアウト・中断の処理漏れ、git worktree の後片付け漏れに注意してください。
+    - path: "**/*.ts"
+      instructions: |
+        シェルコマンドを組み立てる箇所では、ユーザー入力 (プロンプトやタスク ID) がそのままシェルに渡らないか確認してください。
+chat:
+  auto_reply: true
