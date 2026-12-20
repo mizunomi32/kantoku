@@ -339,6 +339,95 @@ describe("prepareRun と executeRun", () => {
       store.close();
     }
   });
+
+  test("prepareRun は設定の写しを返し、呼び出し側があとで書き換えても影響しない", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const original = config([task("a", "echo a > a.txt")]);
+      const prepared = await prepareRun(original, { taskFile: "kantoku.yaml", runId: "run-s", store });
+      (original.tasks[0] as TaskSpec).id = "changed";
+      original.tasks.push(task("extra", "true"));
+      expect(prepared.config.tasks.map((t) => t.id)).toEqual(["a"]);
+      const record = await executeRun(prepared, { store });
+      expect(record.tasks.map((t) => [t.id, t.status])).toEqual([["a", "passed"]]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("同じ PreparedRun を二度動かそうとすると失敗する", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-twice",
+        store,
+      });
+      const first = executeRun(prepared, { store });
+      await expect(executeRun(prepared, { store })).rejects.toThrow("すでに動かしています");
+      expect((await first).status).toBe("completed");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("準備したときと別の保存先を渡すと、何もせずに失敗する", async () => {
+    const store = Store.forRepo(repo);
+    const other = new Store(path.join(shared, "other.db"));
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-other",
+        store,
+      });
+      const events: string[] = [];
+      await expect(
+        executeRun(prepared, { store: other, onEvent: (e) => events.push(e.type) }),
+      ).rejects.toThrow("記録が準備したときと違います");
+      expect(events).toEqual([]);
+      // 拒んだあとは、正しい保存先でなら動かせる
+      expect((await executeRun(prepared, { store })).status).toBe("completed");
+    } finally {
+      other.close();
+      store.close();
+    }
+  });
+
+  test("run.started の通知で例外が出ても、実行を running のまま残さない", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-throw",
+        store,
+      });
+      const onEvent = (e: { type: string }) => {
+        if (e.type === "run.started") throw new Error("listener failed");
+      };
+      await expect(executeRun(prepared, { store, onEvent })).rejects.toThrow("listener failed");
+      expect(store.getRun("run-throw")).toMatchObject({ status: "interrupted" });
+      expect(store.getRun("run-throw")?.tasks[0]?.status).toBe("interrupted");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("試行ごとに、エージェントのプロセスの ID を記録する", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-pid",
+        store,
+      });
+      const record = await executeRun(prepared, { store });
+      const pid = record.tasks[0]?.attempts[0]?.pid;
+      expect(pid).toBeGreaterThan(0);
+      expect(pid).not.toBe(process.pid);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 test("1 つのタスクの記録に失敗しても、ほかのタスクのエージェントが終わるまで待ってから失敗を返す", async () => {
@@ -358,8 +447,10 @@ test("1 つのタスクの記録に失敗しても、ほかのタスクのエー
     await expect(failure).rejects.toThrow("disk full");
     // 失敗を返した時点で、ほかのタスクのエージェントは終わっている
     await expect(readFile(marker)).resolves.toBeDefined();
-    // 実行は running のまま残らない
-    expect(store.getRun("run-f")?.status).toBe("interrupted");
+    // 実行は running のまま残らず、失敗したタスクの試行も閉じている
+    const run = store.getRun("run-f");
+    expect(run?.status).toBe("interrupted");
+    expect(run?.tasks.flatMap((t) => t.attempts).every((a) => a.endedAt !== undefined)).toBe(true);
   } finally {
     store.close();
   }

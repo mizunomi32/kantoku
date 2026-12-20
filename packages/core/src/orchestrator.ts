@@ -240,18 +240,20 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
   const repo = await repoRoot(config.repo);
   const baseCommit = await resolveCommit(repo, config.base);
   const runId = opts.runId ?? newRunId();
+  // 登録した内容と動かす内容がずれないよう、呼び出し側の設定から切り離した写しを使う
+  const snapshot = structuredClone(config);
   await ensureExcluded(repo, ".kantoku/");
   opts.store.createRun({
     id: runId,
     repo,
-    baseRef: config.base,
+    baseRef: snapshot.base,
     baseCommit,
     taskFile: path.resolve(opts.taskFile),
-    concurrency: config.concurrency,
+    concurrency: snapshot.concurrency,
     status: "running",
     startedAt: now(),
     pid: process.pid,
-    tasks: config.tasks.map((t) => ({
+    tasks: snapshot.tasks.map((t) => ({
       id: t.id,
       agent: t.agent,
       status: "pending" as const,
@@ -259,7 +261,30 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
       worktree: worktreePath(repo, runId, t.id),
     })),
   });
-  return { runId, repo, baseCommit, config };
+  return { runId, repo, baseCommit, config: snapshot };
+}
+
+/** executeRun に一度渡した PreparedRun。同じ実行を二重に動かさない */
+const started = new WeakSet<PreparedRun>();
+
+/** 準備済みの実行が、渡された保存先にまだ動かしていない状態で記録されているか確かめる */
+function checkPrepared(prepared: PreparedRun, store: Store): void {
+  if (started.has(prepared)) throw new Error(`実行 ${prepared.runId} はすでに動かしています`);
+  const record = store.getRun(prepared.runId);
+  const ids = prepared.config.tasks.map((t) => t.id);
+  const ok =
+    record !== undefined &&
+    record.repo === prepared.repo &&
+    record.baseCommit === prepared.baseCommit &&
+    record.status === "running" &&
+    record.tasks.length === ids.length &&
+    record.tasks.every((t, i) => t.id === ids[i] && t.status === "pending" && t.attempts.length === 0);
+  if (!ok) {
+    throw new Error(
+      `実行 ${prepared.runId} の記録が準備したときと違います。prepareRun と同じ保存先を渡してください`,
+    );
+  }
+  started.add(prepared);
 }
 
 /**
@@ -274,10 +299,11 @@ export async function executeRun(prepared: PreparedRun, opts: ExecuteOptions): P
   const onEvent = opts.onEvent ?? (() => {});
   const emit = (data: OrchestratorEventData) => onEvent({ ...data, runId, at: now() });
 
-  emit({ type: "run.started", taskCount: config.tasks.length, concurrency: config.concurrency });
+  checkPrepared(prepared, store);
   const runner = new TaskRunner({ repo, runId, baseCommit, store, adapters, emit, opts });
   let status: RunRecord["status"];
   try {
+    emit({ type: "run.started", taskCount: config.tasks.length, concurrency: config.concurrency });
     await runPool(config.tasks, config.concurrency, (task) => runner.run(task));
     status = opts.signal?.aborted ? "interrupted" : "completed";
     store.finishRun(runId, status, now());
@@ -352,6 +378,12 @@ class TaskRunner {
       result = !release || opts.signal?.aborted ? { status: "interrupted" } : await this.attempts(task);
     } catch (e) {
       result = { status: "error", error: (e as Error).message };
+      // 試行の途中で失敗した。終わっていない試行が残らないよう、できる限り閉じる
+      try {
+        store.closeOpenAttempts(runId, task.id, now());
+      } catch {
+        // DB が使えない。実行の終了処理か、次の起動時の recoverInterrupted に任せる
+      }
     } finally {
       release?.();
     }
@@ -380,10 +412,12 @@ class TaskRunner {
 
     // 時間上限は 1 回の試行 (エージェントと検証の合計) にかける
     let deadline = 0;
-    const procOpts = (logFile: string) => ({
+    const procOpts = (attempt: number, logFile: string) => ({
       cwd: worktree,
       logFile: path.join(taskDir, logFile),
       timeoutMs: Math.max(1, deadline - Date.now()),
+      // 親が落ちても子が残っていれば、recoverInterrupted がその実行を片付けないようにするため
+      onSpawn: (pid: number) => store.updateAttempt(runId, task.id, attempt, { pid }),
       ...(opts.signal ? { signal: opts.signal } : {}),
       ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
     });
@@ -400,7 +434,10 @@ class TaskRunner {
 
       deadline = Date.now() + task.timeoutMinutes * 60_000;
       const ctx = { task, prompt: buildPrompt(task, feedback), worktree, taskDir, attempt };
-      const agentRes = await runProcess(adapter.command(ctx), procOpts(attemptLogName(attempt, "agent")));
+      const agentRes = await runProcess(
+        adapter.command(ctx),
+        procOpts(attempt, attemptLogName(attempt, "agent")),
+      );
       const outcome = await adapter.outcome(ctx, agentRes);
       store.updateAttempt(runId, task.id, attempt, {
         agentExitCode: agentRes.exitCode,
@@ -450,7 +487,7 @@ class TaskRunner {
           ? await skippedVerify(path.join(taskDir, attemptLogName(attempt, "verify")))
           : await runProcess(
               { command: task.verify, args: [], shell: true },
-              procOpts(attemptLogName(attempt, "verify")),
+              procOpts(attempt, attemptLogName(attempt, "verify")),
             );
       store.updateAttempt(runId, task.id, attempt, {
         verifyExitCode:

@@ -241,7 +241,13 @@ describe("Store", () => {
       seed(store, "done", "2026-12-20T09:00:00.000Z", 111);
       store.finishRun("done", "completed", "2026-12-20T09:30:00.000Z");
 
-      expect(store.recoverInterrupted(endedAt, (pid) => pid === 222).sort()).toEqual(["dead", "no-pid"]);
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          (pid) => pid === 222,
+          () => false,
+        ),
+      ).toEqual(["dead"]);
 
       const dead = store.getRun("dead");
       expect(dead).toMatchObject({ status: "interrupted", endedAt });
@@ -250,8 +256,8 @@ describe("Store", () => {
         ["a-task", "passed"],
       ]);
       expect(dead?.tasks[0]?.attempts[0]?.endedAt).toBe(endedAt);
-      expect(store.getRun("no-pid")?.status).toBe("interrupted");
-      // 動いているプロセスの実行と、終わった実行には触れない
+      // pid のない実行、動いているプロセスの実行、終わった実行には触れない
+      expect(store.getRun("no-pid")?.status).toBe("running");
       expect(store.getRun("alive")).toMatchObject({ status: "running" });
       expect(store.getRun("alive")?.endedAt).toBeUndefined();
       expect(store.getRun("done")).toMatchObject({
@@ -259,8 +265,60 @@ describe("Store", () => {
         endedAt: "2026-12-20T09:30:00.000Z",
       });
       // 2 回目は何もしない
-      expect(store.recoverInterrupted(endedAt, () => false)).toEqual(["alive"]);
-      expect(store.recoverInterrupted(endedAt, () => false)).toEqual([]);
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        ),
+      ).toEqual(["alive"]);
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        ),
+      ).toEqual([]);
+    });
+
+    test("終わっていない試行のプロセスグループが残っている実行は片付けない", () => {
+      const store = open();
+      seed(store, "orphan", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("orphan", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("orphan", "a-task", 1, { pid: 333 });
+      seed(store, "finished-child", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("finished-child", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("finished-child", "a-task", 1, { pid: 333, endedAt: "2026-12-20T10:02:00.000Z" });
+
+      expect(store.getRun("orphan")?.tasks.find((t) => t.id === "a-task")?.attempts[0]?.pid).toBe(333);
+      // 終わった試行の pid は見ない
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          (pgid) => pgid === 333,
+        ),
+      ).toEqual(["finished-child"]);
+      expect(store.getRun("orphan")?.status).toBe("running");
+      // 子もいなくなれば片付ける
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        ),
+      ).toEqual(["orphan"]);
+    });
+
+    test("closeOpenAttempts は、そのタスクの終わっていない試行だけを閉じる", () => {
+      const store = open();
+      seed(store, "r", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("r", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.startAttempt("r", "b-task", 1, "2026-12-20T10:01:00.000Z");
+      store.closeOpenAttempts("r", "a-task", endedAt);
+      const run = store.getRun("r");
+      expect(run?.tasks.find((t) => t.id === "a-task")?.attempts[0]?.endedAt).toBe(endedAt);
+      expect(run?.tasks.find((t) => t.id === "b-task")?.attempts[0]?.endedAt).toBeUndefined();
     });
 
     test("既定では、このプロセスの実行を動いているとみなす", () => {

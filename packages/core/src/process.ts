@@ -28,6 +28,8 @@ export interface RunProcessOptions {
   tailChars?: number;
   /** stdout の JSON 行を 1 件読むたびに呼ばれる */
   onEvent?: (event: unknown) => void;
+  /** 起動できたら、プロセスグループの ID (先頭のプロセスの pid) を渡す */
+  onSpawn?: (pid: number) => void;
 }
 
 export interface ProcessResult {
@@ -127,7 +129,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
   const maxEvents = opts.maxEvents ?? 500;
   const tailChars = opts.tailChars ?? 8000;
   const killGraceMs = opts.killGraceMs ?? 10_000;
-  if (!(opts.timeoutMs > 0 && opts.timeoutMs <= MAX_TIMEOUT_MS)) {
+  if (!(opts.timeoutMs >= 1 && opts.timeoutMs <= MAX_TIMEOUT_MS)) {
     return Promise.reject(
       new RangeError(`timeoutMs は 1〜${MAX_TIMEOUT_MS} の範囲で指定してください: ${opts.timeoutMs}`),
     );
@@ -172,6 +174,13 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       env: { ...process.env, ...spec.env },
     });
     active.add(child);
+    if (child.pid !== undefined) {
+      try {
+        opts.onSpawn?.(child.pid);
+      } catch {
+        // 記録は後片付けの手がかりにすぎない。失敗しても、起動したプロセスの面倒は最後まで見る
+      }
+    }
 
     const stop = () => {
       killGroup(child, "SIGTERM");

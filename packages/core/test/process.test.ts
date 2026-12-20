@@ -165,9 +165,26 @@ describe("runProcess", () => {
     expect(res.events[1]).toEqual({ last: 1 });
   });
 
+  test("onSpawn にプロセスグループの ID を渡し、そこで例外が出ても終わるまで待つ", async () => {
+    const pids: number[] = [];
+    const res = await runProcess(
+      sh("sleep 0.2; echo ok"),
+      opts({
+        onSpawn: (pid) => {
+          pids.push(pid);
+          throw new Error("store failed");
+        },
+      }),
+    );
+    expect(pids).toHaveLength(1);
+    expect(res.exitCode).toBe(0);
+    expect(res.tail).toContain("ok");
+  });
+
   test("setTimeout に渡せない時間上限は拒否する", async () => {
     await expect(runProcess(sh("true"), opts({ timeoutMs: MAX_TIMEOUT_MS + 1 }))).rejects.toThrow(RangeError);
     await expect(runProcess(sh("true"), opts({ timeoutMs: 0 }))).rejects.toThrow(RangeError);
+    await expect(runProcess(sh("true"), opts({ timeoutMs: 0.5 }))).rejects.toThrow(RangeError);
   });
 
   test("ログを書けないときはプロセスを止めて logError を返す", async () => {
