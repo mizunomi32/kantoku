@@ -150,4 +150,13 @@ describe("loadConfig", () => {
     const config = await loadConfig(file);
     expect(config.repo).toBe(path.join(dir, "app"));
   });
+
+  test("ファイルが見つからなければ ConfigError", async () => {
+    const dir = await tempDir("config");
+    await expect(loadConfig(path.join(dir, "missing.yaml"))).rejects.toThrow(
+      /タスクファイルが見つかりません/,
+    );
+    await expect(loadConfig(dir)).rejects.toThrow(/ディレクトリです/);
+    await expect(loadConfig(dir)).rejects.toBeInstanceOf(ConfigError);
+  });
 });

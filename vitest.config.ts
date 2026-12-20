@@ -1,9 +1,12 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   resolve: {
     // ワークスペース内のパッケージはビルドせずに src を直接読む
-    conditions: ["source"],
+    alias: {
+      "@kantoku/core": fileURLToPath(new URL("./packages/core/src/index.ts", import.meta.url)),
+    },
   },
   test: {
     include: ["packages/*/test/**/*.test.ts"],

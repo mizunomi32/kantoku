@@ -176,6 +176,14 @@ export function parseConfig(text: string, baseDir: string): RunConfig {
 }
 
 export async function loadConfig(file: string): Promise<RunConfig> {
-  const text = await readFile(file, "utf8");
+  let text: string;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") throw new ConfigError(`タスクファイルが見つかりません: ${file}`);
+    if (code === "EISDIR") throw new ConfigError(`タスクファイルではなくディレクトリです: ${file}`);
+    throw e;
+  }
   return parseConfig(text, path.dirname(path.resolve(file)));
 }
