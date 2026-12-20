@@ -92,8 +92,16 @@ export async function hasUncommittedChanges(worktree: string): Promise<boolean> 
   return status !== "";
 }
 
-export async function removeWorktree(repo: string, dir: string): Promise<void> {
-  await git(repo, ["worktree", "remove", "--force", "--", dir]);
+/**
+ * worktree を削除する。force でなければ、削除する時点でも Git に変更がないことを確かめさせ、
+ * 変更があれば削除せずに失敗する (事前の確認のあとに書き込まれた変更も失わないように)
+ */
+export async function removeWorktree(
+  repo: string,
+  dir: string,
+  opts: { force?: boolean } = {},
+): Promise<void> {
+  await git(repo, ["worktree", "remove", ...(opts.force ? ["--force"] : []), "--", dir]);
 }
 
 export async function deleteBranch(repo: string, branch: string): Promise<void> {

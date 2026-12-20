@@ -298,6 +298,10 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
 }
 
 /** ログや記録の書き込みに失敗して、プロセスを止めたときのエラー */
+/** 検証コマンドが子を残して終了コード 0 で終わり、その子を止めたときの不合格の理由 */
+const STRAY_VERIFY =
+  "検証コマンドが終わったあとも子プロセスが残っていたため止めました。検証が最後まで行われていません";
+
 function ioFailure(res: ProcessResult): string | undefined {
   if (res.logError) return `ログを書き込めません: ${res.logError}`;
   if (res.recordError) return `プロセスを記録できません: ${res.recordError}`;
@@ -571,9 +575,12 @@ class TaskRunner {
               { command: task.verify, args: [], shell: true },
               procOpts(attempt, attemptLogName(attempt, "verify")),
             );
+      const strayFailed = !verifyRes.timedOut && verifyRes.exitCode === 0 && verifyRes.strayKilled === true;
       store.updateAttempt(runId, task.id, attempt, {
         verifyExitCode:
           verifyRes.timedOut || verifyRes.aborted || ioFailure(verifyRes) ? null : verifyRes.exitCode,
+        // 終了コード 0 でも不合格にした理由は、試行の履歴に残さないと後から分からない
+        ...(strayFailed ? { error: STRAY_VERIFY } : {}),
         endedAt: now(),
       });
       // 検証がファイルを書き換えることもある (フォーマッターなど)。
@@ -593,14 +600,14 @@ class TaskRunner {
       const reason = verifyRes.timedOut
         ? `検証コマンドが、試行の時間上限 (${task.timeoutMinutes} 分) までに終わりませんでした`
         : verifyRes.exitCode === 0
-          ? "検証コマンドが終わったあとも子プロセスが残っていたため止めました。検証が最後まで行われていません"
+          ? STRAY_VERIFY
           : `検証コマンドが終了コード ${verifyRes.exitCode} で失敗しました`;
       last = { status: "failed", diff, error: reason };
       feedback = {
         command: task.verify,
         output: verifyRes.tail.slice(-4000),
         // 終了コード 0 なのに不合格にした理由は、出力からは読み取れないので添える
-        ...(verifyRes.strayKilled && verifyRes.exitCode === 0 ? { reason } : {}),
+        ...(strayFailed ? { reason } : {}),
       };
       if (attempt <= task.retries) emit({ type: "task.retry", taskId: task.id, attempt, reason });
     }

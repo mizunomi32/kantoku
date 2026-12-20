@@ -1,8 +1,10 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, constants, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
 import {
+  groupState,
   killAllProcesses,
   MAX_LINE_CHARS,
   MAX_TIMEOUT_MS,
@@ -111,6 +113,40 @@ describe("runProcess", () => {
     const leftover = Number(await readFile(pidFile, "utf8"));
     await new Promise((r) => setTimeout(r, 100));
     expect(isAlive(leftover)).toBe(false);
+  });
+
+  test("groupState は、回収待ちのゾンビだけのグループを動いている子として数えない", () => {
+    const root = path.join(dir, "proc");
+    const proc = (pid: number, stat: string) => {
+      mkdirSync(path.join(root, String(pid)), { recursive: true });
+      writeFileSync(path.join(root, String(pid), "stat"), stat);
+    };
+    mkdirSync(path.join(root, "self"), { recursive: true });
+    proc(10, "10 (sh) Z 1 4242 4242 0 -1");
+    proc(11, "11 (other) S 1 5000 5000 0 -1");
+    expect(groupState(4242, root)).toBe("zombies");
+    expect(groupState(6000, root)).toBe("none");
+    // コマンド名に空白や ) が入っていても、グループを読み違えない
+    proc(12, "12 (a) b (c) R 1 4242 4242 0 -1");
+    expect(groupState(4242, root)).toBe("live");
+  });
+
+  test("ログの書き込みが進まないまま止まったら、待ち続けずにログのエラーとして返す", async () => {
+    // 読み手のいない FIFO は、開く段階で止まったままになる (止まったファイルシステムにあたる)
+    const fifo = path.join(dir, "stuck.fifo");
+    expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+    try {
+      // ログの書き込みの待ち (16 KiB) を超え、パイプ (64 KiB) には収まる量を出して終わる
+      const res = await runProcess(
+        sh("head -c 40000 /dev/zero; exit 0"),
+        opts({ logFile: fifo, closeGraceMs: 300 }),
+      );
+      expect(res.logError).toContain("進みません");
+      expect(res.exitCode).toBe(0);
+    } finally {
+      // 開くのを待っているスレッドを解放する
+      closeSync(openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK));
+    }
   });
 
   test("子を待ってから終わったときは、残った子を止めたことにしない", async () => {

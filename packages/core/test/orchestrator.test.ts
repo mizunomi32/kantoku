@@ -172,6 +172,8 @@ describe("runTasks", () => {
     expect(t?.status).toBe("failed");
     expect(t?.error).toContain("子プロセスが残っていた");
     expect(t?.attempts.map((a) => a.verifyExitCode)).toEqual([0, 0]);
+    // 終了コード 0 でも不合格にした理由は、試行の履歴にも残る
+    expect(t?.attempts[0]?.error).toContain("子プロセスが残っていた");
     // 再試行のエージェントには、終了コード 0 なのに不合格にした理由を伝える
     const second = await readFile(path.join(shared, "stray-prompt-2.txt"), "utf8");
     expect(second).toContain("不合格にした理由: 検証コマンドが終わったあとも子プロセスが残っていた");

@@ -265,7 +265,16 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
               kept = true;
               continue;
             }
-            await removeWorktree(repo, t.worktree);
+            // 確認のあとに書き込まれた変更は、削除する Git がもう一度確かめて断る
+            try {
+              await removeWorktree(repo, t.worktree, { force: values.force === true });
+            } catch (e) {
+              io.stderr(
+                `削除できないので残します: ${path.relative(repo, t.worktree)}（${e instanceof Error ? e.message : String(e)}。消すときは --force を付けてください）\n`,
+              );
+              kept = true;
+              continue;
+            }
             io.stdout(`worktree を削除: ${path.relative(repo, t.worktree)}\n`);
           }
           if (values["delete-branches"]) {

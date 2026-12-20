@@ -123,4 +123,17 @@ describe("git", () => {
     await ensureExcluded(wt, ".kantoku/");
     expect(await git(repo, ["status", "--porcelain"])).toBe("");
   });
+
+  test("removeWorktree は force でなければ、削除する時点で変更がある worktree を消さない", async () => {
+    const base = await resolveCommit(repo, "HEAD");
+    const wt = path.join(await tempDir("wt"), "w");
+    await addWorktree(repo, wt, "kantoku/r/dirty", base);
+    // 事前の確認のあとに書き込まれた変更にあたる
+    await writeFile(path.join(wt, "late.txt"), "late\n");
+    await expect(removeWorktree(repo, wt)).rejects.toThrow();
+    expect(await exists(wt)).toBe(true);
+    expect(await readFile(path.join(wt, "late.txt"), "utf8")).toBe("late\n");
+    await removeWorktree(repo, wt, { force: true });
+    expect(await exists(wt)).toBe(false);
+  });
 });

@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, readdirSync, readFileSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
 /** 起動するプロセスの指定 */
@@ -79,15 +79,47 @@ const HEAD_EVENTS = 20;
 /** 実行中のプロセス。強制終了のときにまとめて止める */
 const active = new Set<ChildProcess>();
 
-/** プロセスグループにまだプロセスが残っているか */
-function groupAlive(child: ChildProcess): boolean {
-  if (child.pid === undefined) return false;
+/**
+ * プロセスグループに残っているプロセスの様子。
+ * - none: 1 つもない
+ * - zombies: 終わって回収を待っているもの (ゾンビ) だけ
+ * - live: まだ動いているものがある
+ *
+ * /proc を読める OS (Linux) ではゾンビと動いているものを分けて数える。
+ * 読めない OS では kill(-pgid, 0) で、いるかどうかだけを見て、いれば live とする
+ */
+export function groupState(pgid: number, procRoot = "/proc"): "none" | "zombies" | "live" {
+  let entries: string[];
   try {
-    process.kill(-child.pid, 0);
-    return true;
+    entries = readdirSync(procRoot);
   } catch {
-    return false;
+    try {
+      process.kill(-pgid, 0);
+      return "live";
+    } catch {
+      return "none";
+    }
   }
+  let zombies = false;
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat: string;
+    try {
+      stat = readFileSync(`${procRoot}/${name}/stat`, "utf8");
+    } catch {
+      // 読む間に終わったプロセス
+      continue;
+    }
+    // 「pid (コマンド名) 状態 親pid グループ ...」。コマンド名には空白や ) が入りうるので、最後の ) の後ろを読む
+    const fields = stat
+      .slice(stat.lastIndexOf(")") + 1)
+      .trim()
+      .split(/\s+/);
+    if (Number(fields[2]) !== pgid) continue;
+    if (fields[0] === "Z" || fields[0] === "X") zombies = true;
+    else return "live";
+  }
+  return zombies ? "zombies" : "none";
 }
 
 function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -301,6 +333,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       done();
     });
 
+    const stalledLog = () => `ログの書き込みが ${closeGraceMs} ミリ秒のあいだ進みません`;
     const finish = (r: Pick<ProcessResult, "exitCode" | "signal" | "spawnError">) => {
       if (exit) return;
       exit = r;
@@ -317,8 +350,26 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       // 正常に終わったときも含めてグループごと止め、終了後に worktree を書き換えるプロセスを残さない
       // (ふつうは exit で止めている。exit が来ずに close だけが来る場合に備える)
       kill("SIGKILL");
-      if (logError) done();
-      else log.end(done);
+      if (logError) {
+        done();
+        return;
+      }
+      log.end(done);
+      // 書き込みが止まったまま進まなければ (ファイルシステムが止まったなど)、ログの残りを書き終えるのを
+      // 待ち続けると実行の枠を返せない。closeGraceMs の間まったく進まなければ、ログを書けなかったものとして返す
+      let written = log.bytesWritten;
+      const watchLog = () => {
+        if (settled) return;
+        if (log.bytesWritten !== written) {
+          written = log.bytesWritten;
+          setTimeout(watchLog, closeGraceMs).unref();
+          return;
+        }
+        logError = stalledLog();
+        log.destroy();
+        done();
+      };
+      setTimeout(watchLog, closeGraceMs).unref();
     };
 
     child.on("error", (err) => finish({ exitCode: null, signal: null, spawnError: err.message }));
@@ -327,18 +378,35 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       // 先頭が終わったあとは時間切れにしない。出力を待つ間に上限を過ぎても、正常な終了を timeout にしない
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      // 先頭が後始末をせずに終わり、子が残っていたことを記録してから止める
-      strayKilled = groupAlive(child);
-      kill("SIGKILL");
+      // 先頭が後始末をせずに終わり、まだ動いている子が残っていたことを記録してから止める。
+      // 回収待ちのゾンビだけなら、止める処理は残っていないので数えない
+      const state = child.pid === undefined ? "none" : groupState(child.pid);
+      strayKilled = state === "live";
+      // グループに 1 つもいなければ送らない。グループ番号はもう空いていて、別のグループに再利用されうる
+      // (ゾンビでも残っていれば番号は使われたままなので、送っても別のグループには届かない)
+      if (state !== "none") kill("SIGKILL");
       groupStopped = true;
       // 止めたグループは、2 回目の Ctrl-C などでまとめて止める対象から外す
       active.delete(child);
       // setsid などで別のグループに移った子孫は止められず、出力を持ったまま残ることがある。
       // 待ち続けると実行の枠を返せないので、しばらく待って閉じなければ読むのをやめて返す
+      // ログの書き込みが進んでいるかを見るため、待ち始めた時点で書けていた量を覚えておく
+      let written = log.bytesWritten;
       const giveUp = () => {
-        // ログの書き込み待ちで読むのを止めているだけなら、読み終わるまで待ち直す
         if (draining) {
-          closeTimer = setTimeout(giveUp, closeGraceMs);
+          // ログの書き込み待ちで読むのを止めているだけなら、読み終わるまで待ち直す
+          if (log.bytesWritten !== written) {
+            written = log.bytesWritten;
+            closeTimer = setTimeout(giveUp, closeGraceMs);
+            return;
+          }
+          // 書き込みが closeGraceMs の間まったく進まないなら (ファイルシステムが止まったなど)、
+          // 待ち続けると実行の枠を返せないので、ログを書けなかったものとして打ち切る
+          logError = stalledLog();
+          draining = false;
+          log.destroy();
+          for (const s of streams) s.destroy();
+          finish({ exitCode: code, signal });
           return;
         }
         outputCut = true;
