@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -30,4 +31,19 @@ export async function initRepo(): Promise<string> {
   await git(dir, ["add", "."]);
   await git(dir, ["commit", "-q", "-m", "init"]);
   return dir;
+}
+
+/** setsid が使えるか。別のセッションに移る子を作るテストは、使えないときは飛ばす */
+export const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
+
+/**
+ * 別のセッションに移って出力を持ったまま 30 秒残る子を起動し、移り終えるまで待つシェルの断片。
+ * 子は移ったあとで自分の pid を pidFile に書くので、それを (上限付きで) 待ってから先へ進む。
+ * 固定の sleep だと、移る前に先頭が終わってグループごと止められることがある
+ */
+export function escapedChild(pidFile: string): string {
+  return [
+    `setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' &`,
+    `i=0; while [ ! -s ${pidFile} ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done`,
+  ].join(" ");
 }

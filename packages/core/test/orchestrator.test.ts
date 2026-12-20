@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
@@ -20,7 +19,7 @@ import {
   worktreePath,
 } from "../src/orchestrator.ts";
 import { Store } from "../src/store.ts";
-import { initRepo, tempDir } from "./helpers.ts";
+import { escapedChild, hasSetsid, initRepo, tempDir } from "./helpers.ts";
 
 let repo: string;
 let shared: string;
@@ -542,29 +541,23 @@ describe("prepareRun と executeRun", () => {
     }
   });
 
-  test.skipIf(spawnSync("sh", ["-c", "command -v setsid"]).status !== 0)(
-    "出力を最後まで読めなかった試行は、結果をそのまま信じず error にする",
-    async () => {
-      const pidFile = path.join(repo, "..", `escaped-${path.basename(repo)}.pid`);
+  test.skipIf(!hasSetsid)("出力を最後まで読めなかった試行は、結果をそのまま信じず error にする", async () => {
+    const pidFile = path.join(repo, "..", `escaped-${path.basename(repo)}.pid`);
+    try {
+      const record = await runTasks(config([task("a", `echo a > a.txt; ${escapedChild(pidFile)}`)]), {
+        taskFile: "k.yaml",
+      });
+      const t = record.tasks[0];
+      expect(t?.status).toBe("error");
+      expect(t?.error).toContain("出力を最後まで読めません");
+    } finally {
       try {
-        const record = await runTasks(
-          config([
-            task("a", `echo a > a.txt; setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' & sleep 0.2`),
-          ]),
-          { taskFile: "k.yaml" },
-        );
-        const t = record.tasks[0];
-        expect(t?.status).toBe("error");
-        expect(t?.error).toContain("出力を最後まで読めません");
-      } finally {
-        try {
-          process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
-        } catch {
-          // すでに終わっている
-        }
+        process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+      } catch {
+        // すでに終わっている
       }
-    },
-  );
+    }
+  });
 
   test("プロセスの ID を記録できなければ、エージェントを止めてタスクを error にする", async () => {
     class NoPidStore extends Store {

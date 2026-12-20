@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -10,14 +9,13 @@ import {
   runProcess,
   type SpawnSpec,
 } from "../src/process.ts";
-import { tempDir } from "./helpers.ts";
+import { escapedChild, hasSetsid, tempDir } from "./helpers.ts";
 
 let dir: string;
 beforeEach(async () => {
   dir = await tempDir("proc");
 });
 
-const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
 const sh = (script: string): SpawnSpec => ({ command: script, args: [], shell: true });
 const opts = (extra: Partial<Parameters<typeof runProcess>[1]> = {}) => ({
   cwd: dir,
@@ -130,10 +128,7 @@ describe("runProcess", () => {
     async () => {
       const pidFile = path.join(dir, "escaped.pid");
       const started = Date.now();
-      const res = await runProcess(
-        sh(`setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' & sleep 0.2; exit 0`),
-        opts({ closeGraceMs: 300 }),
-      );
+      const res = await runProcess(sh(`${escapedChild(pidFile)}; exit 0`), opts({ closeGraceMs: 300 }));
       const escaped = Number(await readFile(pidFile, "utf8"));
       try {
         expect(res.exitCode).toBe(0);
@@ -253,7 +248,7 @@ describe("runProcess", () => {
     async () => {
       const pidFile = path.join(dir, "late.pid");
       const res = await runProcess(
-        sh(`setsid sh -c 'echo $$ > ${pidFile}; exec sleep 30' & sleep 0.2; exit 0`),
+        sh(`${escapedChild(pidFile)}; exit 0`),
         opts({ timeoutMs: 400, closeGraceMs: 800 }),
       );
       try {
