@@ -101,7 +101,12 @@ export async function removeWorktree(
   dir: string,
   opts: { force?: boolean } = {},
 ): Promise<void> {
-  await git(repo, ["worktree", "remove", ...(opts.force ? ["--force"] : []), "--", dir]);
+  if (opts.force) {
+    await git(repo, ["worktree", "remove", "--force", "--", dir]);
+    return;
+  }
+  // 削除する Git の確認も、status.showUntrackedFiles=no などの設定で追跡していないファイルを見落とさないようにする
+  await git(repo, ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", dir]);
 }
 
 export async function deleteBranch(repo: string, branch: string): Promise<void> {

@@ -136,4 +136,14 @@ describe("git", () => {
     await removeWorktree(repo, wt, { force: true });
     expect(await exists(wt)).toBe(false);
   });
+
+  test("removeWorktree の確認は、追跡していないファイルを隠す設定があっても見落とさない", async () => {
+    await git(repo, ["config", "status.showUntrackedFiles", "no"]);
+    const base = await resolveCommit(repo, "HEAD");
+    const wt = path.join(await tempDir("wt"), "w");
+    await addWorktree(repo, wt, "kantoku/r/hidden", base);
+    await writeFile(path.join(wt, "late.txt"), "late\n");
+    await expect(removeWorktree(repo, wt)).rejects.toThrow();
+    expect(await readFile(path.join(wt, "late.txt"), "utf8")).toBe("late\n");
+  });
 });
