@@ -43,6 +43,8 @@ export interface ProcessResult {
   tail: string;
   /** ログファイルに書き込めなかったときのエラー。このときプロセスは止めている */
   logError?: string;
+  /** onSpawn が失敗したときのエラー。記録のないプロセスを残さないよう、このときもプロセスは止めている */
+  recordError?: string;
   /** stdout のうち JSON として読めた行 (末尾の maxEvents 件) */
   events: unknown[];
   /** JSON として読めた行の先頭の数件。events から捨てられても残る */
@@ -145,6 +147,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let aborted = false;
     let settled = false;
     let logError: string | undefined;
+    let recordError: string | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let exit: Pick<ProcessResult, "exitCode" | "signal" | "spawnError"> | undefined;
 
@@ -174,19 +177,20 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       env: { ...process.env, ...spec.env },
     });
     active.add(child);
-    if (child.pid !== undefined) {
-      try {
-        opts.onSpawn?.(child.pid);
-      } catch {
-        // 記録は後片付けの手がかりにすぎない。失敗しても、起動したプロセスの面倒は最後まで見る
-      }
-    }
-
     const stop = () => {
       killGroup(child, "SIGTERM");
       killTimer ??= setTimeout(() => killGroup(child, "SIGKILL"), killGraceMs);
       killTimer.unref();
     };
+    // プロセスグループを記録できなければ、親が落ちたときに子が残っていても気づけない。動かし続けずに止める
+    if (child.pid !== undefined) {
+      try {
+        opts.onSpawn?.(child.pid);
+      } catch (e) {
+        recordError = (e as Error).message;
+        killGroup(child, "SIGKILL");
+      }
+    }
     const timer = setTimeout(() => {
       timedOut = true;
       stop();
@@ -234,6 +238,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         signal: exit.signal,
         ...(exit.spawnError ? { spawnError: exit.spawnError } : {}),
         ...(logError ? { logError } : {}),
+        ...(recordError ? { recordError } : {}),
         timedOut,
         aborted,
         tail,

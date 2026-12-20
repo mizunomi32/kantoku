@@ -264,12 +264,36 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
   return { runId, repo, baseCommit, config: snapshot };
 }
 
-/** executeRun に一度渡した PreparedRun。同じ実行を二重に動かさない */
-const started = new WeakSet<PreparedRun>();
+/** ログや記録の書き込みに失敗して、プロセスを止めたときのエラー */
+function ioFailure(res: ProcessResult): string | undefined {
+  if (res.logError) return `ログを書き込めません: ${res.logError}`;
+  if (res.recordError) return `プロセスを記録できません: ${res.recordError}`;
+  return undefined;
+}
+
+/**
+ * このプロセスで動かし始めた実行。PreparedRun の写しを渡されても二重に動かさないよう、
+ * 保存先と実行 ID で覚える。メモリー上の DB は接続ごとに別物なので、Store ごとに分ける
+ */
+const startedByFile = new Set<string>();
+const startedInMemory = new WeakMap<Store, Set<string>>();
+
+function claimRun(store: Store, runId: string): boolean {
+  if (store.file === ":memory:") {
+    const ids = startedInMemory.get(store) ?? new Set<string>();
+    startedInMemory.set(store, ids);
+    if (ids.has(runId)) return false;
+    ids.add(runId);
+    return true;
+  }
+  const key = `${path.resolve(store.file)}\0${runId}`;
+  if (startedByFile.has(key)) return false;
+  startedByFile.add(key);
+  return true;
+}
 
 /** 準備済みの実行が、渡された保存先にまだ動かしていない状態で記録されているか確かめる */
 function checkPrepared(prepared: PreparedRun, store: Store): void {
-  if (started.has(prepared)) throw new Error(`実行 ${prepared.runId} はすでに動かしています`);
   const record = store.getRun(prepared.runId);
   const ids = prepared.config.tasks.map((t) => t.id);
   const ok =
@@ -284,7 +308,7 @@ function checkPrepared(prepared: PreparedRun, store: Store): void {
       `実行 ${prepared.runId} の記録が準備したときと違います。prepareRun と同じ保存先を渡してください`,
     );
   }
-  started.add(prepared);
+  if (!claimRun(store, prepared.runId)) throw new Error(`実行 ${prepared.runId} はすでに動かしています`);
 }
 
 /**
@@ -444,7 +468,7 @@ class TaskRunner {
         timedOut: agentRes.timedOut,
         ...outcome,
         ...(agentRes.spawnError ? { error: agentRes.spawnError } : {}),
-        ...(agentRes.logError ? { error: `ログを書き込めません: ${agentRes.logError}` } : {}),
+        ...(ioFailure(agentRes) ? { error: ioFailure(agentRes) } : {}),
       });
 
       if (agentRes.spawnError) {
@@ -456,9 +480,10 @@ class TaskRunner {
       await commitAll(worktree, `kantoku: ${task.id} (attempt ${attempt})`);
       let diff = await diffStat(worktree, baseCommit);
 
-      if (agentRes.logError) {
+      const agentIoError = ioFailure(agentRes);
+      if (agentIoError) {
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        return { status: "error", diff, error: `ログを書き込めません: ${agentRes.logError}` };
+        return { status: "error", diff, error: agentIoError };
       }
       // git の操作を待っている間に中断されることもある
       if (agentRes.aborted || opts.signal?.aborted) {
@@ -491,7 +516,7 @@ class TaskRunner {
             );
       store.updateAttempt(runId, task.id, attempt, {
         verifyExitCode:
-          verifyRes.timedOut || verifyRes.aborted || verifyRes.logError ? null : verifyRes.exitCode,
+          verifyRes.timedOut || verifyRes.aborted || ioFailure(verifyRes) ? null : verifyRes.exitCode,
         endedAt: now(),
       });
       // 検証がファイルを書き換えることもある (フォーマッターなど)。
@@ -500,8 +525,8 @@ class TaskRunner {
         diff = await diffStat(worktree, baseCommit);
       }
 
-      if (verifyRes.logError)
-        return { status: "error", diff, error: `ログを書き込めません: ${verifyRes.logError}` };
+      const verifyIoError = ioFailure(verifyRes);
+      if (verifyIoError) return { status: "error", diff, error: verifyIoError };
       if (verifyRes.aborted || opts.signal?.aborted) return { status: "interrupted", diff };
       if (!verifyRes.timedOut && verifyRes.exitCode === 0) {
         return diff.files > 0 ? { status: "passed", diff } : { status: "no-changes", diff };

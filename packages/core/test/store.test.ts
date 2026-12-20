@@ -141,6 +141,8 @@ describe("Store", () => {
       {
         attempt: 2,
         startedAt: "2026-12-20T10:01:01.000Z",
+        // 閉じ損ねた試行は finishRun が閉じる
+        endedAt: "2026-12-20T10:05:00.000Z",
         agentExitCode: null,
         timedOut: true,
         error: "時間切れ",
@@ -308,6 +310,14 @@ describe("Store", () => {
           () => false,
         ),
       ).toEqual(["orphan"]);
+    });
+
+    test("finishRun は、閉じ損ねた試行もあわせて閉じる", () => {
+      const store = open();
+      seed(store, "r", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("r", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.finishRun("r", "completed", endedAt);
+      expect(store.getRun("r")?.tasks.find((t) => t.id === "a-task")?.attempts[0]?.endedAt).toBe(endedAt);
     });
 
     test("closeOpenAttempts は、そのタスクの終わっていない試行だけを閉じる", () => {

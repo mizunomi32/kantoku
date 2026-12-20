@@ -365,6 +365,8 @@ describe("prepareRun と executeRun", () => {
       });
       const first = executeRun(prepared, { store });
       await expect(executeRun(prepared, { store })).rejects.toThrow("すでに動かしています");
+      // 写しを渡しても同じ
+      await expect(executeRun({ ...prepared }, { store })).rejects.toThrow("すでに動かしています");
       expect((await first).status).toBe("completed");
     } finally {
       store.close();
@@ -407,6 +409,30 @@ describe("prepareRun と executeRun", () => {
       await expect(executeRun(prepared, { store, onEvent })).rejects.toThrow("listener failed");
       expect(store.getRun("run-throw")).toMatchObject({ status: "interrupted" });
       expect(store.getRun("run-throw")?.tasks[0]?.status).toBe("interrupted");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("プロセスの ID を記録できなければ、エージェントを止めてタスクを error にする", async () => {
+    class NoPidStore extends Store {
+      override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+        if (args[3].pid !== undefined) throw new Error("disk full");
+        super.updateAttempt(...args);
+      }
+    }
+    const store = new NoPidStore(path.join(repo, ".kantoku", "kantoku.db"));
+    try {
+      const record = await runTasks(config([task("a", "sleep 5; echo a > a.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-nopid",
+        store,
+      });
+      expect(record.tasks[0]).toMatchObject({
+        status: "error",
+        error: "プロセスを記録できません: disk full",
+      });
+      expect(record.tasks[0]?.attempts[0]?.endedAt).toBeDefined();
     } finally {
       store.close();
     }

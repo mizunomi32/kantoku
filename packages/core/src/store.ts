@@ -262,11 +262,17 @@ export class Store {
     });
   }
 
+  /** 実行を終える。途中の失敗で閉じ損ねた試行が残っていれば、あわせて閉じる */
   finishRun(runId: string, status: RunStatus, endedAt: string): void {
-    this.db.prepare("UPDATE runs SET status = :status, ended_at = :endedAt WHERE id = :runId").run({
-      runId,
-      status,
-      endedAt,
+    this.transaction(() => {
+      this.db.prepare("UPDATE runs SET status = :status, ended_at = :endedAt WHERE id = :runId").run({
+        runId,
+        status,
+        endedAt,
+      });
+      this.db
+        .prepare("UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL")
+        .run({ runId, endedAt });
     });
   }
 

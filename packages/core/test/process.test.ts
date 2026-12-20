@@ -165,20 +165,24 @@ describe("runProcess", () => {
     expect(res.events[1]).toEqual({ last: 1 });
   });
 
-  test("onSpawn にプロセスグループの ID を渡し、そこで例外が出ても終わるまで待つ", async () => {
+  test("onSpawn にプロセスグループの ID を渡す。記録に失敗したら、プロセスを止めて失敗を返す", async () => {
     const pids: number[] = [];
+    const ok = await runProcess(sh("echo ok"), opts({ onSpawn: (pid) => pids.push(pid) }));
+    expect(pids).toHaveLength(1);
+    expect(ok.recordError).toBeUndefined();
+
+    const started = Date.now();
     const res = await runProcess(
-      sh("sleep 0.2; echo ok"),
+      sh("sleep 5; echo late"),
       opts({
-        onSpawn: (pid) => {
-          pids.push(pid);
+        onSpawn: () => {
           throw new Error("store failed");
         },
       }),
     );
-    expect(pids).toHaveLength(1);
-    expect(res.exitCode).toBe(0);
-    expect(res.tail).toContain("ok");
+    expect(res.recordError).toBe("store failed");
+    expect(res.tail).not.toContain("late");
+    expect(Date.now() - started).toBeLessThan(4000);
   });
 
   test("setTimeout に渡せない時間上限は拒否する", async () => {
