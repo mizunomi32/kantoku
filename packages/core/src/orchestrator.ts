@@ -512,6 +512,8 @@ class TaskRunner {
   private readonly created = new Set<string>();
   /** どれかのタスクが失敗を投げた。共有の枠を待っていたタスクも、試行を始めない */
   private failed = false;
+  /** 失敗したら、共有の枠の待ち行列からこの実行のタスクを外す (ほかの実行の枠が空くのを待たずに返すため) */
+  private readonly stopWaiting = new AbortController();
 
   constructor(c: RunnerContext) {
     this.c = c;
@@ -519,13 +521,19 @@ class TaskRunner {
 
   async run(task: TaskSpec): Promise<void> {
     const { opts } = this.c;
-    // 共有の枠があれば、空くまで待つ。待っている間に中断されたら、何もせずに interrupted にする
-    const release = opts.slots ? await opts.slots.acquire(opts.signal) : () => {};
-    // 失敗を投げるときは、枠を放す前に failed を立てる。放した枠を得たタスクが、失敗した実行で新しい試行を始めないように
+    let release: (() => void) | undefined;
+    // 失敗を投げるときは、枠を放す前に failed を立て、枠を待っているほかのタスクを待ち行列から外す。
+    // 放した枠を得たタスクが、失敗した実行で新しい試行を始めないように (枠を取る処理そのものの失敗も同じ)
     try {
+      // 共有の枠があれば、空くまで待つ。待っている間に中断されるか、ほかのタスクが失敗したら、何もせずに interrupted にする
+      const wait = opts.signal
+        ? AbortSignal.any([opts.signal, this.stopWaiting.signal])
+        : this.stopWaiting.signal;
+      release = opts.slots ? await opts.slots.acquire(wait) : () => {};
       await this.settle(task, release);
     } catch (e) {
       this.failed = true;
+      this.stopWaiting.abort();
       throw e;
     } finally {
       release?.();

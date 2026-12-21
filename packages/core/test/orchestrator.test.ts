@@ -875,6 +875,78 @@ test("1 つのタスクが記録に失敗したら、共有の枠を待ってい
   }
 });
 
+test("1 つのタスクが失敗したら、ほかの実行の枠が空くのを待たずに返す", async () => {
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "a") throw new Error("disk full");
+      super.startAttempt(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  const inner = createSlots(2);
+  // ほかの実行が 1 つの枠を使い続け、b より先にもう 1 つの枠も待っている
+  const holder = await inner.acquire();
+  let other: Promise<(() => void) | undefined> | undefined;
+  let calls = 0;
+  const slots: Slots = {
+    acquire(signal) {
+      if (calls++ === 1) other = inner.acquire();
+      return inner.acquire(signal);
+    },
+  };
+  try {
+    const failure = runTasks(config([task("a", "echo x > x.txt"), task("b", "echo y > y.txt")], 2), {
+      taskFile: "k.yaml",
+      runId: "run-leave-queue",
+      store,
+      slots,
+    });
+    const timeout = new Promise((resolve) => setTimeout(() => resolve("timeout"), 3000));
+    await expect(
+      Promise.race([
+        failure.then(
+          () => "done",
+          (e: Error) => e.message,
+        ),
+        timeout,
+      ]),
+    ).resolves.toBe("disk full");
+    expect(inner.waiting).toBe(0);
+    expect(existsSync(worktreePath(repo, "run-leave-queue", "b"))).toBe(false);
+  } finally {
+    (await other)?.();
+    holder?.();
+    store.close();
+  }
+  expect(inner.active).toBe(0);
+});
+
+test("共有の枠を取る処理が失敗しても、枠を待っていたタスクは試行を始めない", async () => {
+  const marker = path.join(shared, "b-started");
+  const inner = createSlots(1);
+  let calls = 0;
+  const slots: Slots = {
+    acquire(signal) {
+      return calls++ === 2 ? Promise.reject(new Error("slots broken")) : inner.acquire(signal);
+    },
+  };
+  await expect(
+    runTasks(
+      config(
+        [
+          task("a", "sleep 0.3; echo x > x.txt"),
+          task("b", `touch ${q(marker)}; echo y > y.txt`),
+          task("c", "echo z > z.txt"),
+        ],
+        3,
+      ),
+      { taskFile: "k.yaml", runId: "run-acquire-fails", slots },
+    ),
+  ).rejects.toThrow("slots broken");
+  expect(existsSync(marker)).toBe(false);
+  expect(inner.active).toBe(0);
+});
+
 describe("片付けられずに残ったものを、ほかの失敗で隠さない", () => {
   /** created の記録に失敗し、作った worktree もロックで消せなくする Store */
   function lockingStore(runId: string, failClose: boolean) {
