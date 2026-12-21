@@ -126,6 +126,66 @@ describe("RunManager", () => {
     expect(errors.every(([id, e]) => id === runId && (e as Error).message === "hub is gone")).toBe(true);
   });
 
+  test("run.started を受けた購読者から cancel でき、active() にも出ている", async () => {
+    await manager.shutdown();
+    const seen: { cancelled?: boolean; active?: string[] } = {};
+    manager = new RunManager({
+      repo,
+      store,
+      killGraceMs: 200,
+      onEvent: (e) => {
+        if (e.type !== "run.started") return;
+        seen.active = manager.active();
+        seen.cancelled = manager.cancel(e.runId);
+      },
+    });
+    const { runId } = await manager.submit(config(repo, [task("a", "sleep 5; echo a > a.txt")]), {
+      taskFile: "kantoku.yaml",
+    });
+    const record = await manager.wait(runId);
+    expect(seen).toEqual({ active: [runId], cancelled: true });
+    expect(record?.status).toBe("interrupted");
+  });
+
+  test("onError が投げても、失敗した実行を閉じ、shutdown はほかの実行を待つ", async () => {
+    await manager.shutdown();
+    // claimRun だけ失敗させ、executeRun を拒否させる
+    const failing = Object.create(store) as Store;
+    failing.claimRun = () => {
+      throw new Error("db is locked");
+    };
+    const events: OrchestratorEvent[] = [];
+    manager = new RunManager({
+      repo,
+      store: failing,
+      killGraceMs: 200,
+      onEvent: async (e) => {
+        events.push(e);
+        throw new Error("hub is gone");
+      },
+      onError: () => {
+        throw new Error("log is gone");
+      },
+    });
+    const { runId } = await manager.submit(config(repo, [task("a", "true")]), { taskFile: "kantoku.yaml" });
+    await expect(manager.wait(runId)).resolves.toBeUndefined();
+    await expect(manager.shutdown()).resolves.toBeUndefined();
+    expect(store.getRun(runId)?.status).toBe("interrupted");
+    expect(events.at(-1)).toMatchObject({ type: "run.finished", runId, status: "interrupted" });
+  });
+
+  test("照合したリポジトリで実行し、config.repo を解決し直さない", async () => {
+    const other = await initRepo();
+    const cfg = config(repo, [task("a", "echo a > a.txt")]);
+    // 1 回目の読み出し (照合) だけ担当のリポジトリを返し、以後は別のリポジトリを返す
+    let reads = 0;
+    Object.defineProperty(cfg, "repo", { get: () => (reads++ === 0 ? repo : other), enumerable: true });
+    const { runId } = await manager.submit(cfg, { taskFile: "kantoku.yaml" });
+    const record = await manager.wait(runId);
+    expect(record?.repo).toBe(repo);
+    expect(record?.tasks[0]?.status).toBe("passed");
+  });
+
   test("担当と違うリポジトリの実行は受け付けない", async () => {
     const other = await initRepo();
     await expect(manager.submit(config(other, [task("a", "true")]), { taskFile: "k.yaml" })).rejects.toThrow(

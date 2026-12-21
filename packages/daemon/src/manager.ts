@@ -34,7 +34,7 @@ export interface RunManagerOptions {
   store: Store;
   /** 実行をまたいで同時に動かすエージェントの上限 */
   maxAgents?: number;
-  onEvent?: (event: OrchestratorEvent) => void;
+  onEvent?: (event: OrchestratorEvent) => unknown;
   /** 実行が想定外のエラーで終わったときに呼ぶ */
   onError?: (runId: string, error: unknown) => void;
   adapters?: Record<AgentKind, AgentAdapter>;
@@ -43,7 +43,7 @@ export interface RunManagerOptions {
 
 interface ActiveRun {
   controller: AbortController;
-  done: Promise<RunRecord | undefined>;
+  done: Promise<RunRecord | undefined> | undefined;
 }
 
 const now = () => new Date().toISOString();
@@ -84,44 +84,68 @@ export class RunManager {
     if (repo !== this.repo) throw new RepoMismatchError(this.repo, repo);
     if (this.closing) throw new DaemonClosedError();
     const { store } = this.opts;
-    const prepared = await prepareRun(config, {
-      taskFile: opts.taskFile,
-      store,
-      ...(opts.runId ? { runId: opts.runId } : {}),
-    });
+    // 照合したリポジトリを実行先に固定する (config.repo を解決し直さない)
+    const prepared = await prepareRun(
+      { ...config, repo },
+      {
+        taskFile: opts.taskFile,
+        store,
+        ...(opts.runId ? { runId: opts.runId } : {}),
+      },
+    );
     const { runId } = prepared;
     const controller = new AbortController();
     // 登録している間に停止が始まっていたら、動かさずに閉じる (タスクは interrupted になる)
     if (this.closing) controller.abort();
+    // executeRun は run.started を同期的に通知する。その通知から cancel や active() が効くよう、先に登録する
+    const active: ActiveRun = { controller, done: undefined };
+    this.runs.set(runId, active);
 
-    const done = executeRun(prepared, {
+    active.done = executeRun(prepared, {
       store,
       signal: controller.signal,
       slots: this.slots,
       ...(this.opts.onEvent ? { onEvent: this.opts.onEvent } : {}),
       // イベントの通知が失敗しても実行は続く。失敗はその実行のエラーとして伝える
-      onEventError: (e: unknown) => this.opts.onError?.(runId, e),
+      onEventError: (e: unknown) => this.reportError(runId, e),
       ...(this.opts.adapters ? { adapters: this.opts.adapters } : {}),
       ...(this.opts.killGraceMs !== undefined ? { killGraceMs: this.opts.killGraceMs } : {}),
     })
       .catch((e: unknown) => {
         // 残りのタスクを始めないように止め、記録が running のまま残らないように閉じる
         controller.abort();
-        this.opts.onError?.(runId, e);
+        this.reportError(runId, e);
         // ほかの呼び出しがすでに動かしている実行は、こちらで閉じない
         if (e instanceof RunAlreadyStartedError) return undefined;
         try {
           if (store.closeRun(runId, now())) {
-            this.opts.onEvent?.({ type: "run.finished", runId, status: "interrupted", at: now() });
+            this.notify(runId, { type: "run.finished", runId, status: "interrupted", at: now() });
           }
         } catch (closeError) {
-          this.opts.onError?.(runId, closeError);
+          this.reportError(runId, closeError);
         }
         return undefined;
       })
       .finally(() => this.runs.delete(runId));
-    this.runs.set(runId, { controller, done });
     return runId;
+  }
+
+  /** onError を呼ぶ。通知先が投げても、終了処理や停止の待機を止めない */
+  private reportError(runId: string, error: unknown): void {
+    try {
+      this.opts.onError?.(runId, error);
+    } catch {
+      // 通知先の失敗は無視する
+    }
+  }
+
+  /** onEvent を呼ぶ。同期の例外も非同期の拒否も、その実行のエラーとして伝える (完了は待たない) */
+  private notify(runId: string, event: OrchestratorEvent): void {
+    try {
+      Promise.resolve(this.opts.onEvent?.(event)).catch((e: unknown) => this.reportError(runId, e));
+    } catch (e) {
+      this.reportError(runId, e);
+    }
   }
 
   /** 実行を止める。動いていなければ false */

@@ -85,7 +85,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   const running = await findRunningDaemon(repo);
   if (running && running.pid !== process.pid) throw new DaemonAlreadyRunningError(running.pid);
   if (!LOOPBACK.has(host)) {
-    log(`警告: ${host} で待ち受けます。トークンを知っている人は、ネットワークからこの daemon を操作できます`);
+    log(
+      `警告: ${host} で待ち受けます。トークンを知っている人は、ネットワークからこの daemon を操作できます。` +
+        "通信は暗号化しないので、トークンと応答は経路上で読まれ得ます。SSH のトンネルなど、保護された経路を使ってください",
+    );
   }
 
   await ensureExcluded(repo, ".kantoku/");
@@ -159,6 +162,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
 /**
  * SIGTERM / SIGINT で daemon を止める。止め終わったら onStopped を呼ぶ (停止に失敗したときは error 付き)。
  * 止めている間にもう一度シグナルが来たら、エージェントのプロセスを SIGKILL で止め、forced: true で呼ぶ。
+ * シグナルはプロセス全体に届くので、これはプロセスを終えるためのもの。SIGKILL は、この daemon の実行に限らず、
+ * このプロセスの中で core が動かしているエージェントと検証のすべてに送る (1 プロセスに 1 つの daemon を前提とする)。
  * 解除する関数を返す
  */
 export function stopOnSignals(
