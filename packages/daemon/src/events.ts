@@ -17,7 +17,7 @@ export interface Replay {
 export class EventHub {
   private readonly capacity: number;
   private readonly buffer: SeqEvent[] = [];
-  private readonly listeners = new Set<(event: SeqEvent) => void>();
+  private readonly listeners = new Set<(event: SeqEvent) => unknown>();
   private seq = 0;
 
   constructor(capacity = DEFAULT_EVENT_BUFFER) {
@@ -37,10 +37,11 @@ export class EventHub {
     this.buffer.push(seqEvent);
     if (this.buffer.length > this.capacity) this.buffer.shift();
     for (const listener of this.listeners) {
+      // 1 つの購読者の失敗 (同期の例外も、返した Promise の拒否も) で、他への配信や実行を止めない
       try {
-        listener(seqEvent);
+        Promise.resolve(listener(seqEvent)).catch(() => {});
       } catch {
-        // 1 つの購読者の失敗で、他への配信や実行を止めない
+        // 上と同じ
       }
     }
     return seqEvent;
@@ -57,7 +58,7 @@ export class EventHub {
   }
 
   /** 以後のイベントを受け取る。解除する関数を返す */
-  subscribe(listener: (event: SeqEvent) => void): () => void {
+  subscribe(listener: (event: SeqEvent) => unknown): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }

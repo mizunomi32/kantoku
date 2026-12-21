@@ -152,10 +152,11 @@ describe("RunManager", () => {
 
   test("onError が投げても、失敗した実行を閉じ、shutdown はほかの実行を待つ", async () => {
     await manager.shutdown();
-    // claimRun だけ失敗させ、executeRun を拒否させる
+    // 実行 bad の claimRun だけ失敗させ、その executeRun を拒否させる
     const failing = Object.create(store) as Store;
-    failing.claimRun = () => {
-      throw new Error("db is locked");
+    failing.claimRun = (runId: string, at: string) => {
+      if (runId === "bad") throw new Error("db is locked");
+      return store.claimRun(runId, at);
     };
     const events: OrchestratorEvent[] = [];
     manager = new RunManager({
@@ -166,15 +167,32 @@ describe("RunManager", () => {
         events.push(e);
         throw new Error("hub is gone");
       },
-      onError: () => {
-        throw new Error("log is gone");
-      },
+      // 同期で投げるものと、非同期で拒否するものを交互に返す
+      onError: (() => {
+        let n = 0;
+        return () => {
+          if (n++ % 2 === 0) throw new Error("log is gone");
+          return Promise.reject(new Error("log is gone (async)"));
+        };
+      })(),
     });
-    const { runId } = await manager.submit(config(repo, [task("a", "true")]), { taskFile: "kantoku.yaml" });
+    const good = await manager.submit(config(repo, [task("a", "sleep 0.5; echo a > a.txt")]), {
+      taskFile: "kantoku.yaml",
+      runId: "good",
+    });
+    const { runId } = await manager.submit(config(repo, [task("a", "true")]), {
+      taskFile: "kantoku.yaml",
+      runId: "bad",
+    });
     await expect(manager.wait(runId)).resolves.toBeUndefined();
     await expect(manager.shutdown()).resolves.toBeUndefined();
+    // shutdown は、失敗した実行のあとも、もう 1 つの実行が終わるまで待つ
+    expect(manager.active()).toEqual([]);
+    expect(store.getRun(good.runId)?.status).not.toBe("running");
     expect(store.getRun(runId)?.status).toBe("interrupted");
-    expect(events.at(-1)).toMatchObject({ type: "run.finished", runId, status: "interrupted" });
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "run.finished", runId, status: "interrupted" }),
+    );
   });
 
   test("照合したリポジトリで実行し、config.repo を解決し直さない", async () => {

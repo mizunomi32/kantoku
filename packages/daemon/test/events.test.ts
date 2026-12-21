@@ -35,6 +35,19 @@ describe("EventHub", () => {
     expect(seen).toEqual(["task.verifying"]);
   });
 
+  test("非同期の購読者が拒否しても、ほかの購読者には届き、未処理の拒否にならない", async () => {
+    const hub = new EventHub();
+    const seen: string[] = [];
+    hub.subscribe(async () => {
+      throw new Error("boom");
+    });
+    hub.subscribe((e) => seen.push(e.type));
+    hub.publish(ev("a"));
+    // 拒否が処理されないままなら、ここで Vitest が未処理の拒否として失敗させる
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seen).toEqual(["task.verifying"]);
+  });
+
   test("since は指定した連番より後を返し、欠けていれば complete が false", () => {
     const hub = new EventHub(3);
     for (const id of ["a", "b", "c", "d", "e"]) hub.publish(ev(id));

@@ -36,7 +36,7 @@ export interface RunManagerOptions {
   maxAgents?: number;
   onEvent?: (event: OrchestratorEvent) => unknown;
   /** 実行が想定外のエラーで終わったときに呼ぶ */
-  onError?: (runId: string, error: unknown) => void;
+  onError?: (runId: string, error: unknown) => unknown;
   adapters?: Record<AgentKind, AgentAdapter>;
   killGraceMs?: number;
 }
@@ -137,10 +137,12 @@ export class RunManager {
     return runId;
   }
 
-  /** onError を呼ぶ。通知先が投げても、終了処理や停止の待機を止めない */
+  /** onError を呼ぶ。通知先が投げても、返した Promise が拒否されても、終了処理や停止の待機を止めない */
   private reportError(runId: string, error: unknown): void {
     try {
-      this.opts.onError?.(runId, error);
+      Promise.resolve(this.opts.onError?.(runId, error)).catch(() => {
+        // 通知先の失敗は無視する
+      });
     } catch {
       // 通知先の失敗は無視する
     }
