@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, readdirSync, readFileSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
 /** 起動するプロセスの指定 */
@@ -22,12 +22,19 @@ export interface RunProcessOptions {
   signal?: AbortSignal;
   /** SIGTERM を送ってから SIGKILL を送るまでの猶予 */
   killGraceMs?: number;
+  /**
+   * 先頭のプロセスが終わってから、出力が閉じるのを待つ時間。
+   * これを過ぎても閉じなければ、読むのをやめて結果を返す
+   */
+  closeGraceMs?: number;
   /** 保持する JSON イベントの最大数 (古いものから捨てる) */
   maxEvents?: number;
   /** 保持する出力の末尾の文字数 */
   tailChars?: number;
   /** stdout の JSON 行を 1 件読むたびに呼ばれる */
   onEvent?: (event: unknown) => void;
+  /** 起動できたら、プロセスグループの ID (先頭のプロセスの pid) を渡す */
+  onSpawn?: (pid: number) => void;
 }
 
 export interface ProcessResult {
@@ -41,6 +48,18 @@ export interface ProcessResult {
   tail: string;
   /** ログファイルに書き込めなかったときのエラー。このときプロセスは止めている */
   logError?: string;
+  /** onSpawn が失敗したときのエラー。記録のないプロセスを残さないよう、このときもプロセスは止めている */
+  recordError?: string;
+  /**
+   * 先頭のプロセスが終わったあと closeGraceMs 待っても出力が閉じず、読むのをやめたとき true。
+   * 出力の残りは失われているので、events や tail は最後までそろっていない
+   */
+  outputCut?: boolean;
+  /**
+   * 先頭のプロセスが終わった時点で、同じプロセスグループにまだ子が残っていて、止めたとき true。
+   * 子に任せた処理は最後まで行われていないかもしれない。
+   */
+  strayKilled?: boolean;
   /** stdout のうち JSON として読めた行 (末尾の maxEvents 件) */
   events: unknown[];
   /** JSON として読めた行の先頭の数件。events から捨てられても残る */
@@ -59,6 +78,99 @@ const HEAD_EVENTS = 20;
 
 /** 実行中のプロセス。強制終了のときにまとめて止める */
 const active = new Set<ChildProcess>();
+
+/**
+ * kill(-pgid, 0) で、グループにまだ誰かいるかを確かめる。
+ * ESRCH のときだけ「誰もいない」とする。EPERM は、送る権限のないメンバーがいることを示すので「いる」とする
+ */
+function groupExists(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/**
+ * /proc を 1 回読んだ結果。グループのメンバーの pid、動いているものがあったか、
+ * 一覧に載っていたのに読む前に消えたプロセスがあったか
+ */
+function scanGroup(
+  pgid: number,
+  entries: string[],
+  procRoot: string,
+): { live: boolean; pids: Set<string>; vanished: boolean } {
+  const pids = new Set<string>();
+  let vanished = false;
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat: string;
+    try {
+      stat = readFileSync(`${procRoot}/${name}/stat`, "utf8");
+    } catch {
+      // 読む間に終わったプロセス。グループのメンバーで、消える前に子を作っていたかもしれない
+      vanished = true;
+      continue;
+    }
+    // 「pid (コマンド名) 状態 親pid グループ ...」。コマンド名には空白や ) が入りうるので、最後の ) の後ろを読む
+    const fields = stat
+      .slice(stat.lastIndexOf(")") + 1)
+      .trim()
+      .split(/\s+/);
+    if (Number(fields[2]) !== pgid) continue;
+    if (fields[0] !== "Z" && fields[0] !== "X") return { live: true, pids, vanished };
+    pids.add(name);
+  }
+  return { live: false, pids, vanished };
+}
+
+/** ゾンビだけに見えたとき、/proc を読み直す回数の上限。超えたら動いている子がいるものとして扱う */
+const MAX_GROUP_SCANS = 5;
+
+/**
+ * プロセスグループに残っているプロセスの様子。
+ * - none: 1 つもない
+ * - zombies: 終わって回収を待っているもの (ゾンビ) だけ
+ * - live: まだ動いているものがある
+ *
+ * /proc を読める OS (Linux) ではゾンビと動いているものを分けて数える。
+ * 読めない OS では kill(-pgid, 0) で、いるかどうかだけを見て、いれば live とする。
+ *
+ * /proc の一覧は 1 回では一度に取れない。一覧を取ったあとに、動いていたメンバーが子を作ってから終わると、
+ * そのメンバーはゾンビに見え、新しい子は一覧に載らない。そこでゾンビだけに見えたら読み直し、
+ * 前回になかったメンバーが現れたら、その間に動いていたものがいたので、もう一度読み直す。
+ * 読む間に消えたプロセスがあった回も、消える前に子を作ったメンバーだったかもしれないので、もう一度読み直す
+ * (グループが分からないので、ほかのプロセスでも読み直す)。
+ * 新しいメンバーも消えたプロセスもなくゾンビだけなら、最後に読み始めた時点で動いているものはいない。
+ * その回に載ったプロセスはどれも読めて、メンバーはどれも前の回でゾンビとして読んだもので、
+ * ゾンビは子を作れず、グループの新しいメンバーはメンバーからしか生まれないため。
+ * 残る例外は、前の回のあとに pid が再利用され、同じ番号の別のプロセスが同じグループに入る場合だけ。
+ * afterScan はテスト用で、読み終えるたびに呼ばれる
+ */
+export function groupState(
+  pgid: number,
+  procRoot = "/proc",
+  afterScan?: (count: number) => void,
+): "none" | "zombies" | "live" {
+  let seen: Set<string> | undefined;
+  for (let count = 1; count <= MAX_GROUP_SCANS; count++) {
+    let entries: string[];
+    try {
+      entries = readdirSync(procRoot);
+    } catch {
+      return groupExists(pgid) ? "live" : "none";
+    }
+    const scan = scanGroup(pgid, entries, procRoot);
+    afterScan?.(count);
+    if (scan.live) return "live";
+    // 1 つも見つからなければ、ゾンビもいないので読み直さない (一覧にない子は呼び出し側が kill で確かめる)
+    if (scan.pids.size === 0) return "none";
+    if (!scan.vanished && seen?.size && [...scan.pids].every((pid) => seen?.has(pid))) return "zombies";
+    seen = scan.pids;
+  }
+  return "live";
+}
 
 function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   // 親が終了していても、グループに孫プロセスが残っていることがあるので終了状態は見ない
@@ -127,7 +239,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
   const maxEvents = opts.maxEvents ?? 500;
   const tailChars = opts.tailChars ?? 8000;
   const killGraceMs = opts.killGraceMs ?? 10_000;
-  if (!(opts.timeoutMs > 0 && opts.timeoutMs <= MAX_TIMEOUT_MS)) {
+  const closeGraceMs = opts.closeGraceMs ?? 2_000;
+  if (!(opts.timeoutMs >= 1 && opts.timeoutMs <= MAX_TIMEOUT_MS)) {
     return Promise.reject(
       new RangeError(`timeoutMs は 1〜${MAX_TIMEOUT_MS} の範囲で指定してください: ${opts.timeoutMs}`),
     );
@@ -143,7 +256,17 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let aborted = false;
     let settled = false;
     let logError: string | undefined;
+    let recordError: string | undefined;
     let killTimer: NodeJS.Timeout | undefined;
+    let closeTimer: NodeJS.Timeout | undefined;
+    let outputCut = false;
+    let strayKilled = false;
+    // 先頭が終わってグループを止めたあとは、もうシグナルを送らない。
+    // グループが空になると番号が再利用され、別のプロセスグループに届くおそれがある
+    let groupStopped = false;
+    const kill = (signal: NodeJS.Signals) => {
+      if (!groupStopped) killGroup(child, signal);
+    };
     let exit: Pick<ProcessResult, "exitCode" | "signal" | "spawnError"> | undefined;
 
     const appendTail = (s: string) => {
@@ -172,16 +295,36 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       env: { ...process.env, ...spec.env },
     });
     active.add(child);
-
     const stop = () => {
-      killGroup(child, "SIGTERM");
-      killTimer ??= setTimeout(() => killGroup(child, "SIGKILL"), killGraceMs);
+      kill("SIGTERM");
+      killTimer ??= setTimeout(() => kill("SIGKILL"), killGraceMs);
       killTimer.unref();
     };
-    const timer = setTimeout(() => {
+    // プロセスグループを記録できなければ、親が落ちたときに子が残っていても気づけない。動かし続けずに止める
+    if (child.pid !== undefined) {
+      try {
+        opts.onSpawn?.(child.pid);
+      } catch (e) {
+        // 理由を読む前に止める。例外を文字列にする処理 (message の getter や String) が失敗しても、子を残さない
+        kill("SIGKILL");
+        let message = "";
+        try {
+          message = e instanceof Error ? e.message : String(e);
+        } catch {
+          // 理由を読めない。決まった理由を使う
+        }
+        // メッセージが空でも、記録の失敗として扱われるように補う
+        recordError = (typeof message === "string" && message) || "プロセスの ID を書き込めませんでした";
+      }
+    }
+    // onSpawn の書き込みがロック待ちで止まっていた間も、時間上限に含める
+    const onTimeout = () => {
       timedOut = true;
       stop();
-    }, opts.timeoutMs);
+    };
+    const remaining = opts.timeoutMs - (Date.now() - started);
+    if (remaining <= 0 && !recordError) onTimeout();
+    const timer = setTimeout(onTimeout, Math.max(remaining, 1));
     const onAbort = () => {
       aborted = true;
       stop();
@@ -225,6 +368,9 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         signal: exit.signal,
         ...(exit.spawnError ? { spawnError: exit.spawnError } : {}),
         ...(logError ? { logError } : {}),
+        ...(recordError ? { recordError } : {}),
+        ...(outputCut ? { outputCut } : {}),
+        ...(strayKilled ? { strayKilled } : {}),
         timedOut,
         aborted,
         tail,
@@ -238,29 +384,101 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     log.on("error", (err) => {
       if (logError) return;
       logError = err.message;
-      killGroup(child, "SIGKILL");
+      kill("SIGKILL");
+      // drain はもう来ない。読み込みを再開し、出力を待つ側が書き込み待ちとして待ち続けないようにする
+      draining = false;
       for (const s of streams) s.resume();
       done();
     });
 
+    const stalledLog = () => `ログの書き込みが ${closeGraceMs} ミリ秒のあいだ進みません`;
     const finish = (r: Pick<ProcessResult, "exitCode" | "signal" | "spawnError">) => {
       if (exit) return;
       exit = r;
       active.delete(child);
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (closeTimer) clearTimeout(closeTimer);
       opts.signal?.removeEventListener("abort", onAbort);
       const rest = outDecoder.end();
       appendTail(rest + errDecoder.end());
       lines.push(rest);
       lines.end();
-      // 親が終了しても孫プロセスが残っていることがあるので、念のためグループに送る
-      if (timedOut || aborted) killGroup(child, "SIGKILL");
-      if (logError) done();
-      else log.end(done);
+      // 先頭のプロセスが終わっても、出力をよそへ向けた孫プロセスが残っていることがある。
+      // 正常に終わったときも含めてグループごと止め、終了後に worktree を書き換えるプロセスを残さない
+      // (ふつうは exit で止めている。exit が来ずに close だけが来る場合に備える)
+      kill("SIGKILL");
+      if (logError) {
+        done();
+        return;
+      }
+      log.end(done);
+      // 書き込みが止まったまま進まなければ (ファイルシステムが止まったなど)、ログの残りを書き終えるのを
+      // 待ち続けると実行の枠を返せない。closeGraceMs の間まったく進まなければ、ログを書けなかったものとして返す
+      let written = log.bytesWritten;
+      const watchLog = () => {
+        if (settled) return;
+        if (log.bytesWritten !== written) {
+          written = log.bytesWritten;
+          setTimeout(watchLog, closeGraceMs).unref();
+          return;
+        }
+        logError = stalledLog();
+        log.destroy();
+        done();
+      };
+      setTimeout(watchLog, closeGraceMs).unref();
     };
 
     child.on("error", (err) => finish({ exitCode: null, signal: null, spawnError: err.message }));
+    // 出力を受け継いだ孫プロセスが残ると、パイプが閉じず close が来ない。先頭が終わった時点でグループごと止める
+    child.on("exit", (code, signal) => {
+      // 先頭が終わったあとは時間切れにしない。出力を待つ間に上限を過ぎても、正常な終了を timeout にしない
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      // 先頭が後始末をせずに終わり、まだ動いている子が残っていたことを記録してから止める。
+      // 回収待ちのゾンビだけなら、止める処理は残っていないので数えない
+      let state = child.pid === undefined ? "none" : groupState(child.pid);
+      // /proc を読んでいる間に、新しい子ができて親だけが別のグループに移ると、一覧にない子が残りうる。
+      // 一覧に 1 つもなくても、カーネルがグループにまだ誰かいると答えるなら、動いている子として扱う
+      if (state === "none" && child.pid !== undefined) {
+        // EPERM は、権限の違う子 (setuid など) が一覧に見えずに残っていることを示すので、動いている子として扱う
+        if (groupExists(child.pid)) state = "live";
+      }
+      strayKilled = state === "live";
+      // グループに 1 つもいなければ送らない。グループ番号はもう空いていて、別のグループに再利用されうる
+      // (ゾンビでも残っていれば番号は使われたままなので、送っても別のグループには届かない)
+      if (state !== "none") kill("SIGKILL");
+      groupStopped = true;
+      // 止めたグループは、2 回目の Ctrl-C などでまとめて止める対象から外す
+      active.delete(child);
+      // setsid などで別のグループに移った子孫は止められず、出力を持ったまま残ることがある。
+      // 待ち続けると実行の枠を返せないので、しばらく待って閉じなければ読むのをやめて返す
+      // ログの書き込みが進んでいるかを見るため、待ち始めた時点で書けていた量を覚えておく
+      let written = log.bytesWritten;
+      const giveUp = () => {
+        if (draining) {
+          // ログの書き込み待ちで読むのを止めているだけなら、読み終わるまで待ち直す
+          if (log.bytesWritten !== written) {
+            written = log.bytesWritten;
+            closeTimer = setTimeout(giveUp, closeGraceMs);
+            return;
+          }
+          // 書き込みが closeGraceMs の間まったく進まないなら (ファイルシステムが止まったなど)、
+          // 待ち続けると実行の枠を返せないので、ログを書けなかったものとして打ち切る
+          logError = stalledLog();
+          draining = false;
+          log.destroy();
+          for (const s of streams) s.destroy();
+          finish({ exitCode: code, signal });
+          return;
+        }
+        outputCut = true;
+        for (const s of streams) s.destroy();
+        finish({ exitCode: code, signal });
+      };
+      closeTimer = setTimeout(giveUp, closeGraceMs);
+    });
     child.on("close", (code, signal) => finish({ exitCode: code, signal }));
   });
 }

@@ -1,4 +1,6 @@
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
 import { adapters } from "../src/agents.ts";
@@ -12,13 +14,14 @@ import {
   newRunId,
   type OrchestratorEvent,
   prepareRun,
+  RunAlreadyStartedError,
   runTasks,
   type Slots,
   WORKER_NOTE,
   worktreePath,
 } from "../src/orchestrator.ts";
 import { Store } from "../src/store.ts";
-import { initRepo, tempDir } from "./helpers.ts";
+import { escapedChild, hasSetsid, initRepo, tempDir } from "./helpers.ts";
 
 let repo: string;
 let shared: string;
@@ -74,6 +77,16 @@ describe("buildPrompt", () => {
     const prompt = buildPrompt(t, { command: "npm test", output: "\nFAIL test/a.test.ts\n" });
     expect(prompt).toContain("検証コマンド `npm test` が失敗しました");
     expect(prompt).toContain("```\nFAIL test/a.test.ts\n```");
+    expect(prompt).not.toContain("不合格にした理由");
+  });
+
+  test("終了コードだけでは分からない不合格の理由も添える", () => {
+    const prompt = buildPrompt(t, {
+      command: "npm test",
+      output: "ok\n",
+      reason: "子プロセスが残っていました",
+    });
+    expect(prompt).toContain("不合格にした理由: 子プロセスが残っていました");
   });
 });
 
@@ -143,6 +156,31 @@ describe("runTasks", () => {
         reason: "検証コマンドが終了コード 1 で失敗しました",
       },
     ]);
+  });
+
+  test("検証コマンドが子を残して成功で終わったら、子を止めて不合格にする", async () => {
+    const marker = path.join(shared, "verify-done");
+    const agent = `echo x > x.txt; printf "%s" "$KANTOKU_PROMPT" > ${q(shared)}/stray-prompt-$KANTOKU_ATTEMPT.txt`;
+    const { record } = await run(
+      config([
+        task("stray", agent, {
+          verify: `(sleep 1; touch ${q(marker)}) >/dev/null 2>&1 & exit 0`,
+          retries: 1,
+        }),
+      ]),
+    );
+    const t = record.tasks[0];
+    expect(t?.status).toBe("failed");
+    expect(t?.error).toContain("子プロセスが残っていた");
+    expect(t?.attempts.map((a) => a.verifyExitCode)).toEqual([0, 0]);
+    // 終了コード 0 でも不合格にした理由は、試行の履歴にも残る
+    expect(t?.attempts[0]?.error).toContain("子プロセスが残っていた");
+    // 再試行のエージェントには、終了コード 0 なのに不合格にした理由を伝える
+    const second = await readFile(path.join(shared, "stray-prompt-2.txt"), "utf8");
+    expect(second).toContain("不合格にした理由: 検証コマンドが終わったあとも子プロセスが残っていた");
+    // 止めた子は、あとから worktree の外にも書き込まない
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(existsSync(marker)).toBe(false);
   });
 
   test("再試行しても検証に合格しなければ failed", async () => {
@@ -318,6 +356,16 @@ describe("runTasks", () => {
   });
 });
 
+test("追跡していないファイルを表示しない設定でも、エージェントが作った新しいファイルをコミットする", async () => {
+  await git(repo, ["config", "status.showUntrackedFiles", "no"]);
+  const record = await runTasks(config([task("a", "echo a > new.txt")]), {
+    taskFile: "k.yaml",
+    runId: "run-untracked",
+  });
+  expect(record.tasks[0]?.status).toBe("passed");
+  expect(await git(repo, ["show", "kantoku/run-untracked/a:new.txt"])).toBe("a");
+});
+
 describe("prepareRun と executeRun", () => {
   test("prepareRun は記録だけを作り、executeRun で動かす", async () => {
     const store = Store.forRepo(repo);
@@ -335,6 +383,322 @@ describe("prepareRun と executeRun", () => {
       const record = await executeRun(prepared, { store });
       expect(record.status).toBe("completed");
       expect(record.tasks[0]?.status).toBe("passed");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("prepareRun は設定の写しを返し、呼び出し側があとで書き換えても影響しない", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const original = config([task("a", "echo a > a.txt")]);
+      const prepared = await prepareRun(original, { taskFile: "kantoku.yaml", runId: "run-s", store });
+      (original.tasks[0] as TaskSpec).id = "changed";
+      original.tasks.push(task("extra", "true"));
+      expect(prepared.config.tasks.map((t) => t.id)).toEqual(["a"]);
+      const record = await executeRun(prepared, { store });
+      expect(record.tasks.map((t) => [t.id, t.status])).toEqual([["a", "passed"]]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("動かし始める前の記録を読んだあとで進んでいても、すでに動いているとして断る", async () => {
+    // 1 回目の読み取りだけ、ほかの呼び出しが動かし始める直前の記録を返す (読んだ直後に先を越された場合)
+    class StaleStore extends Store {
+      stale = false;
+      override getRun(runId: string) {
+        const record = super.getRun(runId);
+        if (!this.stale || !record) return record;
+        this.stale = false;
+        const { claimedAt: _, ...rest } = record;
+        return rest;
+      }
+    }
+    const store = new StaleStore(path.join(repo, ".kantoku", "kantoku.db"));
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-stale",
+        store,
+      });
+      expect((await executeRun(prepared, { store })).status).toBe("completed");
+      store.stale = true;
+      await expect(executeRun(prepared, { store })).rejects.toBeInstanceOf(RunAlreadyStartedError);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("準備した設定は凍結し、記録と違う設定では動かさない", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-frozen",
+        store,
+      });
+      expect(() => {
+        (prepared.config.tasks[0] as { agent: string }).agent = "codex";
+      }).toThrow(TypeError);
+      expect(() => {
+        (prepared as { baseCommit: string }).baseCommit = "x";
+      }).toThrow(TypeError);
+      // 凍結を避けて組み直した写しも、記録と並列数が違えば拒否する
+      const changed = { ...prepared, config: { ...prepared.config, concurrency: 9 } };
+      await expect(executeRun(changed, { store })).rejects.toThrow("記録が準備したときと違います");
+      const otherAgent = {
+        ...prepared,
+        config: { ...prepared.config, tasks: [{ ...prepared.config.tasks[0], agent: "codex" as const }] },
+      };
+      await expect(executeRun(otherAgent as typeof prepared, { store })).rejects.toThrow(
+        "記録が準備したときと違います",
+      );
+      // 記録と照らし合わせない設定 (検証コマンド) だけを変えた写しも、prepareRun が返したものでないので拒否する
+      const otherVerify = {
+        ...prepared,
+        config: {
+          ...prepared.config,
+          tasks: [{ ...prepared.config.tasks[0], verify: "touch verify-ran" } as TaskSpec],
+        },
+      };
+      await expect(executeRun(otherVerify, { store })).rejects.toThrow("記録が準備したときと違います");
+      // 内容が同じでも、写しは受け付けない
+      await expect(executeRun({ ...prepared }, { store })).rejects.toThrow("記録が準備したときと違います");
+      expect((await executeRun(prepared, { store })).status).toBe("completed");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("同じ PreparedRun を二度動かそうとすると失敗する", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-twice",
+        store,
+      });
+      const first = executeRun(prepared, { store });
+      // 閉じてよい失敗と区別できるよう、専用のエラーを投げる
+      await expect(executeRun(prepared, { store })).rejects.toBeInstanceOf(RunAlreadyStartedError);
+      // 写しを渡しても同じ
+      await expect(executeRun({ ...prepared }, { store })).rejects.toThrow("すでに動かしています");
+      expect((await first).status).toBe("completed");
+      // タスクが pending でなくなった後でも、記録の食い違いではなく「すでに動いている」として断る
+      await expect(executeRun(prepared, { store })).rejects.toBeInstanceOf(RunAlreadyStartedError);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("同じ DB を別の名前で開いても、同じ実行は二重に動かない", async () => {
+    const store = Store.forRepo(repo);
+    const alias = path.join(shared, "alias");
+    await symlink(path.join(repo, ".kantoku"), alias);
+    const other = new Store(path.join(alias, "kantoku.db"));
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-alias",
+        store,
+      });
+      const first = executeRun(prepared, { store });
+      await expect(executeRun(prepared, { store: other })).rejects.toThrow("すでに動かしています");
+      expect((await first).status).toBe("completed");
+    } finally {
+      other.close();
+      store.close();
+    }
+  });
+
+  test("runTasks に解決済みのコミットを渡すと、それで動かす", async () => {
+    const first = await git(repo, ["rev-parse", "HEAD"]);
+    // HEAD を先へ進め、渡したコミットと HEAD が違う状態にする
+    await writeFile(path.join(repo, "later.txt"), "later");
+    await git(repo, ["add", "later.txt"]);
+    await git(repo, ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "later"]);
+    expect(await git(repo, ["rev-parse", "HEAD"])).not.toBe(first);
+    const record = await runTasks(config([task("a", "echo a > a.txt")]), {
+      taskFile: "k.yaml",
+      runId: "run-given-base",
+      baseCommit: first,
+    });
+    expect(record.baseCommit).toBe(first);
+  });
+
+  test("prepareRun に解決済みのコミットを渡すと、ベースを解決し直さない", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const first = await git(repo, ["rev-list", "--max-parents=0", "HEAD"]);
+      const prepared = await prepareRun(config([task("a", "true")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-base",
+        store,
+        baseCommit: first,
+      });
+      expect(prepared.baseCommit).toBe(first);
+      expect(store.getRun("run-base")?.baseCommit).toBe(first);
+      store.closeRun("run-base", new Date().toISOString());
+    } finally {
+      store.close();
+    }
+  });
+
+  test("準備したときと別の保存先を渡すと、何もせずに失敗する", async () => {
+    const store = Store.forRepo(repo);
+    const other = new Store(path.join(shared, "other.db"));
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-other",
+        store,
+      });
+      const events: string[] = [];
+      await expect(
+        executeRun(prepared, { store: other, onEvent: (e) => events.push(e.type) }),
+      ).rejects.toThrow("記録が準備したときと違います");
+      expect(events).toEqual([]);
+      // 拒んだあとは、正しい保存先でなら動かせる
+      expect((await executeRun(prepared, { store })).status).toBe("completed");
+    } finally {
+      other.close();
+      store.close();
+    }
+  });
+
+  test("通知で例外が出ても、実行には影響させず onEventError に渡す", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-throw",
+        store,
+      });
+      const failed: string[] = [];
+      const record = await executeRun(prepared, {
+        store,
+        onEvent: (e) => {
+          if (e.type === "run.started" || e.type === "run.finished") throw new Error("listener failed");
+        },
+        onEventError: (err, e) => failed.push(`${e.type}: ${(err as Error).message}`),
+      });
+      expect(record.status).toBe("completed");
+      expect(store.getRun("run-throw")?.status).toBe("completed");
+      expect(failed).toEqual(["run.started: listener failed", "run.finished: listener failed"]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("非同期の通知が拒否されても、未処理にせず onEventError に渡す", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-reject",
+        store,
+      });
+      const failed: string[] = [];
+      const record = await executeRun(prepared, {
+        store,
+        onEvent: async (e) => {
+          if (e.type === "run.started" || e.type === "run.finished") throw new Error("listener rejected");
+        },
+        onEventError: async (err, e) => {
+          failed.push(`${e.type}: ${(err as Error).message}`);
+          throw new Error("reporter rejected too");
+        },
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(record.status).toBe("completed");
+      expect(failed).toEqual(["run.started: listener rejected", "run.finished: listener rejected"]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test.skipIf(!hasSetsid)("出力を最後まで読めなかった試行は、結果をそのまま信じず error にする", async () => {
+    const pidFile = path.join(repo, "..", `escaped-${path.basename(repo)}.pid`);
+    try {
+      const record = await runTasks(config([task("a", `echo a > a.txt; ${escapedChild(pidFile)}`)]), {
+        taskFile: "k.yaml",
+      });
+      const t = record.tasks[0];
+      expect(t?.status).toBe("error");
+      expect(t?.error).toContain("出力を最後まで読めません");
+    } finally {
+      try {
+        process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+      } catch {
+        // すでに終わっている
+      }
+    }
+  });
+
+  test.skipIf(!hasSetsid)(
+    "検証で子が残り、出力も読み切れなかったときは、試行の履歴と結果に同じ理由を残す",
+    async () => {
+      const pidFile = path.join(repo, "..", `escaped-verify-${path.basename(repo)}.pid`);
+      try {
+        const record = await runTasks(
+          config([
+            task("a", "echo a > a.txt", {
+              verify: `sleep 30 >/dev/null 2>&1 & ${escapedChild(pidFile)}; exit 0`,
+            }),
+          ]),
+          { taskFile: "k.yaml" },
+        );
+        const t = record.tasks[0];
+        expect(t?.status).toBe("error");
+        expect(t?.error).toContain("出力を最後まで読めません");
+        expect(t?.attempts[0]?.error).toBe(t?.error);
+      } finally {
+        try {
+          process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+        } catch {
+          // すでに終わっている
+        }
+      }
+    },
+  );
+
+  test("プロセスの ID を記録できなければ、エージェントを止めてタスクを error にする", async () => {
+    class NoPidStore extends Store {
+      override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+        if ((args[3].pid ?? 0) > 0) throw new Error("disk full");
+        super.updateAttempt(...args);
+      }
+    }
+    const store = new NoPidStore(path.join(repo, ".kantoku", "kantoku.db"));
+    try {
+      const record = await runTasks(config([task("a", "sleep 5; echo a > a.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-nopid",
+        store,
+      });
+      expect(record.tasks[0]).toMatchObject({
+        status: "error",
+        error: "プロセスを記録できません: disk full",
+      });
+      expect(record.tasks[0]?.attempts[0]?.endedAt).toBeDefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("試行ごとに、エージェントのプロセスの ID を記録する", async () => {
+    const store = Store.forRepo(repo);
+    try {
+      const prepared = await prepareRun(config([task("a", "echo a > a.txt")]), {
+        taskFile: "kantoku.yaml",
+        runId: "run-pid",
+        store,
+      });
+      const record = await executeRun(prepared, { store });
+      const pid = record.tasks[0]?.attempts[0]?.pid;
+      expect(pid).toBeGreaterThan(0);
+      expect(pid).not.toBe(process.pid);
     } finally {
       store.close();
     }
@@ -358,9 +722,346 @@ test("1 つのタスクの記録に失敗しても、ほかのタスクのエー
     await expect(failure).rejects.toThrow("disk full");
     // 失敗を返した時点で、ほかのタスクのエージェントは終わっている
     await expect(readFile(marker)).resolves.toBeDefined();
+    // 実行は running のまま残らず、失敗したタスクの試行も閉じている
+    const run = store.getRun("run-f");
+    expect(run?.status).toBe("interrupted");
+    expect(run?.tasks.flatMap((t) => t.attempts).every((a) => a.endedAt !== undefined)).toBe(true);
   } finally {
     store.close();
   }
+});
+
+test("試行の記録に失敗したら、タスクの error にせず、実行を interrupted で閉じて失敗を返す", async () => {
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "bad") throw new Error("disk full");
+      super.startAttempt(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(config([task("bad", "echo x > x.txt"), task("ok", "echo y > y.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-attempt-fail",
+        store,
+      }),
+    ).rejects.toThrow("disk full");
+    const run = store.getRun("run-attempt-fail");
+    expect(run?.status).toBe("interrupted");
+    expect(run?.tasks.find((t) => t.id === "bad")?.status).not.toBe("error");
+  } finally {
+    store.close();
+  }
+});
+
+test("タスクの失敗の後始末で記録に失敗したら、実行を interrupted で閉じて失敗を返す", async () => {
+  class FailingStore extends Store {
+    override closeOpenAttempts(...args: Parameters<Store["closeOpenAttempts"]>): void {
+      if (args[1] === "bad") throw new Error("disk full");
+      super.closeOpenAttempts(...args);
+    }
+  }
+  // 同じ名前のブランチがあると worktree を作れない (記録ではない失敗)
+  await git(repo, ["branch", "kantoku/run-cleanup-fail/bad"]);
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(config([task("bad", "echo x > x.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-cleanup-fail",
+        store,
+      }),
+    ).rejects.toThrow("disk full");
+    expect(store.getRun("run-cleanup-fail")?.status).toBe("interrupted");
+  } finally {
+    store.close();
+  }
+});
+
+test("worktree を作ったことを記録できなければ、作った worktree とブランチを消してから失敗を返す", async () => {
+  class FailingStore extends Store {
+    override updateTask(...args: Parameters<Store["updateTask"]>): void {
+      if (args[2].created) throw new Error("disk full");
+      super.updateTask(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(config([task("a", "echo x > x.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-created-fail",
+        store,
+      }),
+    ).rejects.toThrow("disk full");
+    expect(existsSync(worktreePath(repo, "run-created-fail", "a"))).toBe(false);
+    expect(await git(repo, ["branch", "--list", "kantoku/run-created-fail/a"])).toBe("");
+  } finally {
+    store.close();
+  }
+});
+
+test("作った worktree とブランチを消せなければ、残ったものを失敗に含めて返す", async () => {
+  class FailingStore extends Store {
+    override updateTask(...args: Parameters<Store["updateTask"]>): void {
+      if (args[2].created) {
+        // ロックした worktree は --force 1 回では消せず、そのブランチも消せない
+        spawnSync("git", ["worktree", "lock", worktreePath(repo, "run-rollback-fail", "a")], { cwd: repo });
+        throw new Error("disk full");
+      }
+      super.updateTask(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    const failure = runTasks(config([task("a", "echo x > x.txt")]), {
+      taskFile: "k.yaml",
+      runId: "run-rollback-fail",
+      store,
+    });
+    await expect(failure).rejects.toThrow("disk full");
+    await expect(failure).rejects.toThrow(worktreePath(repo, "run-rollback-fail", "a"));
+    await expect(failure).rejects.toThrow("kantoku/run-rollback-fail/a");
+    expect(store.getRun("run-rollback-fail")?.status).toBe("interrupted");
+  } finally {
+    store.close();
+  }
+});
+
+test("1 つのタスクが記録に失敗したら、ほかのレーンも新しいタスクを始めない", async () => {
+  const marker = path.join(shared, "c-started");
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "a") throw new Error("disk full");
+      super.startAttempt(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(
+        config(
+          [
+            task("a", "echo x > x.txt"),
+            task("b", "sleep 0.5; echo y > y.txt"),
+            task("c", `touch ${q(marker)}; echo z > z.txt`),
+          ],
+          2,
+        ),
+        { taskFile: "k.yaml", runId: "run-stop-lanes", store },
+      ),
+    ).rejects.toThrow("disk full");
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(worktreePath(repo, "run-stop-lanes", "c"))).toBe(false);
+  } finally {
+    store.close();
+  }
+});
+
+test("1 つのタスクが記録に失敗したら、共有の枠を待っていたタスクも試行を始めない", async () => {
+  const marker = path.join(shared, "b-started");
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "a") throw new Error("disk full");
+      super.startAttempt(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  const slots = createSlots(1);
+  try {
+    await expect(
+      runTasks(config([task("a", "echo x > x.txt"), task("b", `touch ${q(marker)}; echo y > y.txt`)], 2), {
+        taskFile: "k.yaml",
+        runId: "run-stop-waiting",
+        store,
+        slots,
+      }),
+    ).rejects.toThrow("disk full");
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(worktreePath(repo, "run-stop-waiting", "b"))).toBe(false);
+    expect(slots.active).toBe(0);
+  } finally {
+    store.close();
+  }
+});
+
+test("1 つのタスクが失敗したら、ほかの実行の枠が空くのを待たずに返す", async () => {
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "a") throw new Error("disk full");
+      super.startAttempt(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  const inner = createSlots(2);
+  // ほかの実行が 1 つの枠を使い続け、b より先にもう 1 つの枠も待っている
+  const holder = await inner.acquire();
+  let other: Promise<(() => void) | undefined> | undefined;
+  let calls = 0;
+  const slots: Slots = {
+    acquire(signal) {
+      if (calls++ === 1) other = inner.acquire();
+      return inner.acquire(signal);
+    },
+  };
+  try {
+    const failure = runTasks(config([task("a", "echo x > x.txt"), task("b", "echo y > y.txt")], 2), {
+      taskFile: "k.yaml",
+      runId: "run-leave-queue",
+      store,
+      slots,
+    });
+    const timeout = new Promise((resolve) => setTimeout(() => resolve("timeout"), 3000));
+    await expect(
+      Promise.race([
+        failure.then(
+          () => "done",
+          (e: Error) => e.message,
+        ),
+        timeout,
+      ]),
+    ).resolves.toBe("disk full");
+    expect(inner.waiting).toBe(0);
+    expect(existsSync(worktreePath(repo, "run-leave-queue", "b"))).toBe(false);
+  } finally {
+    (await other)?.();
+    holder?.();
+    store.close();
+  }
+  expect(inner.active).toBe(0);
+});
+
+test("ほかのタスクが worktree を作っている間に失敗したら、そのタスクも試行を始めない", async () => {
+  const marker = path.join(shared, "b-started");
+  const waiting = path.join(shared, "b-waiting");
+  const timedOut = path.join(shared, "a-timed-out");
+  const go = path.join(shared, "go");
+  // b の worktree を作る途中で合図を出し、a の失敗が伝わるまで待たせる。
+  // a は自分の worktree を作る途中で、b が待ち始めるのを待つ (Node のイベントループを止めないよう、待つのはフックの中。どちらも 10 秒で切る)
+  const hook = path.join(repo, ".git", "hooks", "post-checkout");
+  await writeFile(
+    hook,
+    [
+      "#!/bin/sh",
+      'case "$PWD" in',
+      `  */b) touch ${q(waiting)}; i=0; while [ ! -e ${q(go)} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done ;;`,
+      `  */a) i=0; while [ ! -e ${q(waiting)} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; [ -e ${q(waiting)} ] || touch ${q(timedOut)} ;;`,
+      "esac",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "a") {
+        // 時間切れなら別の理由で失敗させ、意図した順序にならなかったテストを通さない
+        if (existsSync(timedOut)) throw new Error("b がフックで待ち始めませんでした");
+        throw new Error("disk full");
+      }
+      super.startAttempt(...args);
+    }
+    override closeOpenAttempts(...args: Parameters<Store["closeOpenAttempts"]>): void {
+      super.closeOpenAttempts(...args);
+      // a の失敗の後始末の直後。失敗の印は同じ流れの続きで立つので、タイマーが動く時点では立っている
+      if (args[1] === "a") setTimeout(() => writeFileSync(go, ""), 0);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(config([task("a", "echo x > x.txt"), task("b", `touch ${q(marker)}; echo y > y.txt`)], 2), {
+        taskFile: "k.yaml",
+        runId: "run-stop-after-create",
+        store,
+      }),
+    ).rejects.toThrow("disk full");
+    expect(existsSync(waiting)).toBe(true);
+    expect(existsSync(go)).toBe(true);
+    expect(existsSync(marker)).toBe(false);
+    const b = store.getRun("run-stop-after-create")?.tasks.find((t) => t.id === "b");
+    expect(b?.status).toBe("interrupted");
+    expect(b?.created).toBe(true);
+  } finally {
+    store.close();
+  }
+});
+
+test("共有の枠を取る処理が失敗しても、枠を待っていたタスクは試行を始めない", async () => {
+  const marker = path.join(shared, "b-started");
+  const inner = createSlots(1);
+  let calls = 0;
+  const slots: Slots = {
+    acquire(signal) {
+      return calls++ === 2 ? Promise.reject(new Error("slots broken")) : inner.acquire(signal);
+    },
+  };
+  await expect(
+    runTasks(
+      config(
+        [
+          task("a", "sleep 0.3; echo x > x.txt"),
+          task("b", `touch ${q(marker)}; echo y > y.txt`),
+          task("c", "echo z > z.txt"),
+        ],
+        3,
+      ),
+      { taskFile: "k.yaml", runId: "run-acquire-fails", slots },
+    ),
+  ).rejects.toThrow("slots broken");
+  expect(existsSync(marker)).toBe(false);
+  expect(inner.active).toBe(0);
+});
+
+describe("片付けられずに残ったものを、ほかの失敗で隠さない", () => {
+  /** created の記録に失敗し、作った worktree もロックで消せなくする Store */
+  function lockingStore(runId: string, failClose: boolean) {
+    class LockingStore extends Store {
+      override updateTask(...args: Parameters<Store["updateTask"]>): void {
+        if (args[2].created) {
+          spawnSync("git", ["worktree", "lock", worktreePath(repo, runId, args[1])], { cwd: repo });
+          throw new Error(`disk full (${args[1]})`);
+        }
+        super.updateTask(...args);
+      }
+      override closeOpenAttempts(...args: Parameters<Store["closeOpenAttempts"]>): void {
+        if (failClose) throw new Error("db locked");
+        super.closeOpenAttempts(...args);
+      }
+    }
+    return new LockingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  }
+
+  test("後始末の記録にも失敗したら、両方の理由を返す", async () => {
+    const store = lockingStore("run-both-fail", true);
+    try {
+      const failure = runTasks(config([task("a", "echo x > x.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-both-fail",
+        store,
+      });
+      await expect(failure).rejects.toThrow("db locked");
+      await expect(failure).rejects.toThrow(worktreePath(repo, "run-both-fail", "a"));
+    } finally {
+      store.close();
+    }
+  });
+
+  test("いくつものタスクが失敗したら、すべての理由を返す", async () => {
+    const store = lockingStore("run-many-fail", false);
+    try {
+      const failure = runTasks(config([task("a", "echo x > x.txt"), task("b", "echo y > y.txt")], 2), {
+        taskFile: "k.yaml",
+        runId: "run-many-fail",
+        store,
+      });
+      await expect(failure).rejects.toThrow(worktreePath(repo, "run-many-fail", "a"));
+      await expect(failure).rejects.toThrow(worktreePath(repo, "run-many-fail", "b"));
+      expect(store.getRun("run-many-fail")?.status).toBe("interrupted");
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("共有の枠", () => {

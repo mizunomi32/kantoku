@@ -9,6 +9,7 @@ import {
   ensureExcluded,
   GitError,
   git,
+  hasUncommittedChanges,
   removeWorktree,
   repoRoot,
   resolveCommit,
@@ -27,6 +28,44 @@ const exists = (p: string) =>
   );
 
 describe("git", () => {
+  test("hasUncommittedChanges は、表示を絞る設定があっても未追跡ファイルと submodule の変更を見つける", async () => {
+    expect(await hasUncommittedChanges(repo)).toBe(false);
+    await git(repo, ["config", "status.showUntrackedFiles", "no"]);
+    await writeFile(path.join(repo, "new.txt"), "x");
+    expect(await hasUncommittedChanges(repo)).toBe(true);
+    await git(repo, ["clean", "-fdq"]);
+
+    // submodule の中の変更を隠す設定
+    const sub = await initRepo();
+    await git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub"]);
+    await git(repo, ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "add sub"]);
+    await git(repo, ["config", "diff.ignoreSubmodules", "all"]);
+    expect(await hasUncommittedChanges(repo)).toBe(false);
+    await writeFile(path.join(repo, "sub", "README.md"), "changed inside the submodule");
+    expect(await git(repo, ["status", "--porcelain"])).toBe("");
+    expect(await hasUncommittedChanges(repo)).toBe(true);
+  });
+
+  test("親から引き継いだ GIT_WORK_TREE などに惑わされず、cwd のリポジトリを見る", async () => {
+    const clean = await initRepo();
+    await writeFile(path.join(repo, "new.txt"), "x");
+    const saved = { dir: process.env.GIT_DIR, tree: process.env.GIT_WORK_TREE };
+    process.env.GIT_DIR = path.join(clean, ".git");
+    process.env.GIT_WORK_TREE = clean;
+    try {
+      expect(await hasUncommittedChanges(repo)).toBe(true);
+      expect(await repoRoot(repo)).toBe(repo);
+    } finally {
+      for (const [key, value] of [
+        ["GIT_DIR", saved.dir],
+        ["GIT_WORK_TREE", saved.tree],
+      ] as const) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
   test("リポジトリの最上位とコミットを解決する", async () => {
     expect(await repoRoot(repo)).toBe(repo);
     expect(await resolveCommit(repo, "HEAD")).toMatch(/^[0-9a-f]{40}$/);
@@ -83,5 +122,28 @@ describe("git", () => {
     await addWorktree(repo, wt, "kantoku/r/t", base);
     await ensureExcluded(wt, ".kantoku/");
     expect(await git(repo, ["status", "--porcelain"])).toBe("");
+  });
+
+  test("removeWorktree は force でなければ、削除する時点で変更がある worktree を消さない", async () => {
+    const base = await resolveCommit(repo, "HEAD");
+    const wt = path.join(await tempDir("wt"), "w");
+    await addWorktree(repo, wt, "kantoku/r/dirty", base);
+    // 事前の確認のあとに書き込まれた変更にあたる
+    await writeFile(path.join(wt, "late.txt"), "late\n");
+    await expect(removeWorktree(repo, wt)).rejects.toThrow();
+    expect(await exists(wt)).toBe(true);
+    expect(await readFile(path.join(wt, "late.txt"), "utf8")).toBe("late\n");
+    await removeWorktree(repo, wt, { force: true });
+    expect(await exists(wt)).toBe(false);
+  });
+
+  test("removeWorktree の確認は、追跡していないファイルを隠す設定があっても見落とさない", async () => {
+    await git(repo, ["config", "status.showUntrackedFiles", "no"]);
+    const base = await resolveCommit(repo, "HEAD");
+    const wt = path.join(await tempDir("wt"), "w");
+    await addWorktree(repo, wt, "kantoku/r/hidden", base);
+    await writeFile(path.join(wt, "late.txt"), "late\n");
+    await expect(removeWorktree(repo, wt)).rejects.toThrow();
+    expect(await readFile(path.join(wt, "late.txt"), "utf8")).toBe("late\n");
   });
 });

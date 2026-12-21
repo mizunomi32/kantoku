@@ -44,7 +44,8 @@ export function createApp(deps: ApiDeps) {
   if (!deps.token) throw new Error("API のトークンが空です");
   const logError = deps.logError ?? ((e: unknown) => console.error(e));
 
-  const app = new Hono()
+  // authenticated: 認証を通った要求の印。これより後で投げられた HTTPException は、そのまま返さない
+  const app = new Hono<{ Variables: { authenticated: true } }>()
     .basePath("/api")
     // /api/health も含め、すべて認証する。同じマシンの別のユーザーやブラウザからの要求を防ぐため
     .use(
@@ -60,6 +61,10 @@ export function createApp(deps: ApiDeps) {
         invalidToken: { message: apiError("unauthorized", "トークンが正しくありません") },
       }),
     )
+    .use("*", async (c, next) => {
+      c.set("authenticated", true);
+      await next();
+    })
     .get("/health", (c) => c.json({ ok: true as const, ...deps.info }))
     .get("/runs", (c) => {
       const limit = parseLimit(c.req.query("limit"));
@@ -76,16 +81,22 @@ export function createApp(deps: ApiDeps) {
       const run = deps.store.getRun(runId);
       if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
       return c.json({ run }, 200);
-    });
+    })
+    // 親のアプリにマウントされると notFound は引き継がれないので、ルートとして 404 を返す
+    .all("*", (c) => c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404));
 
   app.notFound((c) => c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404));
   app.onError((err, c) => {
-    // bearerAuth などが作った応答は、そのまま返す
-    if (err instanceof HTTPException) {
-      if (err.res) return err.getResponse();
-      return c.json(apiError("http_error", err.message), err.status);
+    // 認証より前 (bearerAuth) の例外は、その応答を返す。認証のあとで、記録の読み取りや JSON にする
+    // 途中などで投げられた例外は、応答の有無にかかわらず想定外のエラーにする (内部の情報を返さず、記録も残す)
+    if (err instanceof HTTPException && !c.get("authenticated")) {
+      return err.res ? err.getResponse() : c.json(apiError("http_error", err.message), err.status);
     }
-    logError(err);
+    try {
+      logError(err);
+    } catch {
+      // 記録に失敗しても、利用者には 500 の応答を返す
+    }
     return c.json(apiError("internal_error", "サーバーの内部でエラーが起きました"), 500);
   });
 

@@ -157,6 +157,32 @@ describe("run", () => {
     expect(await git(repo, ["branch", "--list", `kantoku/${runId}/alpha`])).not.toBe("");
   });
 
+  test("clean は、コミットしていない変更がある worktree を --force なしでは消さない", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    const alpha = path.join(repo, ".kantoku", "worktrees", runId, "alpha");
+    await writeFile(path.join(alpha, "unsaved.txt"), "work in progress");
+
+    const clean = await cli(repo, "clean", runId);
+    expect(clean.code).toBe(1);
+    expect(clean.stderr).toContain(
+      `コミットしていない変更があるので残します: .kantoku/worktrees/${runId}/alpha`,
+    );
+    expect(await exists(path.join(alpha, "unsaved.txt"))).toBe(true);
+    expect(clean.stdout).toContain(`worktree を削除: .kantoku/worktrees/${runId}/beta`);
+
+    // 追跡していないファイルを表示しない設定でも、見落とさない
+    await git(repo, ["config", "status.showUntrackedFiles", "no"]);
+    const again = await cli(repo, "clean", runId);
+    expect(again.code).toBe(1);
+    expect(await exists(path.join(alpha, "unsaved.txt"))).toBe(true);
+
+    const forced = await cli(repo, "clean", runId, "--force");
+    expect(forced.code).toBe(0);
+    expect(await exists(alpha)).toBe(false);
+  });
+
   test("成功しなかったタスクがあれば終了コード 2", async () => {
     await writeTasks(`
 agents:

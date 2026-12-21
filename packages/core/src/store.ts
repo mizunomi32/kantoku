@@ -42,6 +42,8 @@ export interface AttemptRecord {
   sessionId?: string;
   summary?: string;
   error?: string;
+  /** 最後に起動したプロセス (エージェントか検証) のプロセスグループの ID */
+  pid?: number;
 }
 
 export interface TaskRecord {
@@ -71,6 +73,8 @@ export interface RunRecord {
   endedAt?: string;
   /** 実行しているプロセスの ID。recoverInterrupted が、動いていない実行を見分けるのに使う */
   pid?: number;
+  /** executeRun が動かし始めた時刻 (Store.claimRun)。まだ誰も動かしていなければ無い */
+  claimedAt?: string;
   tasks: TaskRecord[];
 }
 
@@ -84,7 +88,7 @@ export interface RunSummary {
 }
 
 /** スキーマのバージョンごとの変更。追加するときは末尾に足す */
-const MIGRATIONS: string[] = [
+export const MIGRATIONS: readonly string[] = [
   `
   CREATE TABLE runs (
     id          TEXT PRIMARY KEY,
@@ -137,6 +141,8 @@ const MIGRATIONS: string[] = [
   `,
   `
   ALTER TABLE runs ADD COLUMN pid INTEGER;
+  ALTER TABLE attempts ADD COLUMN pid INTEGER;
+  ALTER TABLE runs ADD COLUMN claimed_at TEXT;
   `,
 ];
 
@@ -144,6 +150,22 @@ const MIGRATIONS: string[] = [
 export function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * 試行の pid に入れる「起動しようとしている」印。起動してから実際の pid を書くまでの間に親が落ちても、
+ * recoverInterrupted がその実行を片付けないようにする
+ */
+export const PID_SPAWNING = -1;
+
+/** プロセスグループにまだプロセスが残っているか。権限がなくて確かめられないものは、残っているとみなす */
+export function processGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
     return true;
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === "EPERM";
@@ -171,7 +193,8 @@ export class Store {
     if (file !== ":memory:") mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     // 実行中に別のプロセス (kantoku status など) から読めるようにする
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+    // busy_timeout を先に設定する。journal_mode の切り替えも、ほかの接続が閉じる際のチェックポイントと競合しうるため
+    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     this.migrate();
   }
 
@@ -184,14 +207,20 @@ export class Store {
     this.db.close();
   }
 
+  private version(): number {
+    return (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+  }
+
   private migrate(): void {
-    const { user_version } = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
-    for (let v = user_version; v < MIGRATIONS.length; v++) {
-      this.transaction(() => {
+    if (this.version() >= MIGRATIONS.length) return;
+    // CLI と daemon が同時に古い DB を開くこともある。書き込みのロックを取ってから版を読み直し、
+    // 別のプロセスがもう移行していれば何もしない (同じ ALTER TABLE を二重に実行しない)
+    this.transaction(() => {
+      for (let v = this.version(); v < MIGRATIONS.length; v++) {
         this.db.exec(MIGRATIONS[v] as string);
         this.db.exec(`PRAGMA user_version = ${v + 1}`);
-      });
-    }
+      }
+    });
   }
 
   private transaction(fn: () => void): void {
@@ -242,29 +271,73 @@ export class Store {
     });
   }
 
+  /** 実行を終える。途中の失敗で閉じ損ねた試行が残っていれば、あわせて閉じる */
   finishRun(runId: string, status: RunStatus, endedAt: string): void {
-    this.db.prepare("UPDATE runs SET status = :status, ended_at = :endedAt WHERE id = :runId").run({
-      runId,
-      status,
-      endedAt,
+    this.transaction(() => {
+      this.db.prepare("UPDATE runs SET status = :status, ended_at = :endedAt WHERE id = :runId").run({
+        runId,
+        status,
+        endedAt,
+      });
+      this.db
+        .prepare("UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL")
+        .run({ runId, endedAt });
     });
   }
 
   /**
    * 途中で止まった実行を片付ける。状態が running のままで、そのプロセスがもう動いていない実行を
-   * interrupted にし、終わっていないタスクと試行も閉じる。片付けた実行の ID を返す。
-   * daemon の起動時に呼ぶ。同じマシンの別のプロセス (kantoku run --local など) が動かしている実行には触れない
+   * interrupted にし、終わっていないタスクと試行も閉じる。実際に閉じた実行の ID を返す。
+   * daemon の起動時に呼ぶ。次の実行には触れない (安全側に倒す)。
+   * - 同じマシンの別のプロセス (kantoku run --local など) が動かしている実行
+   * - pid のない実行。pid を記録する前の版の CLI が、まだ動かしているかもしれないため
+   * - 終わっていない試行のエージェントや検証のプロセスグループが残っている実行、起動しかけの試行がある実行。親だけが落ちても、
+   *   子が worktree を使い続けていることがあるため
+   * プロセスが動いているかは pid だけで見るので、再起動のあとなどで pid が別のプロセスに再利用されていると、
+   * その実行は片付けられずに残る
    */
-  recoverInterrupted(endedAt: string, isAlive: (pid: number) => boolean = processAlive): string[] {
+  recoverInterrupted(
+    endedAt: string,
+    isAlive: (pid: number) => boolean = processAlive,
+    isGroupAlive: (pgid: number) => boolean = processGroupAlive,
+  ): string[] {
     const running = this.db.prepare("SELECT id, pid FROM runs WHERE status = 'running'").all() as Row[];
-    const stale = running
-      .filter((r) => {
-        const pid = num(r.pid);
-        return pid === undefined || !isAlive(pid);
-      })
-      .map((r) => str(r.id) as string);
-    for (const runId of stale) this.closeRun(runId, endedAt);
-    return stale;
+    const childPids = this.db.prepare(
+      "SELECT pid FROM attempts WHERE run_id = ? AND ended_at IS NULL AND pid IS NOT NULL",
+    );
+    const closed: string[] = [];
+    for (const r of running) {
+      const runId = str(r.id) as string;
+      const pid = num(r.pid);
+      if (pid === undefined || isAlive(pid)) continue;
+      const children = (childPids.all(runId) as Row[]).map((a) => num(a.pid) as number);
+      // 起動しかけで pid が分からないものは、動いているかもしれないので残す
+      if (children.some((pgid) => pgid === PID_SPAWNING || isGroupAlive(pgid))) continue;
+      if (this.closeRun(runId, endedAt)) closed.push(runId);
+    }
+    return closed;
+  }
+
+  /** タスクの終わっていない試行に終了時刻を入れる */
+  closeOpenAttempts(runId: string, taskId: string, endedAt: string): void {
+    this.db
+      .prepare(
+        "UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND task_id = :taskId AND ended_at IS NULL",
+      )
+      .run({ runId, taskId, endedAt });
+  }
+
+  /**
+   * 実行を動かし始める権利を取る。running で、まだ誰も取っていなければ取って true を返す。
+   * DB の上で 1 度だけ成功するので、同じ DB を別の名前で開いても、同じ実行を二重に動かさない
+   */
+  claimRun(runId: string, at: string): boolean {
+    const result = this.db
+      .prepare(
+        "UPDATE runs SET claimed_at = :at WHERE id = :runId AND status = 'running' AND claimed_at IS NULL",
+      )
+      .run({ runId, at });
+    return Number(result.changes) === 1;
   }
 
   /**
@@ -356,6 +429,7 @@ export class Store {
       sessionId: "session_id",
       summary: "summary",
       error: "error",
+      pid: "pid",
     };
     const sets: string[] = [];
     const params: Row = { runId, taskId, attempt };
@@ -374,9 +448,26 @@ export class Store {
       .run(params);
   }
 
+  /**
+   * 実行の記録を返す。runs・tasks・attempts を 1 つの読み取りトランザクションで読むので、
+   * 別のプロセスが途中で書き込んでも、ある時点の記録として食い違わない
+   */
   getRun(runId: string): RunRecord | undefined {
+    this.db.exec("BEGIN");
+    try {
+      return this.readRun(runId);
+    } finally {
+      this.db.exec("COMMIT");
+    }
+  }
+
+  /** getRun が runs の行を読んだ直後に呼ばれる。テストで、読み取りの途中に別の書き込みを差し込むために使う */
+  protected afterRunRowRead(): void {}
+
+  private readRun(runId: string): RunRecord | undefined {
     const run = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(runId) as Row | undefined;
     if (!run) return undefined;
+    this.afterRunRowRead();
     const attempts = this.db
       .prepare("SELECT * FROM attempts WHERE run_id = ? ORDER BY task_id, attempt")
       .all(runId) as Row[];
@@ -416,6 +507,7 @@ export class Store {
               sessionId: str(a.session_id),
               summary: str(a.summary),
               error: str(a.error),
+              pid: num(a.pid),
             }),
           ),
       });
@@ -431,6 +523,7 @@ export class Store {
       startedAt: str(run.started_at) as string,
       endedAt: str(run.ended_at),
       pid: num(run.pid),
+      claimedAt: str(run.claimed_at),
       tasks,
     });
   }

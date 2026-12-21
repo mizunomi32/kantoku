@@ -9,10 +9,36 @@ export class GitError extends Error {
   override name = "GitError";
 }
 
-/** git を実行して stdout を返す。シェルは通さない */
+/**
+ * リポジトリの場所を決める git の環境変数。git フックなどから起動されると親から引き継ぐことがあり、
+ * 残っていると cwd ではなく別のリポジトリやツリーを操作してしまう
+ */
+const REPO_LOCATION_ENV = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_NAMESPACE",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_PREFIX",
+];
+
+function gitEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of REPO_LOCATION_ENV) delete env[key];
+  return env;
+}
+
+/** git を実行して stdout を返す。シェルは通さない。リポジトリは常に cwd から決める */
 export async function git(cwd: string, args: string[]): Promise<string> {
   try {
-    const { stdout } = await execFileAsync("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 });
+    const { stdout } = await execFileAsync("git", args, {
+      cwd,
+      env: gitEnv(),
+      maxBuffer: 64 * 1024 * 1024,
+    });
     return stdout.trimEnd();
   } catch (e) {
     const err = e as { stderr?: string; message: string };
@@ -51,8 +77,36 @@ export async function addWorktree(repo: string, dir: string, branch: string, com
   await git(repo, ["worktree", "add", "-b", branch, "--", dir, commit]);
 }
 
-export async function removeWorktree(repo: string, dir: string): Promise<void> {
-  await git(repo, ["worktree", "remove", "--force", "--", dir]);
+/**
+ * worktree にコミットしていない変更があるか。
+ * status.showUntrackedFiles=no や submodule を隠す設定があっても、追跡していない新しいファイルや
+ * submodule の中の変更を見落とさない
+ */
+export async function hasUncommittedChanges(worktree: string): Promise<boolean> {
+  const status = await git(worktree, [
+    "status",
+    "--porcelain",
+    "--untracked-files=normal",
+    "--ignore-submodules=none",
+  ]);
+  return status !== "";
+}
+
+/**
+ * worktree を削除する。force でなければ、削除する時点でも Git に変更がないことを確かめさせ、
+ * 変更があれば削除せずに失敗する (事前の確認のあとに書き込まれた変更も失わないように)
+ */
+export async function removeWorktree(
+  repo: string,
+  dir: string,
+  opts: { force?: boolean } = {},
+): Promise<void> {
+  if (opts.force) {
+    await git(repo, ["worktree", "remove", "--force", "--", dir]);
+    return;
+  }
+  // 削除する Git の確認も、status.showUntrackedFiles=no などの設定で追跡していないファイルを見落とさないようにする
+  await git(repo, ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", dir]);
 }
 
 export async function deleteBranch(repo: string, branch: string): Promise<void> {
@@ -64,7 +118,7 @@ const COMMITTER = ["-c", "user.name=kantoku", "-c", "user.email=kantoku@users.no
 
 /** 未コミットの変更をすべてコミットする。コミットしたら true */
 export async function commitAll(worktree: string, message: string): Promise<boolean> {
-  const status = await git(worktree, ["status", "--porcelain"]);
+  const status = await git(worktree, ["status", "--porcelain", "--untracked-files=normal"]);
   if (!status) return false;
   await git(worktree, ["add", "-A"]);
   // エージェントの作業を記録するのが目的なので、リポジトリのフックは走らせない。
