@@ -91,13 +91,13 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 
 ### コマンド
 
-| コマンド                 | 内容                                                                      |
-| ------------------------ | ------------------------------------------------------------------------- |
-| `kantoku init [file]`    | タスクファイルの雛形を作る                                                |
-| `kantoku run <file>`     | タスクを実行する。`-j N` で並列数を変える。`--dry-run` で計画だけ表示する |
-| `kantoku status [runId]` | 実行の結果を表示する（省略すると最新）。`--json` で JSON を出す           |
-| `kantoku list`           | 過去の実行を一覧する                                                      |
-| `kantoku clean <runId>`  | worktree を片付ける。`--delete-branches` でブランチも消す                 |
+| コマンド                 | 内容                                                                                                                       |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `kantoku init [file]`    | タスクファイルの雛形を作る                                                                                                 |
+| `kantoku run <file>`     | タスクを実行する。`-j N` で並列数を変える。`--dry-run` で計画だけ表示する                                                  |
+| `kantoku status [runId]` | 実行の結果を表示する（省略すると最新）。`--json` で JSON を出す                                                            |
+| `kantoku list`           | 過去の実行を一覧する                                                                                                       |
+| `kantoku clean <runId>`  | worktree を片付ける。`--delete-branches` でブランチも消す。コミットしていない変更がある worktree は `--force` なしでは残す |
 
 実行中に Ctrl-C を押すと、動いているエージェントを止めます。それまでの変更はブランチに残ります。
 
@@ -116,6 +116,8 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 | `agents.codex`            |          | `model`、`sandbox`（既定 `workspace-write`）、`extraArgs`                                                  |
 | `agents.command`          |          | `run`: 実行するシェルコマンド。プロンプトは環境変数 `KANTOKU_PROMPT` で渡す                                |
 | `tasks[]`                 |          | `id`、`prompt` は必須。`agent`、`verify`、`retries`、`timeoutMinutes`、`agents` でタスクごとに上書きできる |
+
+`verify` を設定しないタスクは合否を判定せず、エージェントが変更を残せば `passed`、残さなければ `no-changes` になります。エージェントが終わったときに残っていた子プロセス（開発サーバーなど）は止めますが、それだけでは失敗にしません。作業が最後まで終わったかを確かめたいときは `verify` を設定してください。
 
 ### 実行データの置き場所
 

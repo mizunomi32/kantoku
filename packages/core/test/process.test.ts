@@ -1,15 +1,17 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, constants, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
+  groupState,
   killAllProcesses,
   MAX_LINE_CHARS,
   MAX_TIMEOUT_MS,
   runProcess,
   type SpawnSpec,
 } from "../src/process.ts";
-import { tempDir } from "./helpers.ts";
+import { escapedChild, hasSetsid, tempDir } from "./helpers.ts";
 
 let dir: string;
 beforeEach(async () => {
@@ -102,6 +104,170 @@ describe("runProcess", () => {
     expect(isAlive(grandchild)).toBe(false);
   });
 
+  test("正常に終わったときも、出力をよそへ向けて残った孫プロセスを止める", async () => {
+    const pidFile = path.join(dir, "leftover.pid");
+    const res = await runProcess(sh(`sleep 30 >/dev/null 2>&1 & echo $! > ${pidFile}; exit 0`), opts());
+    expect(res.exitCode).toBe(0);
+    // 子に任せた処理を途中で止めたことを、呼び出し側が見分けられる
+    expect(res.strayKilled).toBe(true);
+    const leftover = Number(await readFile(pidFile, "utf8"));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(isAlive(leftover)).toBe(false);
+  });
+
+  test("groupState は、回収待ちのゾンビだけのグループを動いている子として数えない", () => {
+    const root = path.join(dir, "proc");
+    const proc = (pid: number, stat: string) => {
+      mkdirSync(path.join(root, String(pid)), { recursive: true });
+      writeFileSync(path.join(root, String(pid), "stat"), stat);
+    };
+    mkdirSync(path.join(root, "self"), { recursive: true });
+    proc(10, "10 (sh) Z 1 4242 4242 0 -1");
+    proc(11, "11 (other) S 1 5000 5000 0 -1");
+    expect(groupState(4242, root)).toBe("zombies");
+    expect(groupState(6000, root)).toBe("none");
+    // コマンド名に空白や ) が入っていても、グループを読み違えない
+    proc(12, "12 (a) b (c) R 1 4242 4242 0 -1");
+    expect(groupState(4242, root)).toBe("live");
+  });
+
+  test("groupState は、読んでいる間に子を作って終わったメンバーがいても、動いている子を見落とさない", () => {
+    const root = path.join(dir, "proc");
+    const proc = (pid: number, stat: string) => {
+      mkdirSync(path.join(root, String(pid)), { recursive: true });
+      writeFileSync(path.join(root, String(pid), "stat"), stat);
+    };
+    // 1 回目の一覧ではゾンビだけに見えたが、その間にメンバーが新しい子を作っていた
+    proc(10, "10 (sh) Z 1 4242 4242 0 -1");
+    expect(
+      groupState(4242, root, (count) => {
+        if (count === 1) proc(13, "13 (sleep) S 10 4242 4242 0 -1");
+      }),
+    ).toBe("live");
+    rmSync(path.join(root, "13"), { recursive: true });
+    // 新しく現れたのがゾンビでも、その間に動いていたので読み直し、増えなくなったらゾンビだけとする
+    let scans = 0;
+    expect(
+      groupState(4242, root, (count) => {
+        scans = count;
+        if (count === 1) proc(14, "14 (true) Z 10 4242 4242 0 -1");
+      }),
+    ).toBe("zombies");
+    expect(scans).toBe(3);
+  });
+
+  test("groupState は、読む前に消えたプロセスがあった回からは、ゾンビだけと決めない", () => {
+    const root = path.join(dir, "proc");
+    const proc = (pid: number, stat: string) => {
+      mkdirSync(path.join(root, String(pid)), { recursive: true });
+      writeFileSync(path.join(root, String(pid), "stat"), stat);
+    };
+    proc(10, "10 (sh) Z 1 4242 4242 0 -1");
+    // stat のない番号は、一覧に載ったのに読む前に消えたプロセスにあたる
+    // (消える前に子を作っていたかもしれないので、その回からは決めずに読み直す)
+    let scans = 0;
+    expect(
+      groupState(4242, root, (count) => {
+        scans = count;
+        if (count === 1) mkdirSync(path.join(root, "15"));
+        if (count === 2) rmSync(path.join(root, "15"), { recursive: true });
+      }),
+    ).toBe("zombies");
+    expect(scans).toBe(3);
+    // 消えるプロセスがいつまでも続くなら、動いている子がいるものとして扱う
+    mkdirSync(path.join(root, "15"));
+    expect(groupState(4242, root)).toBe("live");
+  });
+
+  test("groupState は、/proc を読めず kill が EPERM で拒まれたとき、誰かいるものとして扱う", () => {
+    const missing = path.join(dir, "no-proc");
+    const kill = vi.spyOn(process, "kill");
+    try {
+      kill.mockImplementation(() => {
+        throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      });
+      expect(groupState(4242, missing)).toBe("live");
+      kill.mockImplementation(() => {
+        throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+      });
+      expect(groupState(4242, missing)).toBe("none");
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  test("ログの書き込みが進まないまま止まったら、待ち続けずにログのエラーとして返す", async () => {
+    // 読み手のいない FIFO は、開く段階で止まったままになる (止まったファイルシステムにあたる)
+    const fifo = path.join(dir, "stuck.fifo");
+    expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+    try {
+      // ログの書き込みの待ち (16 KiB) を超え、パイプ (64 KiB) には収まる量を出して終わる
+      const res = await runProcess(
+        sh("head -c 40000 /dev/zero; exit 0"),
+        opts({ logFile: fifo, closeGraceMs: 300 }),
+      );
+      expect(res.logError).toContain("進みません");
+      expect(res.exitCode).toBe(0);
+    } finally {
+      // 開くのを待っているスレッドを解放する
+      closeSync(openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK));
+    }
+  });
+
+  test("子を待ってから終わったときは、残った子を止めたことにしない", async () => {
+    const res = await runProcess(sh("sleep 0.1 & wait; exit 0"), opts());
+    expect(res.exitCode).toBe(0);
+    expect(res.strayKilled).toBeUndefined();
+  });
+
+  test("出力を受け継いだ孫プロセスが残っても、先頭が終われば待たずに返す", async () => {
+    const pidFile = path.join(dir, "inherit.pid");
+    const started = Date.now();
+    const res = await runProcess(sh(`sleep 30 & echo $! > ${pidFile}; exit 0`), opts());
+    expect(res.exitCode).toBe(0);
+    expect(res.timedOut).toBe(false);
+    expect(Date.now() - started).toBeLessThan(3000);
+    const leftover = Number(await readFile(pidFile, "utf8"));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(isAlive(leftover)).toBe(false);
+  });
+
+  test.skipIf(!hasSetsid)(
+    "別のセッションに移った子が出力を持ったまま残っても、しばらく待って返す",
+    async () => {
+      const pidFile = path.join(dir, "escaped.pid");
+      const res = await runProcess(sh(`${escapedChild(pidFile)}; exit 0`), opts({ closeGraceMs: 300 }));
+      const escaped = Number(await readFile(pidFile, "utf8"));
+      try {
+        expect(res.exitCode).toBe(0);
+        expect(res.timedOut).toBe(false);
+        // 待ち続けた場合は、子が残る 30 秒の間返らず、テストの時間上限で失敗する
+        expect(res.outputCut).toBe(true);
+      } finally {
+        try {
+          process.kill(escaped, "SIGKILL");
+        } catch {
+          // すでに終わっている
+        }
+      }
+    },
+  );
+
+  test("onSpawn で待った時間も時間上限に含める", async () => {
+    // コマンドは待っている間に終わるが、終わったのは時間上限の後
+    const res = await runProcess(
+      sh("sleep 0.3"),
+      opts({
+        timeoutMs: 200,
+        onSpawn: () => {
+          // 同期の書き込みがロック待ちで止まった場合と同じく、イベントループを止める
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);
+        },
+      }),
+    );
+    expect(res.timedOut).toBe(true);
+  });
+
   test("SIGTERM を無視するプロセスは猶予の後に SIGKILL で止める", async () => {
     const res = await runProcess(sh("trap '' TERM; sleep 30"), opts({ timeoutMs: 200, killGraceMs: 200 }));
     expect(res.timedOut).toBe(true);
@@ -165,9 +331,126 @@ describe("runProcess", () => {
     expect(res.events[1]).toEqual({ last: 1 });
   });
 
+  test("onSpawn にプロセスグループの ID を渡す。記録に失敗したら、プロセスを止めて失敗を返す", async () => {
+    const pids: number[] = [];
+    const ok = await runProcess(sh("echo ok"), opts({ onSpawn: (pid) => pids.push(pid) }));
+    expect(pids).toHaveLength(1);
+    expect(ok.recordError).toBeUndefined();
+
+    const started = Date.now();
+    const res = await runProcess(
+      sh("sleep 5; echo late"),
+      opts({
+        onSpawn: () => {
+          throw new Error("store failed");
+        },
+      }),
+    );
+    expect(res.recordError).toBe("store failed");
+    expect(res.tail).not.toContain("late");
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  test.skipIf(!hasSetsid)(
+    "先頭が終わったあと出力を待つ間に時間上限を過ぎても、時間切れにしない",
+    async () => {
+      const pidFile = path.join(dir, "late.pid");
+      // 起動待ちは 2 秒で打ち切るので、先頭は時間上限 (2.5 秒) より前に終わる。
+      // 時間上限は、そのあと出力を待つ間 (3 秒) に来る
+      const res = await runProcess(
+        sh(`${escapedChild(pidFile, 2000)}; exit 0`),
+        opts({ timeoutMs: 2500, closeGraceMs: 3000 }),
+      );
+      try {
+        expect(res.exitCode).toBe(0);
+        expect(res.timedOut).toBe(false);
+        expect(res.outputCut).toBe(true);
+      } finally {
+        try {
+          process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+        } catch {
+          // すでに終わっている
+        }
+      }
+    },
+  );
+
+  test.skipIf(!hasSetsid)("書き込み待ちの間にログを書けなくなっても、出力を待ち続けずに返す", async () => {
+    const pidFile = path.join(dir, "full.pid");
+    // 出力を持ったまま残る子を作ってから、大きな出力でログの書き込み待ちにし、/dev/full への書き込みで失敗させる
+    const res = await runProcess(sh(`${escapedChild(pidFile)}; head -c 1000000 /dev/zero; exit 0`), {
+      ...opts({ closeGraceMs: 300 }),
+      logFile: "/dev/full",
+    });
+    try {
+      // 待ち続けた場合は、子が残る 30 秒の間返らず、テストの時間上限で失敗する
+      expect(res.logError).toBeDefined();
+    } finally {
+      try {
+        process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+      } catch {
+        // 起動する前に止めた
+      }
+    }
+  });
+
+  test("onSpawn が Error 以外を投げても、プロセスを止めて失敗を返す", async () => {
+    const res = await runProcess(
+      sh("sleep 5; echo late"),
+      opts({
+        onSpawn: () => {
+          throw null;
+        },
+      }),
+    );
+    expect(res.recordError).toBe("null");
+    expect(res.tail).not.toContain("late");
+  });
+
+  test("onSpawn が空のメッセージで失敗しても、記録の失敗として返す", async () => {
+    const res = await runProcess(
+      sh("sleep 5; echo late"),
+      opts({
+        onSpawn: () => {
+          throw new Error("");
+        },
+      }),
+    );
+    expect(res.recordError).toBe("プロセスの ID を書き込めませんでした");
+    expect(res.tail).not.toContain("late");
+  });
+
+  test("onSpawn が文字列にできない値を投げても、プロセスグループごと止めて失敗を返す", async () => {
+    const kill = vi.spyOn(process, "kill");
+    let pid = 0;
+    try {
+      const res = await runProcess(
+        sh("sleep 5; echo late"),
+        opts({
+          onSpawn: (p) => {
+            pid = p;
+            throw Object.create(null);
+          },
+        }),
+      );
+      expect(res.recordError).toBe("プロセスの ID を書き込めませんでした");
+      expect(res.tail).not.toContain("late");
+      // 先頭のプロセスだけでなく、グループ全体 (負の pid) に送っている
+      expect(kill).toHaveBeenCalledWith(-pid, "SIGKILL");
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  test("出力をすべて読めたときは outputCut を付けない", async () => {
+    const res = await runProcess(sh("echo done"), opts());
+    expect(res.outputCut).toBeUndefined();
+  });
+
   test("setTimeout に渡せない時間上限は拒否する", async () => {
     await expect(runProcess(sh("true"), opts({ timeoutMs: MAX_TIMEOUT_MS + 1 }))).rejects.toThrow(RangeError);
     await expect(runProcess(sh("true"), opts({ timeoutMs: 0 }))).rejects.toThrow(RangeError);
+    await expect(runProcess(sh("true"), opts({ timeoutMs: 0.5 }))).rejects.toThrow(RangeError);
   });
 
   test("ログを書けないときはプロセスを止めて logError を返す", async () => {

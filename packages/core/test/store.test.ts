@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
-import { Store } from "../src/store.ts";
+import { MIGRATIONS, PID_SPAWNING, Store } from "../src/store.ts";
 import { tempDir } from "./helpers.ts";
 
 const stores: Store[] = [];
@@ -15,8 +17,9 @@ function open(file = ":memory:"): Store {
   return s;
 }
 
-function seed(store: Store, id = "run-1", startedAt = "2026-12-20T10:00:00.000Z") {
+function seed(store: Store, id = "run-1", startedAt = "2026-12-20T10:00:00.000Z", pid?: number) {
   store.createRun({
+    ...(pid !== undefined ? { pid } : {}),
     id,
     repo: "/repo",
     baseRef: "main",
@@ -138,6 +141,8 @@ describe("Store", () => {
       {
         attempt: 2,
         startedAt: "2026-12-20T10:01:01.000Z",
+        // 閉じ損ねた試行は finishRun が閉じる
+        endedAt: "2026-12-20T10:05:00.000Z",
         agentExitCode: null,
         timedOut: true,
         error: "時間切れ",
@@ -199,9 +204,254 @@ describe("Store", () => {
     expect(second.getRun("run-1")?.tasks).toHaveLength(2);
 
     const raw = new DatabaseSync(file);
-    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
     expect(raw.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     raw.close();
+  });
+
+  test("実行しているプロセスの ID を記録する", () => {
+    const store = open();
+    seed(store, "run-1", undefined, 4321);
+    expect(store.getRun("run-1")?.pid).toBe(4321);
+  });
+
+  test("closeRun は running の実行だけを閉じる", () => {
+    const store = open();
+    seed(store);
+    store.updateTask("run-1", "a-task", { status: "passed" });
+    store.startAttempt("run-1", "b-task", 1, "2026-12-20T10:01:00.000Z");
+    expect(store.closeRun("run-1", "2026-12-20T11:00:00.000Z")).toBe(true);
+    const run = store.getRun("run-1");
+    expect(run).toMatchObject({ status: "interrupted", endedAt: "2026-12-20T11:00:00.000Z" });
+    expect(run?.tasks.map((t) => t.status)).toEqual(["interrupted", "passed"]);
+    expect(run?.tasks[0]?.attempts[0]?.endedAt).toBe("2026-12-20T11:00:00.000Z");
+    expect(store.closeRun("run-1", "2026-12-20T12:00:00.000Z")).toBe(false);
+    expect(store.getRun("run-1")?.endedAt).toBe("2026-12-20T11:00:00.000Z");
+  });
+
+  describe("recoverInterrupted", () => {
+    const endedAt = "2026-12-20T12:00:00.000Z";
+
+    test("プロセスがもう動いていない実行と、その終わっていないタスク・試行を interrupted にする", () => {
+      const store = open();
+      seed(store, "dead", "2026-12-20T10:00:00.000Z", 111);
+      store.updateTask("dead", "a-task", { status: "passed" });
+      store.updateTask("dead", "b-task", { status: "verifying" });
+      store.startAttempt("dead", "b-task", 1, "2026-12-20T10:01:00.000Z");
+      seed(store, "alive", "2026-12-20T10:00:00.000Z", 222);
+      seed(store, "no-pid");
+      seed(store, "done", "2026-12-20T09:00:00.000Z", 111);
+      store.finishRun("done", "completed", "2026-12-20T09:30:00.000Z");
+
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          (pid) => pid === 222,
+          () => false,
+        ),
+      ).toEqual(["dead"]);
+
+      const dead = store.getRun("dead");
+      expect(dead).toMatchObject({ status: "interrupted", endedAt });
+      expect(dead?.tasks.map((t) => [t.id, t.status])).toEqual([
+        ["b-task", "interrupted"],
+        ["a-task", "passed"],
+      ]);
+      expect(dead?.tasks[0]?.attempts[0]?.endedAt).toBe(endedAt);
+      // pid のない実行、動いているプロセスの実行、終わった実行には触れない
+      expect(store.getRun("no-pid")?.status).toBe("running");
+      expect(store.getRun("alive")).toMatchObject({ status: "running" });
+      expect(store.getRun("alive")?.endedAt).toBeUndefined();
+      expect(store.getRun("done")).toMatchObject({
+        status: "completed",
+        endedAt: "2026-12-20T09:30:00.000Z",
+      });
+      // 2 回目は何もしない
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        ),
+      ).toEqual(["alive"]);
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        ),
+      ).toEqual([]);
+    });
+
+    test("終わっていない試行のプロセスグループが残っている実行は片付けない", () => {
+      const store = open();
+      seed(store, "orphan", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("orphan", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("orphan", "a-task", 1, { pid: 333 });
+      seed(store, "finished-child", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("finished-child", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("finished-child", "a-task", 1, { pid: 333, endedAt: "2026-12-20T10:02:00.000Z" });
+
+      expect(store.getRun("orphan")?.tasks.find((t) => t.id === "a-task")?.attempts[0]?.pid).toBe(333);
+      // 終わった試行の pid は見ない
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          (pgid) => pgid === 333,
+        ),
+      ).toEqual(["finished-child"]);
+      expect(store.getRun("orphan")?.status).toBe("running");
+      // 子もいなくなれば片付ける
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        ),
+      ).toEqual(["orphan"]);
+
+      // 起動しかけ (pid を書く前に親が落ちた) の試行がある実行も片付けない
+      seed(store, "spawning", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("spawning", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("spawning", "a-task", 1, { pid: PID_SPAWNING });
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        ),
+      ).toEqual([]);
+    });
+
+    test("getRun は、読んでいる途中にほかの接続が書き込んでも、ある時点の記録を返す", async () => {
+      const file = path.join(await tempDir("snapshot"), "kantoku.db");
+      const writer = open(file);
+      seed(writer, "r", "2026-12-20T10:00:00.000Z", 111);
+      // runs の行を読んだ直後に、ほかの接続が開始権を取ってタスクを進める
+      class Interleaved extends Store {
+        protected override afterRunRowRead(): void {
+          if (!writer.claimRun("r", endedAt)) return;
+          writer.updateTask("r", "a-task", { status: "running" });
+        }
+      }
+      const reader = new Interleaved(file);
+      stores.push(reader);
+      const before = reader.getRun("r");
+      // 読み取りは開始前の状態でそろっている (claimedAt なし・タスクは pending)
+      expect(before?.claimedAt).toBeUndefined();
+      expect(before?.tasks.map((t) => t.status)).toEqual(["pending", "pending"]);
+      // 書き込みは済んでいて、次に読めば開始後の状態でそろう
+      const after = reader.getRun("r");
+      expect(after?.claimedAt).toBe(endedAt);
+      expect(after?.tasks.find((t) => t.id === "a-task")?.status).toBe("running");
+    });
+
+    test("claimRun は、running の実行に 1 度だけ成功する", () => {
+      const store = open();
+      seed(store, "r", "2026-12-20T10:00:00.000Z", 111);
+      expect(store.claimRun("r", endedAt)).toBe(true);
+      expect(store.claimRun("r", endedAt)).toBe(false);
+      seed(store, "done", "2026-12-20T10:00:00.000Z", 111);
+      store.finishRun("done", "completed", endedAt);
+      expect(store.claimRun("done", endedAt)).toBe(false);
+      expect(store.claimRun("missing", endedAt)).toBe(false);
+    });
+
+    test("finishRun は、閉じ損ねた試行もあわせて閉じる", () => {
+      const store = open();
+      seed(store, "r", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("r", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.finishRun("r", "completed", endedAt);
+      expect(store.getRun("r")?.tasks.find((t) => t.id === "a-task")?.attempts[0]?.endedAt).toBe(endedAt);
+    });
+
+    test("closeOpenAttempts は、そのタスクの終わっていない試行だけを閉じる", () => {
+      const store = open();
+      seed(store, "r", "2026-12-20T10:00:00.000Z", 111);
+      store.startAttempt("r", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.startAttempt("r", "b-task", 1, "2026-12-20T10:01:00.000Z");
+      store.closeOpenAttempts("r", "a-task", endedAt);
+      const run = store.getRun("r");
+      expect(run?.tasks.find((t) => t.id === "a-task")?.attempts[0]?.endedAt).toBe(endedAt);
+      expect(run?.tasks.find((t) => t.id === "b-task")?.attempts[0]?.endedAt).toBeUndefined();
+    });
+
+    test("既定では、このプロセスの実行を動いているとみなす", () => {
+      const store = open();
+      seed(store, "mine", undefined, process.pid);
+      expect(store.recoverInterrupted(endedAt)).toEqual([]);
+    });
+  });
+
+  test("別の接続が書き込んでいる間も読め、書き込みはロックが外れるまで待つ", async () => {
+    const dir = await tempDir("store");
+    const file = path.join(dir, "kantoku.db");
+    const store = open(file);
+    seed(store);
+
+    // 別のプロセスが書き込みのロックを 500ms 持つ
+    const script = `
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec("BEGIN IMMEDIATE");
+      db.exec("UPDATE runs SET concurrency = 9");
+      process.stdout.write("locked\\n");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      db.exec("COMMIT");
+      db.close();
+    `;
+    const child = spawn(process.execPath, ["-e", script, file], { stdio: ["ignore", "pipe", "inherit"] });
+    await once(child.stdout, "data");
+
+    // 書き込み中でも、確定済みの内容を読める
+    expect(store.getRun("run-1")?.concurrency).toBe(2);
+    // 書き込みは busy_timeout の間待って、成功する
+    const started = Date.now();
+    store.updateTask("run-1", "a-task", { status: "running" });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+    expect(store.getRun("run-1")).toMatchObject({ concurrency: 9 });
+    const [code] = await once(child, "exit");
+    expect(code).toBe(0);
+  });
+
+  test("古い DB を複数のプロセスが同時に開いても、移行は 1 度だけ行う", async () => {
+    const dir = await tempDir("store");
+    const file = path.join(dir, "kantoku.db");
+    // 版 1 の DB を作る (最初の移行だけを当てたもの)
+    const raw = new DatabaseSync(file);
+    raw.exec("PRAGMA journal_mode = WAL");
+    raw.exec(MIGRATIONS[0] as string);
+    raw.exec("PRAGMA user_version = 1");
+    raw.close();
+
+    const storeUrl = new URL("../src/store.ts", import.meta.url).href;
+    const script = `
+      const { Store } = await import(${JSON.stringify(storeUrl)});
+      const until = Number(process.argv[2]);
+      while (Date.now() < until) {}
+      new Store(process.argv[1]).close();
+    `;
+    const until = String(Date.now() + 500);
+    const children = Array.from({ length: 4 }, () =>
+      spawn(process.execPath, ["--input-type=module", "-e", script, file, until], {
+        stdio: ["ignore", "ignore", "pipe"],
+      }),
+    );
+    const results = await Promise.all(
+      children.map(async (child) => {
+        let stderr = "";
+        child.stderr.on("data", (d) => {
+          stderr += d;
+        });
+        const [code] = await once(child, "exit");
+        return { code, stderr };
+      }),
+    );
+    expect(results).toEqual(results.map(() => ({ code: 0, stderr: "" })));
+    const check = new DatabaseSync(file);
+    expect(check.prepare("PRAGMA user_version").get()).toEqual({ user_version: MIGRATIONS.length });
+    check.close();
   });
 
   test("forRepo はリポジトリの .kantoku/kantoku.db を使う", async () => {
