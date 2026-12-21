@@ -951,6 +951,8 @@ test("ほかのタスクが worktree を作っている間に失敗したら、�
         while (!existsSync(waiting) && Date.now() < until) {
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
         }
+        // 時間切れなら別の理由で失敗させ、意図した順序にならなかったテストを通さない
+        if (!existsSync(waiting)) throw new Error("b がフックで待ち始めませんでした");
         throw new Error("disk full");
       }
       super.startAttempt(...args);
