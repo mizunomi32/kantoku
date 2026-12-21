@@ -156,6 +156,29 @@ describe("runProcess", () => {
     expect(scans).toBe(3);
   });
 
+  test("groupState は、読む前に消えたプロセスがあった回からは、ゾンビだけと決めない", () => {
+    const root = path.join(dir, "proc");
+    const proc = (pid: number, stat: string) => {
+      mkdirSync(path.join(root, String(pid)), { recursive: true });
+      writeFileSync(path.join(root, String(pid), "stat"), stat);
+    };
+    proc(10, "10 (sh) Z 1 4242 4242 0 -1");
+    // stat のない番号は、一覧に載ったのに読む前に消えたプロセスにあたる
+    // (消える前に子を作っていたかもしれないので、その回からは決めずに読み直す)
+    let scans = 0;
+    expect(
+      groupState(4242, root, (count) => {
+        scans = count;
+        if (count === 1) mkdirSync(path.join(root, "15"));
+        if (count === 2) rmSync(path.join(root, "15"), { recursive: true });
+      }),
+    ).toBe("zombies");
+    expect(scans).toBe(3);
+    // 消えるプロセスがいつまでも続くなら、動いている子がいるものとして扱う
+    mkdirSync(path.join(root, "15"));
+    expect(groupState(4242, root)).toBe("live");
+  });
+
   test("groupState は、/proc を読めず kill が EPERM で拒まれたとき、誰かいるものとして扱う", () => {
     const missing = path.join(dir, "no-proc");
     const kill = vi.spyOn(process, "kill");

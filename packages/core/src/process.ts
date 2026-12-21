@@ -92,16 +92,25 @@ function groupExists(pgid: number): boolean {
   }
 }
 
-/** /proc を 1 回読んだ結果。グループのメンバーの pid と、動いているものがあったか */
-function scanGroup(pgid: number, entries: string[], procRoot: string): { live: boolean; pids: Set<string> } {
+/**
+ * /proc を 1 回読んだ結果。グループのメンバーの pid、動いているものがあったか、
+ * 一覧に載っていたのに読む前に消えたプロセスがあったか
+ */
+function scanGroup(
+  pgid: number,
+  entries: string[],
+  procRoot: string,
+): { live: boolean; pids: Set<string>; vanished: boolean } {
   const pids = new Set<string>();
+  let vanished = false;
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     let stat: string;
     try {
       stat = readFileSync(`${procRoot}/${name}/stat`, "utf8");
     } catch {
-      // 読む間に終わったプロセス
+      // 読む間に終わったプロセス。グループのメンバーで、消える前に子を作っていたかもしれない
+      vanished = true;
       continue;
     }
     // 「pid (コマンド名) 状態 親pid グループ ...」。コマンド名には空白や ) が入りうるので、最後の ) の後ろを読む
@@ -110,10 +119,10 @@ function scanGroup(pgid: number, entries: string[], procRoot: string): { live: b
       .trim()
       .split(/\s+/);
     if (Number(fields[2]) !== pgid) continue;
-    if (fields[0] !== "Z" && fields[0] !== "X") return { live: true, pids };
+    if (fields[0] !== "Z" && fields[0] !== "X") return { live: true, pids, vanished };
     pids.add(name);
   }
-  return { live: false, pids };
+  return { live: false, pids, vanished };
 }
 
 /** ゾンビだけに見えたとき、/proc を読み直す回数の上限。超えたら動いている子がいるものとして扱う */
@@ -131,9 +140,11 @@ const MAX_GROUP_SCANS = 5;
  * /proc の一覧は 1 回では一度に取れない。一覧を取ったあとに、動いていたメンバーが子を作ってから終わると、
  * そのメンバーはゾンビに見え、新しい子は一覧に載らない。そこでゾンビだけに見えたら読み直し、
  * 前回になかったメンバーが現れたら、その間に動いていたものがいたので、もう一度読み直す。
- * 新しいメンバーが現れずにゾンビだけなら、最後に読み始めた時点で動いているものはいない。
- * その回に載ったメンバーは、どれも前の回でゾンビとして読んだもので、ゾンビは子を作れず、
- * グループの新しいメンバーはメンバーからしか生まれないため。
+ * 読む間に消えたプロセスがあった回も、消える前に子を作ったメンバーだったかもしれないので、もう一度読み直す
+ * (グループが分からないので、ほかのプロセスでも読み直す)。
+ * 新しいメンバーも消えたプロセスもなくゾンビだけなら、最後に読み始めた時点で動いているものはいない。
+ * その回に載ったプロセスはどれも読めて、メンバーはどれも前の回でゾンビとして読んだもので、
+ * ゾンビは子を作れず、グループの新しいメンバーはメンバーからしか生まれないため。
  * 残る例外は、前の回のあとに pid が再利用され、同じ番号の別のプロセスが同じグループに入る場合だけ。
  * afterScan はテスト用で、読み終えるたびに呼ばれる
  */
@@ -155,7 +166,7 @@ export function groupState(
     if (scan.live) return "live";
     // 1 つも見つからなければ、ゾンビもいないので読み直さない (一覧にない子は呼び出し側が kill で確かめる)
     if (scan.pids.size === 0) return "none";
-    if (seen?.size && [...scan.pids].every((pid) => seen?.has(pid))) return "zombies";
+    if (!scan.vanished && seen?.size && [...scan.pids].every((pid) => seen?.has(pid))) return "zombies";
     seen = scan.pids;
   }
   return "live";
