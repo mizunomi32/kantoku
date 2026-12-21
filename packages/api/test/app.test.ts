@@ -174,6 +174,39 @@ describe("ルート", () => {
     expect(errors).toHaveLength(1);
   });
 
+  test("記録の読み取りが応答なしの HTTPException を投げても、そのメッセージを返さず 500 にする", async () => {
+    const errors: unknown[] = [];
+    const broken = createApp({
+      token: TOKEN,
+      info,
+      store: {
+        listRuns: () => {
+          throw new HTTPException(409, { message: "internal detail" });
+        },
+        getRun: () => undefined,
+      },
+      logError: (e) => errors.push(e),
+    });
+    const res = await broken.request("/api/runs", { headers: auth });
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(body).toMatchObject({ error: { code: "internal_error" } });
+    expect(JSON.stringify(body)).not.toContain("internal detail");
+    expect(errors).toHaveLength(1);
+  });
+
+  test("一度認証を通った Request を、無効なトークンに変えて渡しても 401 を返す", async () => {
+    const errors: unknown[] = [];
+    const a = app((e) => errors.push(e));
+    const req = new Request("http://localhost/api/health", { headers: auth });
+    expect((await a.request(req)).status).toBe(200);
+    req.headers.set("Authorization", "Bearer wrong");
+    const res = await a.request(req);
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject({ error: { code: "unauthorized" } });
+    expect(errors).toHaveLength(0);
+  });
+
   test("エラーの記録が失敗しても 500 の JSON を返す", async () => {
     const broken = createApp({
       token: TOKEN,

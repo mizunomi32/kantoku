@@ -43,10 +43,9 @@ function parseLimit(raw: string | undefined): number | undefined {
 export function createApp(deps: ApiDeps) {
   if (!deps.token) throw new Error("API のトークンが空です");
   const logError = deps.logError ?? ((e: unknown) => console.error(e));
-  // 認証を通った要求。これより後で投げられた HTTPException の応答は、そのまま返さない
-  const authenticated = new WeakSet<Request>();
 
-  const app = new Hono()
+  // authenticated: 認証を通った要求の印。これより後で投げられた HTTPException は、そのまま返さない
+  const app = new Hono<{ Variables: { authenticated: true } }>()
     .basePath("/api")
     // /api/health も含め、すべて認証する。同じマシンの別のユーザーやブラウザからの要求を防ぐため
     .use(
@@ -63,7 +62,7 @@ export function createApp(deps: ApiDeps) {
       }),
     )
     .use("*", async (c, next) => {
-      authenticated.add(c.req.raw);
+      c.set("authenticated", true);
       await next();
     })
     .get("/health", (c) => c.json({ ok: true as const, ...deps.info }))
@@ -88,11 +87,10 @@ export function createApp(deps: ApiDeps) {
 
   app.notFound((c) => c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404));
   app.onError((err, c) => {
-    if (err instanceof HTTPException) {
-      // 認証より前 (bearerAuth) が作った応答は、そのまま返す。認証のあとで、記録の読み取りや
-      // JSON にする途中などで投げられた応答付きの例外は、エラーの形をそろえるため想定外のエラーにする
-      if (err.res && !authenticated.has(c.req.raw)) return err.getResponse();
-      if (!err.res) return c.json(apiError("http_error", err.message), err.status);
+    // 認証より前 (bearerAuth) の例外は、その応答を返す。認証のあとで、記録の読み取りや JSON にする
+    // 途中などで投げられた例外は、応答の有無にかかわらず想定外のエラーにする (内部の情報を返さず、記録も残す)
+    if (err instanceof HTTPException && !c.get("authenticated")) {
+      return err.res ? err.getResponse() : c.json(apiError("http_error", err.message), err.status);
     }
     try {
       logError(err);
