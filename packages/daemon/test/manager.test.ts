@@ -128,7 +128,7 @@ describe("RunManager", () => {
 
   test("run.started を受けた購読者から cancel でき、active() にも出ている", async () => {
     await manager.shutdown();
-    const seen: { cancelled?: boolean; active?: string[] } = {};
+    const seen: { cancelled?: boolean; active?: string[]; waited?: Promise<unknown> } = {};
     manager = new RunManager({
       repo,
       store,
@@ -136,6 +136,7 @@ describe("RunManager", () => {
       onEvent: (e) => {
         if (e.type !== "run.started") return;
         seen.active = manager.active();
+        seen.waited = manager.wait(e.runId);
         seen.cancelled = manager.cancel(e.runId);
       },
     });
@@ -143,7 +144,9 @@ describe("RunManager", () => {
       taskFile: "kantoku.yaml",
     });
     const record = await manager.wait(runId);
-    expect(seen).toEqual({ active: [runId], cancelled: true });
+    expect(seen).toMatchObject({ active: [runId], cancelled: true });
+    // 開始の通知から呼んだ wait も、実行の終わりを待つ
+    expect(await seen.waited).toEqual(record);
     expect(record?.status).toBe("interrupted");
   });
 

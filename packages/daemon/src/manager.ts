@@ -43,7 +43,7 @@ export interface RunManagerOptions {
 
 interface ActiveRun {
   controller: AbortController;
-  done: Promise<RunRecord | undefined> | undefined;
+  done: Promise<RunRecord | undefined>;
 }
 
 const now = () => new Date().toISOString();
@@ -98,10 +98,14 @@ export class RunManager {
     // 登録している間に停止が始まっていたら、動かさずに閉じる (タスクは interrupted になる)
     if (this.closing) controller.abort();
     // executeRun は run.started を同期的に通知する。その通知から cancel や active() が効くよう、先に登録する
-    const active: ActiveRun = { controller, done: undefined };
-    this.runs.set(runId, active);
+    // wait() も同じ通知から使えるよう、終わりを待つ Promise も先に作る
+    let settle: (record: RunRecord | undefined) => void = () => {};
+    const done = new Promise<RunRecord | undefined>((resolve) => {
+      settle = resolve;
+    });
+    this.runs.set(runId, { controller, done });
 
-    active.done = executeRun(prepared, {
+    executeRun(prepared, {
       store,
       signal: controller.signal,
       slots: this.slots,
@@ -126,7 +130,10 @@ export class RunManager {
         }
         return undefined;
       })
-      .finally(() => this.runs.delete(runId));
+      .then((record) => {
+        this.runs.delete(runId);
+        settle(record);
+      });
     return runId;
   }
 
