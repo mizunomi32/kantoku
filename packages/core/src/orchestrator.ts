@@ -626,7 +626,8 @@ class TaskRunner {
     let last: TaskResult = { status: "error", error: "試行が実行されませんでした" };
 
     for (let attempt = 1; attempt <= task.retries + 1; attempt++) {
-      if (opts.signal?.aborted) return { ...last, status: "interrupted" };
+      // ほかのタスクが失敗していたら、worktree を作っていても試行を始めない (作ったものは created として clean で消せる)
+      if (opts.signal?.aborted || this.failed) return { ...last, status: "interrupted" };
 
       store.startAttempt(runId, task.id, attempt, now());
       store.updateTask(runId, task.id, { status: "running" });

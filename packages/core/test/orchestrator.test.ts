@@ -921,6 +921,35 @@ test("1 つのタスクが失敗したら、ほかの実行の枠が空くのを
   expect(inner.active).toBe(0);
 });
 
+test("ほかのタスクが worktree を作っている間に失敗したら、そのタスクも試行を始めない", async () => {
+  const marker = path.join(shared, "b-started");
+  // b の worktree を作るときだけ遅くして、その間に a を失敗させる
+  const hook = path.join(repo, ".git", "hooks", "post-checkout");
+  await writeFile(hook, '#!/bin/sh\ncase "$PWD" in */b) sleep 0.5 ;; esac\n', { mode: 0o755 });
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "a") throw new Error("disk full");
+      super.startAttempt(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(config([task("a", "echo x > x.txt"), task("b", `touch ${q(marker)}; echo y > y.txt`)], 2), {
+        taskFile: "k.yaml",
+        runId: "run-stop-after-create",
+        store,
+      }),
+    ).rejects.toThrow("disk full");
+    expect(existsSync(marker)).toBe(false);
+    const b = store.getRun("run-stop-after-create")?.tasks.find((t) => t.id === "b");
+    expect(b?.status).toBe("interrupted");
+    expect(b?.created).toBe(true);
+  } finally {
+    store.close();
+  }
+});
+
 test("共有の枠を取る処理が失敗しても、枠を待っていたタスクは試行を始めない", async () => {
   const marker = path.join(shared, "b-started");
   const inner = createSlots(1);
