@@ -134,6 +134,25 @@ describe("ルート", () => {
     expect(await res.json()).toMatchObject({ error: { code: "internal_error" } });
     expect(errors).toHaveLength(1);
   });
+
+  test("エラーの記録が失敗しても 500 の JSON を返す", async () => {
+    const broken = createApp({
+      token: TOKEN,
+      info,
+      store: {
+        listRuns: () => {
+          throw new Error("db is gone");
+        },
+        getRun: () => undefined,
+      },
+      logError: () => {
+        throw new Error("logger is gone");
+      },
+    });
+    const res = await broken.request("/api/runs", { headers: auth });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error: { code: "internal_error" } });
+  });
 });
 
 describe("型付きのクライアント", () => {

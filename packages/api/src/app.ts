@@ -87,7 +87,11 @@ export function createApp(deps: ApiDeps) {
       if (err.res) return err.getResponse();
       return c.json(apiError("http_error", err.message), err.status);
     }
-    logError(err);
+    try {
+      logError(err);
+    } catch {
+      // 記録に失敗しても、利用者には 500 の応答を返す
+    }
     return c.json(apiError("internal_error", "サーバーの内部でエラーが起きました"), 500);
   });
 
