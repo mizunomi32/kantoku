@@ -39,6 +39,19 @@ function parseLimit(raw: string | undefined): number | undefined {
   return n >= 1 && n <= MAX_RUN_LIMIT ? n : undefined;
 }
 
+/**
+ * 記録の読み取りを呼ぶ。読み取りが応答付きの HTTPException を投げても、そのまま返さずに
+ * 想定外のエラー (500) として扱い、エラーの形を `{ error: { code, message } }` にそろえる
+ */
+function read<T>(f: () => T): T {
+  try {
+    return f();
+  } catch (e) {
+    if (e instanceof HTTPException) throw new Error("記録の読み取りに失敗しました", { cause: e });
+    throw e;
+  }
+}
+
 /** API の Hono アプリを作る。サーバーの起動は daemon が行う */
 export function createApp(deps: ApiDeps) {
   if (!deps.token) throw new Error("API のトークンが空です");
@@ -69,11 +82,11 @@ export function createApp(deps: ApiDeps) {
           400,
         );
       }
-      return c.json({ runs: deps.store.listRuns(limit) }, 200);
+      return c.json({ runs: read(() => deps.store.listRuns(limit)) }, 200);
     })
     .get("/runs/:runId", (c) => {
       const runId = c.req.param("runId");
-      const run = deps.store.getRun(runId);
+      const run = read(() => deps.store.getRun(runId));
       if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
       return c.json({ run }, 200);
     })

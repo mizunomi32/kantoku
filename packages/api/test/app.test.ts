@@ -1,5 +1,6 @@
 import { Store } from "@kantoku/core";
 import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
 import { testClient } from "hono/testing";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { createApp, MAX_RUN_LIMIT, tokenMatches } from "../src/app.ts";
@@ -124,6 +125,25 @@ describe("ルート", () => {
       store: {
         listRuns: () => {
           throw new Error("db is gone");
+        },
+        getRun: () => undefined,
+      },
+      logError: (e) => errors.push(e),
+    });
+    const res = await broken.request("/api/runs", { headers: auth });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error: { code: "internal_error" } });
+    expect(errors).toHaveLength(1);
+  });
+
+  test("記録の読み取りが応答付きの HTTPException を投げても、決まった形の 500 を返す", async () => {
+    const errors: unknown[] = [];
+    const broken = createApp({
+      token: TOKEN,
+      info,
+      store: {
+        listRuns: () => {
+          throw new HTTPException(418, { res: new Response("teapot", { status: 418 }) });
         },
         getRun: () => undefined,
       },
