@@ -380,7 +380,17 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       if (killTimer) clearTimeout(killTimer);
       // 先頭が後始末をせずに終わり、まだ動いている子が残っていたことを記録してから止める。
       // 回収待ちのゾンビだけなら、止める処理は残っていないので数えない
-      const state = child.pid === undefined ? "none" : groupState(child.pid);
+      let state = child.pid === undefined ? "none" : groupState(child.pid);
+      // /proc を読んでいる間に、新しい子ができて親だけが別のグループに移ると、一覧にない子が残りうる。
+      // 一覧に 1 つもなくても、カーネルがグループにまだ誰かいると答えるなら、動いている子として扱う
+      if (state === "none" && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, 0);
+          state = "live";
+        } catch {
+          // ほんとうに誰もいない
+        }
+      }
       strayKilled = state === "live";
       // グループに 1 つもいなければ送らない。グループ番号はもう空いていて、別のグループに再利用されうる
       // (ゾンビでも残っていれば番号は使われたままなので、送っても別のグループには届かない)

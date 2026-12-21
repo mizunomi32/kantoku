@@ -297,11 +297,11 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
   return Object.freeze({ runId, repo, baseCommit, config: snapshot });
 }
 
-/** ログや記録の書き込みに失敗して、プロセスを止めたときのエラー */
 /** 検証コマンドが子を残して終了コード 0 で終わり、その子を止めたときの不合格の理由 */
 const STRAY_VERIFY =
   "検証コマンドが終わったあとも子プロセスが残っていたため止めました。検証が最後まで行われていません";
 
+/** ログや記録の書き込みに失敗して、プロセスを止めたときのエラー */
 function ioFailure(res: ProcessResult): string | undefined {
   if (res.logError) return `ログを書き込めません: ${res.logError}`;
   if (res.recordError) return `プロセスを記録できません: ${res.recordError}`;
@@ -405,15 +405,19 @@ export async function runTasks(config: RunConfig, opts: RunOptions): Promise<Run
   let store = opts.store;
   // 呼び出し側が解決済みのコミットを渡したら、それを優先する (prepareRun と同じ)
   let baseCommit = opts.baseCommit;
+  let target = config;
   if (!store) {
     // ベースが間違っているときに .kantoku/ を作らないよう、DB を開く前に確かめる。
     // 確かめたコミットをそのまま使い、その間に参照が動いても別のコミットで動かさない
     const repo = await repoRoot(config.repo);
     baseCommit ??= await resolveCommit(repo, config.base);
     store = Store.forRepo(repo);
+    // DB を選んだリポジトリで動かす。config.repo を解決し直すと、その間にパスの指す先が変わったとき、
+    // 履歴を残すリポジトリと作業するリポジトリが分かれてしまう
+    target = { ...config, repo };
   }
   try {
-    const prepared = await prepareRun(config, {
+    const prepared = await prepareRun(target, {
       taskFile: opts.taskFile,
       store,
       ...(opts.runId ? { runId: opts.runId } : {}),
@@ -575,12 +579,21 @@ class TaskRunner {
               { command: task.verify, args: [], shell: true },
               procOpts(attempt, attemptLogName(attempt, "verify")),
             );
-      const strayFailed = !verifyRes.timedOut && verifyRes.exitCode === 0 && verifyRes.strayKilled === true;
+      // 失敗の理由はここで一度だけ決め、試行の履歴と最終の結果に同じものを使う。
+      // ログや記録の失敗がいちばん優先で、次が中断、その次が残った子による不合格
+      const verifyIoError = ioFailure(verifyRes);
+      const verifyAborted = verifyRes.aborted || opts.signal?.aborted === true;
+      const strayFailed =
+        !verifyIoError &&
+        !verifyAborted &&
+        !verifyRes.timedOut &&
+        verifyRes.exitCode === 0 &&
+        verifyRes.strayKilled === true;
+      const verifyError = verifyIoError ?? (strayFailed ? STRAY_VERIFY : undefined);
       store.updateAttempt(runId, task.id, attempt, {
-        verifyExitCode:
-          verifyRes.timedOut || verifyRes.aborted || ioFailure(verifyRes) ? null : verifyRes.exitCode,
-        // 終了コード 0 でも不合格にした理由は、試行の履歴に残さないと後から分からない
-        ...(strayFailed ? { error: STRAY_VERIFY } : {}),
+        verifyExitCode: verifyRes.timedOut || verifyAborted || verifyIoError ? null : verifyRes.exitCode,
+        // 終了コードからは分からない失敗の理由は、試行の履歴に残さないと後から分からない
+        ...(verifyError ? { error: verifyError } : {}),
         endedAt: now(),
       });
       // 検証がファイルを書き換えることもある (フォーマッターなど)。
@@ -589,11 +602,10 @@ class TaskRunner {
         diff = await diffStat(worktree, baseCommit);
       }
 
-      const verifyIoError = ioFailure(verifyRes);
       if (verifyIoError) return { status: "error", diff, error: verifyIoError };
-      if (verifyRes.aborted || opts.signal?.aborted) return { status: "interrupted", diff };
+      if (verifyAborted) return { status: "interrupted", diff };
       // 先頭が成功で終わっても、残っていた子を止めたなら、子に任せた検証は最後まで行われていない
-      if (!verifyRes.timedOut && verifyRes.exitCode === 0 && !verifyRes.strayKilled) {
+      if (!verifyRes.timedOut && verifyRes.exitCode === 0 && !strayFailed) {
         return diff.files > 0 ? { status: "passed", diff } : { status: "no-changes", diff };
       }
 

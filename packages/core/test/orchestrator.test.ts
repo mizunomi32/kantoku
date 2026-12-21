@@ -624,6 +624,33 @@ describe("prepareRun と executeRun", () => {
     }
   });
 
+  test.skipIf(!hasSetsid)(
+    "検証で子が残り、出力も読み切れなかったときは、試行の履歴と結果に同じ理由を残す",
+    async () => {
+      const pidFile = path.join(repo, "..", `escaped-verify-${path.basename(repo)}.pid`);
+      try {
+        const record = await runTasks(
+          config([
+            task("a", "echo a > a.txt", {
+              verify: `sleep 30 >/dev/null 2>&1 & ${escapedChild(pidFile)}; exit 0`,
+            }),
+          ]),
+          { taskFile: "k.yaml" },
+        );
+        const t = record.tasks[0];
+        expect(t?.status).toBe("error");
+        expect(t?.error).toContain("出力を最後まで読めません");
+        expect(t?.attempts[0]?.error).toBe(t?.error);
+      } finally {
+        try {
+          process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+        } catch {
+          // すでに終わっている
+        }
+      }
+    },
+  );
+
   test("プロセスの ID を記録できなければ、エージェントを止めてタスクを error にする", async () => {
     class NoPidStore extends Store {
       override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
