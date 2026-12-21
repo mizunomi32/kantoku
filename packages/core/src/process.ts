@@ -80,27 +80,21 @@ const HEAD_EVENTS = 20;
 const active = new Set<ChildProcess>();
 
 /**
- * プロセスグループに残っているプロセスの様子。
- * - none: 1 つもない
- * - zombies: 終わって回収を待っているもの (ゾンビ) だけ
- * - live: まだ動いているものがある
- *
- * /proc を読める OS (Linux) ではゾンビと動いているものを分けて数える。
- * 読めない OS では kill(-pgid, 0) で、いるかどうかだけを見て、いれば live とする
+ * kill(-pgid, 0) で、グループにまだ誰かいるかを確かめる。
+ * ESRCH のときだけ「誰もいない」とする。EPERM は、送る権限のないメンバーがいることを示すので「いる」とする
  */
-export function groupState(pgid: number, procRoot = "/proc"): "none" | "zombies" | "live" {
-  let entries: string[];
+function groupExists(pgid: number): boolean {
   try {
-    entries = readdirSync(procRoot);
-  } catch {
-    try {
-      process.kill(-pgid, 0);
-      return "live";
-    } catch {
-      return "none";
-    }
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
   }
-  let zombies = false;
+}
+
+/** /proc を 1 回読んだ結果。グループのメンバーの pid と、動いているものがあったか */
+function scanGroup(pgid: number, entries: string[], procRoot: string): { live: boolean; pids: Set<string> } {
+  const pids = new Set<string>();
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     let stat: string;
@@ -116,10 +110,53 @@ export function groupState(pgid: number, procRoot = "/proc"): "none" | "zombies"
       .trim()
       .split(/\s+/);
     if (Number(fields[2]) !== pgid) continue;
-    if (fields[0] === "Z" || fields[0] === "X") zombies = true;
-    else return "live";
+    if (fields[0] !== "Z" && fields[0] !== "X") return { live: true, pids };
+    pids.add(name);
   }
-  return zombies ? "zombies" : "none";
+  return { live: false, pids };
+}
+
+/** ゾンビだけに見えたとき、/proc を読み直す回数の上限。超えたら動いている子がいるものとして扱う */
+const MAX_GROUP_SCANS = 5;
+
+/**
+ * プロセスグループに残っているプロセスの様子。
+ * - none: 1 つもない
+ * - zombies: 終わって回収を待っているもの (ゾンビ) だけ
+ * - live: まだ動いているものがある
+ *
+ * /proc を読める OS (Linux) ではゾンビと動いているものを分けて数える。
+ * 読めない OS では kill(-pgid, 0) で、いるかどうかだけを見て、いれば live とする。
+ *
+ * /proc の一覧は 1 回では一度に取れない。一覧を取ったあとに、動いていたメンバーが子を作ってから終わると、
+ * そのメンバーはゾンビに見え、新しい子は一覧に載らない。そこでゾンビだけに見えたら読み直し、
+ * 前回になかったメンバーが現れたら、その間に動いていたものがいたので、もう一度読み直す。
+ * 新しいメンバーが現れずにゾンビだけなら、読み直しを始めた時点で動いているものはいない
+ * (ゾンビは子を作れず、グループの新しいメンバーはメンバーからしか生まれない)。
+ * afterScan はテスト用で、読み終えるたびに呼ばれる
+ */
+export function groupState(
+  pgid: number,
+  procRoot = "/proc",
+  afterScan?: (count: number) => void,
+): "none" | "zombies" | "live" {
+  let seen: Set<string> | undefined;
+  for (let count = 1; count <= MAX_GROUP_SCANS; count++) {
+    let entries: string[];
+    try {
+      entries = readdirSync(procRoot);
+    } catch {
+      return groupExists(pgid) ? "live" : "none";
+    }
+    const scan = scanGroup(pgid, entries, procRoot);
+    afterScan?.(count);
+    if (scan.live) return "live";
+    // 1 つも見つからなければ、ゾンビもいないので読み直さない (一覧にない子は呼び出し側が kill で確かめる)
+    if (scan.pids.size === 0) return "none";
+    if (seen?.size && [...scan.pids].every((pid) => seen?.has(pid))) return "zombies";
+    seen = scan.pids;
+  }
+  return "live";
 }
 
 function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -384,12 +421,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       // /proc を読んでいる間に、新しい子ができて親だけが別のグループに移ると、一覧にない子が残りうる。
       // 一覧に 1 つもなくても、カーネルがグループにまだ誰かいると答えるなら、動いている子として扱う
       if (state === "none" && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, 0);
-          state = "live";
-        } catch {
-          // ほんとうに誰もいない
-        }
+        // EPERM は、権限の違う子 (setuid など) が一覧に見えずに残っていることを示すので、動いている子として扱う
+        if (groupExists(child.pid)) state = "live";
       }
       strayKilled = state === "live";
       // グループに 1 つもいなければ送らない。グループ番号はもう空いていて、別のグループに再利用されうる

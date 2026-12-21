@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
   groupState,
   killAllProcesses,
@@ -129,6 +129,48 @@ describe("runProcess", () => {
     // コマンド名に空白や ) が入っていても、グループを読み違えない
     proc(12, "12 (a) b (c) R 1 4242 4242 0 -1");
     expect(groupState(4242, root)).toBe("live");
+  });
+
+  test("groupState は、読んでいる間に子を作って終わったメンバーがいても、動いている子を見落とさない", () => {
+    const root = path.join(dir, "proc");
+    const proc = (pid: number, stat: string) => {
+      mkdirSync(path.join(root, String(pid)), { recursive: true });
+      writeFileSync(path.join(root, String(pid), "stat"), stat);
+    };
+    // 1 回目の一覧ではゾンビだけに見えたが、その間にメンバーが新しい子を作っていた
+    proc(10, "10 (sh) Z 1 4242 4242 0 -1");
+    expect(
+      groupState(4242, root, (count) => {
+        if (count === 1) proc(13, "13 (sleep) S 10 4242 4242 0 -1");
+      }),
+    ).toBe("live");
+    rmSync(path.join(root, "13"), { recursive: true });
+    // 新しく現れたのがゾンビでも、その間に動いていたので読み直し、増えなくなったらゾンビだけとする
+    let scans = 0;
+    expect(
+      groupState(4242, root, (count) => {
+        scans = count;
+        if (count === 1) proc(14, "14 (true) Z 10 4242 4242 0 -1");
+      }),
+    ).toBe("zombies");
+    expect(scans).toBe(3);
+  });
+
+  test("groupState は、/proc を読めず kill が EPERM で拒まれたとき、誰かいるものとして扱う", () => {
+    const missing = path.join(dir, "no-proc");
+    const kill = vi.spyOn(process, "kill");
+    try {
+      kill.mockImplementation(() => {
+        throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      });
+      expect(groupState(4242, missing)).toBe("live");
+      kill.mockImplementation(() => {
+        throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+      });
+      expect(groupState(4242, missing)).toBe("none");
+    } finally {
+      kill.mockRestore();
+    }
   });
 
   test("ログの書き込みが進まないまま止まったら、待ち続けずにログのエラーとして返す", async () => {

@@ -603,7 +603,8 @@ class TaskRunner {
       }
 
       if (verifyIoError) return { status: "error", diff, error: verifyIoError };
-      if (verifyAborted) return { status: "interrupted", diff };
+      // 検証のあとのコミットや差分の計算を待つ間に中断されることもあるので、いまの状態も読み直す
+      if (verifyAborted || opts.signal?.aborted) return { status: "interrupted", diff };
       // 先頭が成功で終わっても、残っていた子を止めたなら、子に任せた検証は最後まで行われていない
       if (!verifyRes.timedOut && verifyRes.exitCode === 0 && !strayFailed) {
         return diff.files > 0 ? { status: "passed", diff } : { status: "no-changes", diff };
