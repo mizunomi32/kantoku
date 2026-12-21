@@ -719,6 +719,30 @@ test("1 つのタスクの記録に失敗しても、ほかのタスクのエー
   }
 });
 
+test("試行の記録に失敗したら、タスクの error にせず、実行を interrupted で閉じて失敗を返す", async () => {
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "bad") throw new Error("disk full");
+      super.startAttempt(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(config([task("bad", "echo x > x.txt"), task("ok", "echo y > y.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-attempt-fail",
+        store,
+      }),
+    ).rejects.toThrow("disk full");
+    const run = store.getRun("run-attempt-fail");
+    expect(run?.status).toBe("interrupted");
+    expect(run?.tasks.find((t) => t.id === "bad")?.status).not.toBe("error");
+  } finally {
+    store.close();
+  }
+});
+
 describe("共有の枠", () => {
   test("実行をまたいで、同時に動くエージェントの数を制限する", async () => {
     const agent = [

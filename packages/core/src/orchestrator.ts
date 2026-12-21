@@ -377,7 +377,15 @@ export async function executeRun(prepared: PreparedRun, opts: ExecuteOptions): P
   };
 
   checkPrepared(prepared, store);
-  const runner = new TaskRunner({ repo, runId, baseCommit, store, adapters, emit, opts });
+  const runner = new TaskRunner({
+    repo,
+    runId,
+    baseCommit,
+    store: trackStoreFailures(store),
+    adapters,
+    emit,
+    opts,
+  });
   let status: RunRecord["status"];
   try {
     emit({ type: "run.started", taskCount: config.tasks.length, concurrency: config.concurrency });
@@ -429,6 +437,32 @@ export async function runTasks(config: RunConfig, opts: RunOptions): Promise<Run
   }
 }
 
+/** タスクの処理の中で、記録の読み書きに失敗した例外。タスクの error にせず、実行を止めて呼び出し側に返す */
+const storeFailures = new WeakSet<object>();
+
+/**
+ * 記録の読み書きで投げられた例外に印を付ける Store の包み。
+ * タスクの処理は git や mkdir の失敗をタスクの error にするが、記録の失敗まで同じにすると、
+ * 実行が completed で閉じて呼び出し側に失敗が届かない
+ */
+function trackStoreFailures(store: Store): Store {
+  return new Proxy(store, {
+    get(target, prop) {
+      const value: unknown = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        try {
+          return value.apply(target, args);
+        } catch (e) {
+          const err = typeof e === "object" && e !== null ? e : new Error(String(e));
+          storeFailures.add(err);
+          throw err;
+        }
+      };
+    },
+  });
+}
+
 interface RunnerContext {
   repo: string;
   runId: string;
@@ -462,13 +496,15 @@ class TaskRunner {
     try {
       result = !release || opts.signal?.aborted ? { status: "interrupted" } : await this.attempts(task);
     } catch (e) {
-      result = { status: "error", error: (e as Error).message };
       // 試行の途中で失敗した。終わっていない試行が残らないよう、できる限り閉じる
       try {
         store.closeOpenAttempts(runId, task.id, now());
       } catch {
         // DB が使えない。実行の終了処理か、次の起動時の recoverInterrupted に任せる
       }
+      // 記録の失敗は、タスクの error にせずに投げ直す。executeRun が実行を interrupted で閉じてから返す
+      if (typeof e === "object" && e !== null && storeFailures.has(e)) throw e;
+      result = { status: "error", error: (e as Error).message };
     } finally {
       release?.();
     }

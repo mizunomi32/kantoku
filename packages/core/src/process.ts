@@ -305,7 +305,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       try {
         opts.onSpawn?.(child.pid);
       } catch (e) {
-        recordError = e instanceof Error ? e.message : String(e);
+        // メッセージが空でも、記録の失敗として扱われるように補う
+        recordError = (e instanceof Error ? e.message : String(e)) || "プロセスの ID を書き込めませんでした";
         kill("SIGKILL");
       }
     }

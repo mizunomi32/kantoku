@@ -407,6 +407,19 @@ describe("runProcess", () => {
     expect(res.tail).not.toContain("late");
   });
 
+  test("onSpawn が空のメッセージで失敗しても、記録の失敗として返す", async () => {
+    const res = await runProcess(
+      sh("sleep 5; echo late"),
+      opts({
+        onSpawn: () => {
+          throw new Error("");
+        },
+      }),
+    );
+    expect(res.recordError).toBe("プロセスの ID を書き込めませんでした");
+    expect(res.tail).not.toContain("late");
+  });
+
   test("出力をすべて読めたときは outputCut を付けない", async () => {
     const res = await runProcess(sh("echo done"), opts());
     expect(res.outputCut).toBeUndefined();
