@@ -143,6 +143,12 @@ export class RunAlreadyStartedError extends Error {
   }
 }
 
+/**
+ * prepareRun が返したもの。executeRun はこれだけを受け付ける。
+ * 写しは、記録と照らし合わせない設定 (検証コマンドなど) をすり替えられるため (prepareRun と executeRun は同じプロセスで呼ぶ)
+ */
+const issuedRuns = new WeakSet<PreparedRun>();
+
 function deepFreeze<T>(value: T): T {
   if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
     Object.freeze(value);
@@ -321,7 +327,9 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
       worktree: worktreePath(repo, runId, t.id),
     })),
   });
-  return Object.freeze({ runId, repo, baseCommit, config: snapshot });
+  const prepared: PreparedRun = Object.freeze({ runId, repo, baseCommit, config: snapshot });
+  issuedRuns.add(prepared);
+  return prepared;
 }
 
 /** 検証コマンドが子を残して終了コード 0 で終わり、その子を止めたときの不合格の理由 */
@@ -348,6 +356,7 @@ function checkPrepared(prepared: PreparedRun, store: Store): void {
   }
   const ids = prepared.config.tasks.map((t) => t.id);
   const ok =
+    issuedRuns.has(prepared) &&
     record !== undefined &&
     record.repo === prepared.repo &&
     record.baseCommit === prepared.baseCommit &&
@@ -368,7 +377,7 @@ function checkPrepared(prepared: PreparedRun, store: Store): void {
       throw new RunAlreadyStartedError(prepared.runId);
     }
     throw new Error(
-      `実行 ${prepared.runId} の記録が準備したときと違います。prepareRun と同じ保存先を渡してください`,
+      `実行 ${prepared.runId} の記録が準備したときと違います。prepareRun が返したものを、同じ保存先とともにそのまま渡してください`,
     );
   }
   if (!store.claimRun(prepared.runId, now())) throw new RunAlreadyStartedError(prepared.runId);

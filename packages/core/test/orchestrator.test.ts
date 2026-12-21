@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
@@ -454,6 +454,17 @@ describe("prepareRun と executeRun", () => {
       await expect(executeRun(otherAgent as typeof prepared, { store })).rejects.toThrow(
         "記録が準備したときと違います",
       );
+      // 記録と照らし合わせない設定 (検証コマンド) だけを変えた写しも、prepareRun が返したものでないので拒否する
+      const otherVerify = {
+        ...prepared,
+        config: {
+          ...prepared.config,
+          tasks: [{ ...prepared.config.tasks[0], verify: "touch verify-ran" } as TaskSpec],
+        },
+      };
+      await expect(executeRun(otherVerify, { store })).rejects.toThrow("記録が準備したときと違います");
+      // 内容が同じでも、写しは受け付けない
+      await expect(executeRun({ ...prepared }, { store })).rejects.toThrow("記録が準備したときと違います");
       expect((await executeRun(prepared, { store })).status).toBe("completed");
     } finally {
       store.close();
@@ -923,13 +934,23 @@ test("1 つのタスクが失敗したら、ほかの実行の枠が空くのを
 
 test("ほかのタスクが worktree を作っている間に失敗したら、そのタスクも試行を始めない", async () => {
   const marker = path.join(shared, "b-started");
-  // b の worktree を作るときだけ遅くして、その間に a を失敗させる
+  const go = path.join(shared, "go");
+  // b の worktree を作る途中で、a の失敗が伝わるまで待たせる (待ちすぎないよう 10 秒で切る)
   const hook = path.join(repo, ".git", "hooks", "post-checkout");
-  await writeFile(hook, '#!/bin/sh\ncase "$PWD" in */b) sleep 0.5 ;; esac\n', { mode: 0o755 });
+  await writeFile(
+    hook,
+    `#!/bin/sh\ncase "$PWD" in */b) i=0; while [ ! -e ${q(go)} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done ;; esac\n`,
+    { mode: 0o755 },
+  );
   class FailingStore extends Store {
     override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
       if (args[1] === "a") throw new Error("disk full");
       super.startAttempt(...args);
+    }
+    override closeOpenAttempts(...args: Parameters<Store["closeOpenAttempts"]>): void {
+      super.closeOpenAttempts(...args);
+      // a の失敗の後始末の直後。失敗の印は同じ流れの続きで立つので、タイマーが動く時点では立っている
+      if (args[1] === "a") setTimeout(() => writeFileSync(go, ""), 0);
     }
   }
   const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
@@ -941,6 +962,7 @@ test("ほかのタスクが worktree を作っている間に失敗したら、�
         store,
       }),
     ).rejects.toThrow("disk full");
+    expect(existsSync(go)).toBe(true);
     expect(existsSync(marker)).toBe(false);
     const b = store.getRun("run-stop-after-create")?.tasks.find((t) => t.id === "b");
     expect(b?.status).toBe("interrupted");
