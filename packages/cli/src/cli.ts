@@ -6,6 +6,7 @@ import {
   deleteBranch,
   GitError,
   git,
+  hasUncommittedChanges,
   loadConfig,
   removeWorktree,
   repoRoot,
@@ -40,7 +41,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --json                  status: JSON で出力する
   -n, --limit <n>         list: 表示する件数（既定: 20）
   --delete-branches       clean: ブランチも削除する
-  --force                 clean: 実行中の記録でも片付ける
+  --force                 clean: 実行中の記録や、コミットしていない変更があっても片付ける
   -h, --help              このヘルプを表示する
   -v, --version           バージョンを表示する
 
@@ -246,6 +247,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           );
           return 1;
         }
+        let kept = false;
         for (const t of record.tasks) {
           // 既存のブランチや worktree と衝突して作れなかったタスクは、他人のものなので消さない
           if (!t.created) {
@@ -255,7 +257,24 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
             continue;
           }
           if (await exists(t.worktree)) {
-            await removeWorktree(repo, t.worktree);
+            // 途中で止まった実行では、コミットする前の作業が残っていることがある
+            if (!values.force && (await hasUncommittedChanges(t.worktree))) {
+              io.stderr(
+                `コミットしていない変更があるので残します: ${path.relative(repo, t.worktree)}（消すときは --force を付けてください）\n`,
+              );
+              kept = true;
+              continue;
+            }
+            // 確認のあとに書き込まれた変更は、削除する Git がもう一度確かめて断る
+            try {
+              await removeWorktree(repo, t.worktree, { force: values.force === true });
+            } catch (e) {
+              io.stderr(
+                `削除できないので残します: ${path.relative(repo, t.worktree)}（${e instanceof Error ? e.message : String(e)}。消すときは --force を付けてください）\n`,
+              );
+              kept = true;
+              continue;
+            }
             io.stdout(`worktree を削除: ${path.relative(repo, t.worktree)}\n`);
           }
           if (values["delete-branches"]) {
@@ -270,7 +289,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         if (!values["delete-branches"]) {
           io.stdout("ブランチは残しています。消すときは --delete-branches を付けてください\n");
         }
-        return 0;
+        return kept ? 1 : 0;
       } finally {
         store?.close();
       }
