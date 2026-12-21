@@ -510,18 +510,37 @@ class TaskRunner {
   private readonly c: RunnerContext;
   /** worktree を作れたタスク */
   private readonly created = new Set<string>();
+  /** どれかのタスクが失敗を投げた。共有の枠を待っていたタスクも、試行を始めない */
+  private failed = false;
 
   constructor(c: RunnerContext) {
     this.c = c;
   }
 
   async run(task: TaskSpec): Promise<void> {
-    const { store, runId, emit, opts } = this.c;
-    let result: TaskResult;
+    const { opts } = this.c;
     // 共有の枠があれば、空くまで待つ。待っている間に中断されたら、何もせずに interrupted にする
     const release = opts.slots ? await opts.slots.acquire(opts.signal) : () => {};
+    // 失敗を投げるときは、枠を放す前に failed を立てる。放した枠を得たタスクが、失敗した実行で新しい試行を始めないように
     try {
-      result = !release || opts.signal?.aborted ? { status: "interrupted" } : await this.attempts(task);
+      await this.settle(task, release);
+    } catch (e) {
+      this.failed = true;
+      throw e;
+    } finally {
+      release?.();
+    }
+  }
+
+  /** 枠を得たあと、試行して結果を記録する */
+  private async settle(task: TaskSpec, release: (() => void) | undefined): Promise<void> {
+    const { store, runId, emit, opts } = this.c;
+    let result: TaskResult;
+    try {
+      result =
+        !release || opts.signal?.aborted || this.failed
+          ? { status: "interrupted" }
+          : await this.attempts(task);
     } catch (e) {
       // 試行の途中で失敗した。終わっていない試行が残らないよう閉じる。
       // 閉じられなければ記録の失敗なので、元の失敗の種類によらず投げる。executeRun が実行を interrupted で閉じてから返す
@@ -535,8 +554,6 @@ class TaskRunner {
       // 記録の失敗は、タスクの error にせずに投げ直す。executeRun が実行を interrupted で閉じてから返す
       if (typeof e === "object" && e !== null && storeFailures.has(e)) throw e;
       result = { status: "error", error: (e as Error).message };
-    } finally {
-      release?.();
     }
     const commit = this.created.has(task.id)
       ? await headCommit(worktreePath(this.c.repo, runId, task.id))

@@ -848,6 +848,33 @@ test("1 つのタスクが記録に失敗したら、ほかのレーンも新し
   }
 });
 
+test("1 つのタスクが記録に失敗したら、共有の枠を待っていたタスクも試行を始めない", async () => {
+  const marker = path.join(shared, "b-started");
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "a") throw new Error("disk full");
+      super.startAttempt(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  const slots = createSlots(1);
+  try {
+    await expect(
+      runTasks(config([task("a", "echo x > x.txt"), task("b", `touch ${q(marker)}; echo y > y.txt`)], 2), {
+        taskFile: "k.yaml",
+        runId: "run-stop-waiting",
+        store,
+        slots,
+      }),
+    ).rejects.toThrow("disk full");
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(worktreePath(repo, "run-stop-waiting", "b"))).toBe(false);
+    expect(slots.active).toBe(0);
+  } finally {
+    store.close();
+  }
+});
+
 describe("片付けられずに残ったものを、ほかの失敗で隠さない", () => {
   /** created の記録に失敗し、作った worktree もロックで消せなくする Store */
   function lockingStore(runId: string, failClose: boolean) {
