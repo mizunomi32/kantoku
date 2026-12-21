@@ -934,17 +934,25 @@ test("1 つのタスクが失敗したら、ほかの実行の枠が空くのを
 
 test("ほかのタスクが worktree を作っている間に失敗したら、そのタスクも試行を始めない", async () => {
   const marker = path.join(shared, "b-started");
+  const waiting = path.join(shared, "b-waiting");
   const go = path.join(shared, "go");
-  // b の worktree を作る途中で、a の失敗が伝わるまで待たせる (待ちすぎないよう 10 秒で切る)
+  // b の worktree を作る途中で合図を出し、a の失敗が伝わるまで待たせる (待ちすぎないよう 10 秒で切る)
   const hook = path.join(repo, ".git", "hooks", "post-checkout");
   await writeFile(
     hook,
-    `#!/bin/sh\ncase "$PWD" in */b) i=0; while [ ! -e ${q(go)} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done ;; esac\n`,
+    `#!/bin/sh\ncase "$PWD" in */b) touch ${q(waiting)}; i=0; while [ ! -e ${q(go)} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done ;; esac\n`,
     { mode: 0o755 },
   );
   class FailingStore extends Store {
     override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
-      if (args[1] === "a") throw new Error("disk full");
+      if (args[1] === "a") {
+        // b がフックで待ち始めてから a を失敗させる (b の git は別のプロセスなので、ここで待っても進む。10 秒で切る)
+        const until = Date.now() + 10_000;
+        while (!existsSync(waiting) && Date.now() < until) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        }
+        throw new Error("disk full");
+      }
       super.startAttempt(...args);
     }
     override closeOpenAttempts(...args: Parameters<Store["closeOpenAttempts"]>): void {
@@ -962,6 +970,7 @@ test("ほかのタスクが worktree を作っている間に失敗したら、�
         store,
       }),
     ).rejects.toThrow("disk full");
+    expect(existsSync(waiting)).toBe(true);
     expect(existsSync(go)).toBe(true);
     expect(existsSync(marker)).toBe(false);
     const b = store.getRun("run-stop-after-create")?.tasks.find((t) => t.id === "b");
