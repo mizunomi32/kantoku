@@ -39,23 +39,12 @@ function parseLimit(raw: string | undefined): number | undefined {
   return n >= 1 && n <= MAX_RUN_LIMIT ? n : undefined;
 }
 
-/**
- * 記録の読み取りを呼ぶ。読み取りが応答付きの HTTPException を投げても、そのまま返さずに
- * 想定外のエラー (500) として扱い、エラーの形を `{ error: { code, message } }` にそろえる
- */
-function read<T>(f: () => T): T {
-  try {
-    return f();
-  } catch (e) {
-    if (e instanceof HTTPException) throw new Error("記録の読み取りに失敗しました", { cause: e });
-    throw e;
-  }
-}
-
 /** API の Hono アプリを作る。サーバーの起動は daemon が行う */
 export function createApp(deps: ApiDeps) {
   if (!deps.token) throw new Error("API のトークンが空です");
   const logError = deps.logError ?? ((e: unknown) => console.error(e));
+  // 認証を通った要求。これより後で投げられた HTTPException の応答は、そのまま返さない
+  const authenticated = new WeakSet<Request>();
 
   const app = new Hono()
     .basePath("/api")
@@ -73,6 +62,10 @@ export function createApp(deps: ApiDeps) {
         invalidToken: { message: apiError("unauthorized", "トークンが正しくありません") },
       }),
     )
+    .use("*", async (c, next) => {
+      authenticated.add(c.req.raw);
+      await next();
+    })
     .get("/health", (c) => c.json({ ok: true as const, ...deps.info }))
     .get("/runs", (c) => {
       const limit = parseLimit(c.req.query("limit"));
@@ -82,11 +75,11 @@ export function createApp(deps: ApiDeps) {
           400,
         );
       }
-      return c.json({ runs: read(() => deps.store.listRuns(limit)) }, 200);
+      return c.json({ runs: deps.store.listRuns(limit) }, 200);
     })
     .get("/runs/:runId", (c) => {
       const runId = c.req.param("runId");
-      const run = read(() => deps.store.getRun(runId));
+      const run = deps.store.getRun(runId);
       if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
       return c.json({ run }, 200);
     })
@@ -95,10 +88,11 @@ export function createApp(deps: ApiDeps) {
 
   app.notFound((c) => c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404));
   app.onError((err, c) => {
-    // bearerAuth などが作った応答は、そのまま返す
     if (err instanceof HTTPException) {
-      if (err.res) return err.getResponse();
-      return c.json(apiError("http_error", err.message), err.status);
+      // 認証より前 (bearerAuth) が作った応答は、そのまま返す。認証のあとで、記録の読み取りや
+      // JSON にする途中などで投げられた応答付きの例外は、エラーの形をそろえるため想定外のエラーにする
+      if (err.res && !authenticated.has(c.req.raw)) return err.getResponse();
+      if (!err.res) return c.json(apiError("http_error", err.message), err.status);
     }
     try {
       logError(err);

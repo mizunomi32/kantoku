@@ -155,6 +155,25 @@ describe("ルート", () => {
     expect(errors).toHaveLength(1);
   });
 
+  test("記録を JSON にする途中で応答付きの HTTPException が投げられても、決まった形の 500 を返す", async () => {
+    const errors: unknown[] = [];
+    const run = {
+      get id(): string {
+        throw new HTTPException(418, { res: new Response("teapot", { status: 418 }) });
+      },
+    };
+    const broken = createApp({
+      token: TOKEN,
+      info,
+      store: { listRuns: () => [], getRun: () => run as never },
+      logError: (e) => errors.push(e),
+    });
+    const res = await broken.request("/api/runs/x", { headers: auth });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error: { code: "internal_error" } });
+    expect(errors).toHaveLength(1);
+  });
+
   test("エラーの記録が失敗しても 500 の JSON を返す", async () => {
     const broken = createApp({
       token: TOKEN,
