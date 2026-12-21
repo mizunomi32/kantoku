@@ -1,0 +1,177 @@
+import { stat, writeFile } from "node:fs/promises";
+import { Store } from "@kantoku/core";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { type Daemon, startDaemon, stopOnSignals } from "../src/daemon.ts";
+import {
+  DaemonAlreadyRunningError,
+  daemonFilePath,
+  readDaemonFile,
+  writeDaemonFile,
+} from "../src/daemon-file.ts";
+import { config, deadPid, initRepo, task } from "./helpers.ts";
+
+let repo: string;
+const daemons: Daemon[] = [];
+const logs: string[] = [];
+
+async function start(extra: { maxAgents?: number } = {}) {
+  const d = await startDaemon({ repo, killGraceMs: 200, log: (m) => logs.push(m), ...extra });
+  daemons.push(d);
+  return d;
+}
+
+beforeEach(async () => {
+  repo = await initRepo();
+  logs.length = 0;
+});
+afterEach(async () => {
+  await Promise.allSettled(daemons.splice(0).map((d) => d.stop()));
+});
+
+describe("startDaemon", () => {
+  test("127.0.0.1 の空いているポートで API を開き、接続情報を 0600 で書く", async () => {
+    const d = await start();
+    const info = await readDaemonFile(repo);
+    expect(info).toEqual(d.info);
+    expect(info).toMatchObject({ pid: process.pid, host: "127.0.0.1", version: expect.any(String) });
+    expect(info?.port).toBeGreaterThan(0);
+    expect(info?.token.length).toBeGreaterThanOrEqual(40);
+    expect((await stat(daemonFilePath(repo))).mode & 0o777).toBe(0o600);
+
+    const auth = { Authorization: `Bearer ${d.info.token}` };
+    const health = await fetch(`${d.url}/api/health`, { headers: auth });
+    expect(await health.json()).toEqual({ ok: true, version: d.info.version, repo, pid: process.pid });
+    expect((await fetch(`${d.url}/api/health`)).status).toBe(401);
+  });
+
+  test("投入した実行を API から読める", async () => {
+    const d = await start();
+    const { runId } = await d.manager.submit(config(repo, [task("a", "echo a > a.txt")]), {
+      taskFile: "k.yaml",
+    });
+    await d.manager.wait(runId);
+    const res = await fetch(`${d.url}/api/runs/${runId}`, {
+      headers: { Authorization: `Bearer ${d.info.token}` },
+    });
+    expect(await res.json()).toMatchObject({ run: { id: runId, status: "completed" } });
+    expect(d.hub.since(0).events.map((e) => e.type)).toContain("task.finished");
+  });
+
+  test("同じリポジトリで 2 つ目は起動しない", async () => {
+    const first = await start();
+    await expect(start()).rejects.toThrow(DaemonAlreadyRunningError);
+    // 1 つ目はそのまま使える
+    expect(await readDaemonFile(repo)).toEqual(first.info);
+    const res = await fetch(`${first.url}/api/health`, {
+      headers: { Authorization: `Bearer ${first.info.token}` },
+    });
+    expect(res.status).toBe(200);
+  });
+
+  test("落ちた daemon の daemon.json は置き換える", async () => {
+    await start().then((d) => d.stop());
+    const stale = { pid: deadPid(), host: "127.0.0.1", port: 1, token: "x", startedAt: "", version: "0" };
+    await writeFile(daemonFilePath(repo), JSON.stringify(stale));
+    const d = await start();
+    expect((await readDaemonFile(repo))?.pid).toBe(process.pid);
+    expect(d.info.port).not.toBe(1);
+  });
+
+  test("起動時に、前の daemon が残した実行を interrupted にする", async () => {
+    const store = Store.forRepo(repo);
+    store.createRun({
+      id: "orphan",
+      repo,
+      baseRef: "HEAD",
+      baseCommit: "abc",
+      taskFile: "k.yaml",
+      concurrency: 1,
+      status: "running",
+      startedAt: "2026-12-20T10:00:00.000Z",
+      pid: deadPid(),
+      tasks: [{ id: "a", agent: "command", status: "running", branch: "b", worktree: "w" }],
+    });
+    store.close();
+
+    const d = await start();
+    expect(d.store.getRun("orphan")).toMatchObject({ status: "interrupted" });
+    expect(logs.join("\n")).toContain("orphan");
+  });
+
+  test("stop は動いている実行を interrupted にし、daemon.json を消してポートを閉じる", async () => {
+    const d = await start();
+    const { runId } = await d.manager.submit(config(repo, [task("long", "sleep 30")]), {
+      taskFile: "k.yaml",
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const store = Store.forRepo(repo);
+    try {
+      await d.stop();
+      expect(store.getRun(runId)?.status).toBe("interrupted");
+    } finally {
+      store.close();
+    }
+    expect(await readDaemonFile(repo)).toBeUndefined();
+    await expect(fetch(`${d.url}/api/health`)).rejects.toThrow();
+    await d.stop();
+  });
+
+  test("SIGTERM で止まる", async () => {
+    const d = await start();
+    const stopped = new Promise<[NodeJS.Signals, { forced: boolean }]>((resolve) => {
+      const off = stopOnSignals(d, (signal, result) => {
+        off();
+        resolve([signal, result]);
+      });
+    });
+    process.emit("SIGTERM", "SIGTERM");
+    expect(await stopped).toEqual(["SIGTERM", { forced: false }]);
+    expect(await readDaemonFile(repo)).toBeUndefined();
+  });
+
+  test("止めている間にもう一度シグナルが来たら、強制的に止める", async () => {
+    const d = await start();
+    let release = () => {};
+    d.manager.shutdown = () => new Promise<void>((r) => (release = r));
+    const results: { forced: boolean }[] = [];
+    const off = stopOnSignals(d, (_s, result) => results.push(result));
+    try {
+      process.emit("SIGINT", "SIGINT");
+      process.emit("SIGINT", "SIGINT");
+      expect(results).toEqual([{ forced: true }]);
+    } finally {
+      off();
+      release();
+    }
+  });
+
+  test("実行の停止に失敗しても、サーバーを閉じて daemon.json を消す", async () => {
+    const d = await start();
+    d.manager.shutdown = () => Promise.reject(new Error("stuck"));
+    await expect(d.stop()).rejects.toThrow("stuck");
+    expect(await readDaemonFile(repo)).toBeUndefined();
+    await expect(fetch(`${d.url}/api/health`)).rejects.toThrow();
+  });
+
+  test("同時に書こうとしても、daemon.json を置けるのは 1 つだけ", async () => {
+    const infos = Array.from({ length: 8 }, (_, i) => ({
+      pid: 1000 + i,
+      host: "127.0.0.1",
+      port: 1,
+      token: "t",
+      startedAt: "",
+      version: "0",
+    }));
+    const results = await Promise.allSettled(infos.map((info) => writeDaemonFile(repo, info, () => true)));
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const winner = infos[results.findIndex((r) => r.status === "fulfilled")];
+    expect(await readDaemonFile(repo)).toEqual(winner);
+    for (const r of results) {
+      if (r.status === "rejected") expect(r.reason).toBeInstanceOf(DaemonAlreadyRunningError);
+    }
+  });
+
+  test("maxAgents は 1 以上の整数", async () => {
+    await expect(start({ maxAgents: 0 })).rejects.toThrow(RangeError);
+  });
+});
