@@ -33,7 +33,7 @@ export interface ApiDeps {
   info: { version: string; repo: string; pid: number };
   /** 想定外のエラーを記録する。省略すると console.error */
   logError?: (error: unknown) => void;
-  /** ログの追従で、ファイルを読み直す間隔 (ミリ秒) */
+  /** ログの追従で、ファイルを読み直す間隔 (ミリ秒)。読み直しの最短の間隔 (100ms) より短くすると、そちらもこの値になる (テスト用) */
   logPollMs?: number;
 }
 
@@ -146,10 +146,16 @@ export function createApp(deps: ApiDeps) {
             const started = Date.now();
             // 終わったかどうかは読む前に確かめる。終わっていれば、この読み出しで最後まで送れる
             const finished = attemptFinished(deps.store.getRun(runId), taskId, attempt);
+            // この周期で読むのは、最初に読んだときのファイルの末尾まで。そのあとの追記は次の周期で読む
+            let cycleEnd: number | undefined;
             while (!ac.signal.aborted) {
-              const chunk = await readLogChunk(file, position, MAX_LOG_CHUNK, finished);
+              const limit =
+                cycleEnd === undefined ? MAX_LOG_CHUNK : Math.min(MAX_LOG_CHUNK, cycleEnd - position);
+              if (limit <= 0) break;
+              const chunk = await readLogChunk(file, position, limit, finished);
               // 進まなければ読み終わり (末尾より先を指定されたときも、位置を戻さない)
               if (!chunk || chunk.next <= position) break;
+              cycleEnd ??= chunk.size;
               position = chunk.next;
               await stream.writeSSE({
                 event: "log",
@@ -168,7 +174,11 @@ export function createApp(deps: ApiDeps) {
           }
         } catch (e) {
           // 読み出しや記録の読み込みに失敗した。クライアントが繋ぎ直し続けないよう、終わりを伝えて閉じる
-          logError(e);
+          try {
+            logError(e);
+          } catch {
+            // 記録に失敗しても、終わりは伝える
+          }
           await stream.writeSSE({
             event: "error",
             data: JSON.stringify(apiError("internal_error", "ログを読めませんでした")),

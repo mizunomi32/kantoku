@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -253,6 +254,65 @@ describe("追従のエラーと範囲外の位置", () => {
     expect(text).toContain("event: error");
     expect(text).toContain("internal_error");
     expect(errors).toHaveLength(1);
+  });
+
+  test("1 回の読み直しでは、そのときの末尾までを送り、あとの追記は次の読み直しで送る", async () => {
+    const file = await writeLog("0");
+    let cycles = 0;
+    const counting = {
+      listRuns: () => [],
+      getRun: (id: string) => {
+        cycles++;
+        return store.getRun(id);
+      },
+    };
+    const counted = createApp({
+      token: TOKEN,
+      store: counting,
+      info: { version: "0", repo, pid: 1 },
+      logPollMs: 50,
+    });
+    const res = await counted.request(url("?follow=1"), { headers: auth });
+    cycles = 0; // ルートでの確認の分は数えない
+    let logs = 0;
+    const messages = await readSse(res, (m) => {
+      if (m.event !== "log") return;
+      logs++;
+      // 送られたらすぐに書き足す。同じ読み直しの中では読まれないはず
+      if (logs < 5) appendFileSync(file, String(logs));
+      else store.updateAttempt("run-1", "a", 1, { endedAt: "2026-12-20T10:01:00.000Z" });
+    });
+    expect(
+      messages
+        .filter((m) => m.event === "log")
+        .map((m) => JSON.parse(m.data).text)
+        .join(""),
+    ).toBe("01234");
+    expect(cycles).toBeGreaterThanOrEqual(logs);
+  });
+
+  test("記録 (logError) も失敗したときも、event: error を送って閉じる", async () => {
+    await writeLog("x\n");
+    let calls = 0;
+    const flaky = {
+      listRuns: () => [],
+      getRun: (id: string) => {
+        if (++calls > 1) throw new Error("database is locked");
+        return store.getRun(id);
+      },
+    };
+    const broken = createApp({
+      token: TOKEN,
+      store: flaky,
+      info: { version: "0", repo, pid: 1 },
+      logPollMs: 50,
+      logError: () => {
+        throw new Error("log is gone");
+      },
+    });
+    const messages = await readSse(await broken.request(url("?follow=1"), { headers: auth }));
+    expect(messages.map((m) => m.event)).toEqual(["error"]);
+    expect(messages[0]?.data).toContain("internal_error");
   });
 
   test("末尾より先を指定しても、位置を戻すイベントは送らない", async () => {
