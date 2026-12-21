@@ -105,6 +105,27 @@ describe("RunManager", () => {
     expect(store.listRuns().filter((r) => r.status === "running")).toEqual([]);
   });
 
+  test("イベントの通知が失敗しても実行は続き、失敗はその実行のエラーとして伝える", async () => {
+    await manager.shutdown();
+    const errors: [string, unknown][] = [];
+    manager = new RunManager({
+      repo,
+      store,
+      killGraceMs: 200,
+      onEvent: () => {
+        throw new Error("hub is gone");
+      },
+      onError: (runId, e) => errors.push([runId, e]),
+    });
+    const { runId } = await manager.submit(config(repo, [task("a", "echo a > a.txt")]), {
+      taskFile: "kantoku.yaml",
+    });
+    const record = await manager.wait(runId);
+    expect(record?.tasks[0]?.status).toBe("passed");
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.every(([id, e]) => id === runId && (e as Error).message === "hub is gone")).toBe(true);
+  });
+
   test("担当と違うリポジトリの実行は受け付けない", async () => {
     const other = await initRepo();
     await expect(manager.submit(config(other, [task("a", "true")]), { taskFile: "k.yaml" })).rejects.toThrow(

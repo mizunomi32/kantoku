@@ -5,6 +5,7 @@ import {
   executeRun,
   type OrchestratorEvent,
   prepareRun,
+  RunAlreadyStartedError,
   type RunConfig,
   type RunRecord,
   repoRoot,
@@ -98,6 +99,8 @@ export class RunManager {
       signal: controller.signal,
       slots: this.slots,
       ...(this.opts.onEvent ? { onEvent: this.opts.onEvent } : {}),
+      // イベントの通知が失敗しても実行は続く。失敗はその実行のエラーとして伝える
+      onEventError: (e: unknown) => this.opts.onError?.(runId, e),
       ...(this.opts.adapters ? { adapters: this.opts.adapters } : {}),
       ...(this.opts.killGraceMs !== undefined ? { killGraceMs: this.opts.killGraceMs } : {}),
     })
@@ -105,6 +108,8 @@ export class RunManager {
         // 残りのタスクを始めないように止め、記録が running のまま残らないように閉じる
         controller.abort();
         this.opts.onError?.(runId, e);
+        // ほかの呼び出しがすでに動かしている実行は、こちらで閉じない
+        if (e instanceof RunAlreadyStartedError) return undefined;
         try {
           if (store.closeRun(runId, now())) {
             this.opts.onEvent?.({ type: "run.finished", runId, status: "interrupted", at: now() });

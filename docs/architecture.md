@@ -197,7 +197,8 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - `cancel` はその実行の `AbortController` を止める
   - 実行をまたいだエージェントの数は `maxAgents`（既定 3）までに抑える。core の `slots` を全実行で共有する
   - 担当と違うリポジトリの実行は断る
-  - 想定外のエラーで終わった実行は、`Store.closeRun` で `interrupted` にする
+  - 想定外のエラーで終わった実行は、`Store.closeRun` で `interrupted` にする。ただし `RunAlreadyStartedError`（ほかの呼び出しがすでに動かしている実行）は閉じない
+  - イベントの通知（`onEvent`）が失敗しても実行は止めず、その実行のエラーとして `onError` に渡す
 - **EventHub**
   - 全実行のイベントに daemon 内の連番 `seq` を振り、直近 1000 件を残す
   - `since(seq)` は、その後のイベントと、欠けずに返せたか（`complete`）を返す
