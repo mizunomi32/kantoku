@@ -184,9 +184,22 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 `packages/api` の `createApp(deps)` が Hono のアプリを返す。サーバーの起動は daemon が行い、api は daemon の実装ではなく `ApiDeps`（トークン、実行の記録を読む `store`、daemon の情報）だけに依存する。
 
 - 認証: `/api/health` を含め、すべての `/api/*` で `Authorization: Bearer <token>` を確かめる。トークンはハッシュをとってから `timingSafeEqual` で比べる。`/api/health` も認証するのは、リポジトリのパスや pid を他のユーザーに見せないため。CLI は `.kantoku/daemon.json` からトークンを読めるので困らない
-- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `not_found`（404）、`internal_error`（500）
+- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
+- ログ: `GET /api/runs/:runId/tasks/:taskId/attempts/:attempt/log?kind=agent|verify&offset=`
+  - `offset` バイト目から最大 1 MiB を `text/plain` で返す。次に読む位置を `X-Log-Offset`、ファイルの大きさを `X-Log-Size` で返す
+  - 文字の途中では切らないので、`offset` は常に UTF-8 の文字の境目になる。ただし試行が終わっていて、ファイルの最後が文字の途中で終わっている（エージェントが書き込みの途中で止められた）ときは、最後まで返す（切れた文字は U+FFFD になる）。読み終わりは `X-Log-Offset` が `X-Log-Size` に届いたことで分かる
+  - 末尾より先の `offset` を指定すると、空の本文と末尾の位置を返す
+  - `stream-json` の行は整形せずにそのまま返す
+  - 実行 ID とタスク ID は英数字と `. _ -` だけを受け付ける（`..` は不可）。記録にある試行だけを読む。組み立てたパスが `.kantoku/runs` の外を指していないことも確かめる
+- ログの追従: `?follow=1` なら SSE を返す
+  - 追記分を `event: log`（`data: { text, offset }`、`id` は次に読む位置）で流す
+  - 試行が終わったら（または実行が `running` でなくなったら）、最後まで送ってから `event: end` を送って閉じる
+  - `end` は試行の記録が閉じたことを表し、ログが欠けずに書けたことまでは保証しない（エージェントが書き込みの途中で止められた場合や、ログのファイルがない場合も `end` になる）。ファイルがないことを確かめるには、通常の取得で `log_not_found` を見る
+  - 再接続のときは `Last-Event-ID` の位置から続ける
+  - ファイルの変化は `fs.watch`（ディレクトリを監視）と、短い間隔（既定 500ms）の読み直しの両方で待つ。書き込みが多くても、読み直しは最短 100ms おき（読み直しの間隔をそれより短く設定したときはその間隔）にする。1 回の読み直しでは、最初に読んだときのファイルの末尾まで送り、そのあとの追記は次の読み直しで送る
+  - 読み出しに失敗したときは、記録したうえで `event: error`（`data` は API のエラーの形）を送って閉じる。クライアントはこれを最後のイベントとして扱い、繋ぎ直さない
 
 ### 開発環境の決めごと
 

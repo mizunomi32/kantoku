@@ -3,7 +3,20 @@ import type { RunRecord, RunSummary } from "@kantoku/core";
 import { Hono } from "hono";
 import { bearerAuth } from "hono/bearer-auth";
 import { HTTPException } from "hono/http-exception";
+import { streamSSE } from "hono/streaming";
 import { apiError } from "./errors.ts";
+import {
+  attemptFinished,
+  DEFAULT_LOG_POLL_MS,
+  isSafeId,
+  logPath,
+  MAX_LOG_CHUNK,
+  MIN_LOG_READ_GAP_MS,
+  parseLogKind,
+  parseNonNegativeInt,
+  readLogChunk,
+  waitForChange,
+} from "./logs.ts";
 
 /** 実行の記録のうち、API が読むもの。daemon は core の Store をそのまま渡す */
 export interface RunReader {
@@ -20,6 +33,8 @@ export interface ApiDeps {
   info: { version: string; repo: string; pid: number };
   /** 想定外のエラーを記録する。省略すると console.error */
   logError?: (error: unknown) => void;
+  /** ログの追従で、ファイルを読み直す間隔 (ミリ秒)。読み直しの最短の間隔 (100ms) より短くすると、そちらもこの値になる (テスト用) */
+  logPollMs?: number;
 }
 
 export const DEFAULT_RUN_LIMIT = 20;
@@ -81,6 +96,95 @@ export function createApp(deps: ApiDeps) {
       const run = deps.store.getRun(runId);
       if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
       return c.json({ run }, 200);
+    })
+    // 試行の生ログ。follow=1 なら SSE で追記分を流し、試行が終わったら event: end を送って閉じる
+    .get("/runs/:runId/tasks/:taskId/attempts/:attempt/log", async (c) => {
+      const { runId, taskId } = c.req.param();
+      const attempt = parseNonNegativeInt(c.req.param("attempt"), 0);
+      const kind = parseLogKind(c.req.query("kind"));
+      const offset = parseNonNegativeInt(c.req.query("offset"), 0);
+      if (!isSafeId(runId) || !isSafeId(taskId)) {
+        return c.json(apiError("invalid_request", "実行 ID かタスク ID の形式が正しくありません"), 400);
+      }
+      if (attempt === undefined || attempt < 1) {
+        return c.json(apiError("invalid_request", "試行の番号は 1 以上の整数にしてください"), 400);
+      }
+      if (kind === undefined) {
+        return c.json(apiError("invalid_request", "kind は agent か verify にしてください"), 400);
+      }
+      if (offset === undefined) {
+        return c.json(apiError("invalid_request", "offset は 0 以上の整数にしてください"), 400);
+      }
+      const run = deps.store.getRun(runId);
+      if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
+      const task = run.tasks.find((t) => t.id === taskId);
+      if (!task) return c.json(apiError("task_not_found", `タスク ${taskId} は見つかりません`), 404);
+      if (!task.attempts.some((a) => a.attempt === attempt)) {
+        return c.json(apiError("attempt_not_found", `試行 ${attempt} は見つかりません`), 404);
+      }
+      const file = logPath(deps.info.repo, runId, taskId, attempt, kind);
+
+      if (c.req.query("follow") !== "1") {
+        const final = attemptFinished(run, taskId, attempt);
+        const chunk = await readLogChunk(file, offset, MAX_LOG_CHUNK, final);
+        if (!chunk) return c.json(apiError("log_not_found", "ログはまだありません"), 404);
+        c.header("X-Log-Offset", String(chunk.next));
+        c.header("X-Log-Size", String(chunk.size));
+        return c.text(chunk.text, 200);
+      }
+
+      // 再接続のときは Last-Event-ID (送った位置) から続ける
+      const resume = parseNonNegativeInt(c.req.header("Last-Event-ID"), offset) ?? offset;
+      const pollMs = deps.logPollMs ?? DEFAULT_LOG_POLL_MS;
+      const gapMs = Math.min(MIN_LOG_READ_GAP_MS, pollMs);
+      return streamSSE(c, async (stream) => {
+        const ac = new AbortController();
+        stream.onAbort(() => ac.abort());
+        let position = resume;
+        try {
+          while (!ac.signal.aborted) {
+            const started = Date.now();
+            // 終わったかどうかは読む前に確かめる。終わっていれば、この読み出しで最後まで送れる
+            const finished = attemptFinished(deps.store.getRun(runId), taskId, attempt);
+            // この周期で読むのは、最初に読んだときのファイルの末尾まで。そのあとの追記は次の周期で読む
+            let cycleEnd: number | undefined;
+            while (!ac.signal.aborted) {
+              const limit =
+                cycleEnd === undefined ? MAX_LOG_CHUNK : Math.min(MAX_LOG_CHUNK, cycleEnd - position);
+              if (limit <= 0) break;
+              const chunk = await readLogChunk(file, position, limit, finished);
+              // 進まなければ読み終わり (末尾より先を指定されたときも、位置を戻さない)
+              if (!chunk || chunk.next <= position) break;
+              cycleEnd ??= chunk.size;
+              position = chunk.next;
+              await stream.writeSSE({
+                event: "log",
+                id: String(position),
+                data: JSON.stringify({ text: chunk.text, offset: position }),
+              });
+            }
+            if (ac.signal.aborted) return;
+            if (finished) {
+              await stream.writeSSE({ event: "end", data: JSON.stringify({ offset: position }) });
+              return;
+            }
+            await waitForChange(file, pollMs, ac.signal);
+            const rest = gapMs - (Date.now() - started);
+            if (rest > 0 && !ac.signal.aborted) await stream.sleep(rest);
+          }
+        } catch (e) {
+          // 読み出しや記録の読み込みに失敗した。クライアントが繋ぎ直し続けないよう、終わりを伝えて閉じる
+          try {
+            logError(e);
+          } catch {
+            // 記録に失敗しても、終わりは伝える
+          }
+          await stream.writeSSE({
+            event: "error",
+            data: JSON.stringify(apiError("internal_error", "ログを読めませんでした")),
+          });
+        }
+      });
     })
     // 親のアプリにマウントされると notFound は引き継がれないので、ルートとして 404 を返す
     .all("*", (c) => c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404));
