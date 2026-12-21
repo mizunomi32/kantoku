@@ -743,6 +743,53 @@ test("試行の記録に失敗したら、タスクの error にせず、実行�
   }
 });
 
+test("タスクの失敗の後始末で記録に失敗したら、実行を interrupted で閉じて失敗を返す", async () => {
+  class FailingStore extends Store {
+    override closeOpenAttempts(...args: Parameters<Store["closeOpenAttempts"]>): void {
+      if (args[1] === "bad") throw new Error("disk full");
+      super.closeOpenAttempts(...args);
+    }
+  }
+  // 同じ名前のブランチがあると worktree を作れない (記録ではない失敗)
+  await git(repo, ["branch", "kantoku/run-cleanup-fail/bad"]);
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(config([task("bad", "echo x > x.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-cleanup-fail",
+        store,
+      }),
+    ).rejects.toThrow("disk full");
+    expect(store.getRun("run-cleanup-fail")?.status).toBe("interrupted");
+  } finally {
+    store.close();
+  }
+});
+
+test("worktree を作ったことを記録できなければ、作った worktree とブランチを消してから失敗を返す", async () => {
+  class FailingStore extends Store {
+    override updateTask(...args: Parameters<Store["updateTask"]>): void {
+      if (args[2].created) throw new Error("disk full");
+      super.updateTask(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(config([task("a", "echo x > x.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-created-fail",
+        store,
+      }),
+    ).rejects.toThrow("disk full");
+    expect(existsSync(worktreePath(repo, "run-created-fail", "a"))).toBe(false);
+    expect(await git(repo, ["branch", "--list", "kantoku/run-created-fail/a"])).toBe("");
+  } finally {
+    store.close();
+  }
+});
+
 describe("共有の枠", () => {
   test("実行をまたいで、同時に動くエージェントの数を制限する", async () => {
     const agent = [

@@ -305,9 +305,16 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       try {
         opts.onSpawn?.(child.pid);
       } catch (e) {
-        // メッセージが空でも、記録の失敗として扱われるように補う
-        recordError = (e instanceof Error ? e.message : String(e)) || "プロセスの ID を書き込めませんでした";
+        // 理由を読む前に止める。例外を文字列にする処理 (message の getter や String) が失敗しても、子を残さない
         kill("SIGKILL");
+        let message = "";
+        try {
+          message = e instanceof Error ? e.message : String(e);
+        } catch {
+          // 理由を読めない。決まった理由を使う
+        }
+        // メッセージが空でも、記録の失敗として扱われるように補う
+        recordError = (typeof message === "string" && message) || "プロセスの ID を書き込めませんでした";
       }
     }
     // onSpawn の書き込みがロック待ちで止まっていた間も、時間上限に含める

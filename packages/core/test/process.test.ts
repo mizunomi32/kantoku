@@ -420,6 +420,19 @@ describe("runProcess", () => {
     expect(res.tail).not.toContain("late");
   });
 
+  test("onSpawn が文字列にできない値を投げても、プロセスを止めて失敗を返す", async () => {
+    const res = await runProcess(
+      sh("sleep 5; echo late"),
+      opts({
+        onSpawn: () => {
+          throw Object.create(null);
+        },
+      }),
+    );
+    expect(res.recordError).toBe("プロセスの ID を書き込めませんでした");
+    expect(res.tail).not.toContain("late");
+  });
+
   test("出力をすべて読めたときは outputCut を付けない", async () => {
     const res = await runProcess(sh("echo done"), opts());
     expect(res.outputCut).toBeUndefined();

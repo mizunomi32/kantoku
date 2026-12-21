@@ -7,8 +7,10 @@ import {
   addWorktree,
   commitAll,
   type DiffStat,
+  deleteBranch,
   diffStat,
   ensureExcluded,
+  removeWorktree,
   repoRoot,
   resolveCommit,
 } from "./git.ts";
@@ -496,12 +498,10 @@ class TaskRunner {
     try {
       result = !release || opts.signal?.aborted ? { status: "interrupted" } : await this.attempts(task);
     } catch (e) {
-      // 試行の途中で失敗した。終わっていない試行が残らないよう、できる限り閉じる
-      try {
-        store.closeOpenAttempts(runId, task.id, now());
-      } catch {
-        // DB が使えない。実行の終了処理か、次の起動時の recoverInterrupted に任せる
-      }
+      // 試行の途中で失敗した。終わっていない試行が残らないよう閉じる。
+      // 閉じられなければ記録の失敗なので、元の失敗の種類によらず投げる。executeRun が実行を interrupted で閉じてから返す
+      // (閉じられなかった試行は、実行の終了処理か、次の起動時の recoverInterrupted に任せる)
+      store.closeOpenAttempts(runId, task.id, now());
       // 記録の失敗は、タスクの error にせずに投げ直す。executeRun が実行を interrupted で閉じてから返す
       if (typeof e === "object" && e !== null && storeFailures.has(e)) throw e;
       result = { status: "error", error: (e as Error).message };
@@ -526,9 +526,18 @@ class TaskRunner {
     const worktree = worktreePath(repo, runId, task.id);
     const taskDir = taskLogDir(repo, runId, task.id);
     await mkdir(taskDir, { recursive: true });
-    await addWorktree(repo, worktree, `kantoku/${runId}/${task.id}`, baseCommit);
+    const branch = `kantoku/${runId}/${task.id}`;
+    await addWorktree(repo, worktree, branch, baseCommit);
     // 既存のブランチや worktree と衝突して作れなかったものは、clean で消さない
-    store.updateTask(runId, task.id, { created: true });
+    try {
+      store.updateTask(runId, task.id, { created: true });
+    } catch (e) {
+      // 作ったことを記録できなければ clean で消せないので、いま作ったものをここで消してから失敗を返す
+      // (作る前に記録すると、衝突した既存のものまで clean の対象になる)
+      await removeWorktree(repo, worktree, { force: true }).catch(() => {});
+      await deleteBranch(repo, branch).catch(() => {});
+      throw e;
+    }
     this.created.add(task.id);
 
     // 時間上限は 1 回の試行 (エージェントと検証の合計) にかける
