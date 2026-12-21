@@ -818,6 +818,57 @@ test("作った worktree とブランチを消せなければ、残ったもの�
   }
 });
 
+describe("片付けられずに残ったものを、ほかの失敗で隠さない", () => {
+  /** created の記録に失敗し、作った worktree もロックで消せなくする Store */
+  function lockingStore(runId: string, failClose: boolean) {
+    class LockingStore extends Store {
+      override updateTask(...args: Parameters<Store["updateTask"]>): void {
+        if (args[2].created) {
+          spawnSync("git", ["worktree", "lock", worktreePath(repo, runId, args[1])], { cwd: repo });
+          throw new Error(`disk full (${args[1]})`);
+        }
+        super.updateTask(...args);
+      }
+      override closeOpenAttempts(...args: Parameters<Store["closeOpenAttempts"]>): void {
+        if (failClose) throw new Error("db locked");
+        super.closeOpenAttempts(...args);
+      }
+    }
+    return new LockingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  }
+
+  test("後始末の記録にも失敗したら、両方の理由を返す", async () => {
+    const store = lockingStore("run-both-fail", true);
+    try {
+      const failure = runTasks(config([task("a", "echo x > x.txt")]), {
+        taskFile: "k.yaml",
+        runId: "run-both-fail",
+        store,
+      });
+      await expect(failure).rejects.toThrow("db locked");
+      await expect(failure).rejects.toThrow(worktreePath(repo, "run-both-fail", "a"));
+    } finally {
+      store.close();
+    }
+  });
+
+  test("いくつものタスクが失敗したら、すべての理由を返す", async () => {
+    const store = lockingStore("run-many-fail", false);
+    try {
+      const failure = runTasks(config([task("a", "echo x > x.txt"), task("b", "echo y > y.txt")], 2), {
+        taskFile: "k.yaml",
+        runId: "run-many-fail",
+        store,
+      });
+      await expect(failure).rejects.toThrow(worktreePath(repo, "run-many-fail", "a"));
+      await expect(failure).rejects.toThrow(worktreePath(repo, "run-many-fail", "b"));
+      expect(store.getRun("run-many-fail")?.status).toBe("interrupted");
+    } finally {
+      store.close();
+    }
+  });
+});
+
 describe("共有の枠", () => {
   test("実行をまたいで、同時に動くエージェントの数を制限する", async () => {
     const agent = [

@@ -236,8 +236,26 @@ async function runPool<T>(
   // 1 つのレーンが失敗しても、ほかのレーンのエージェントが終わるまで待ってから失敗を返す。
   // 待たずに返すと、動いているエージェントを呼び出し側が管理できなくなる
   const results = await Promise.allSettled(lanes);
-  const failed = results.find((r) => r.status === "rejected");
-  if (failed) throw failed.reason;
+  const reasons = results.flatMap((r) => (r.status === "rejected" ? [r.reason as unknown] : []));
+  // 複数のタスクが失敗したら、すべての理由を返す (片付けられずに残ったものを、ほかの失敗で隠さないように)
+  if (reasons.length === 1) throw reasons[0];
+  if (reasons.length > 1) throw combineFailures(reasons);
+}
+
+/** 例外の理由。読めなければ決まった文を使う */
+function messageOf(e: unknown): string {
+  try {
+    return (e instanceof Error ? e.message : String(e)) || "理由の分からない失敗";
+  } catch {
+    return "理由の分からない失敗";
+  }
+}
+
+/** いくつかの失敗を 1 つにまとめる。どれかが記録の失敗なら、まとめたものも記録の失敗として扱う */
+function combineFailures(errors: unknown[]): AggregateError {
+  const err = new AggregateError(errors, errors.map(messageOf).join(" / "));
+  if (errors.some((e) => typeof e === "object" && e !== null && storeFailures.has(e))) storeFailures.add(err);
+  return err;
 }
 
 const now = () => new Date().toISOString();
@@ -500,8 +518,13 @@ class TaskRunner {
     } catch (e) {
       // 試行の途中で失敗した。終わっていない試行が残らないよう閉じる。
       // 閉じられなければ記録の失敗なので、元の失敗の種類によらず投げる。executeRun が実行を interrupted で閉じてから返す
-      // (閉じられなかった試行は、実行の終了処理か、次の起動時の recoverInterrupted に任せる)
-      store.closeOpenAttempts(runId, task.id, now());
+      // (閉じられなかった試行は、実行の終了処理か、次の起動時の recoverInterrupted に任せる)。
+      // 元の失敗には片付けられずに残ったものが書かれていることがあるので、捨てずに両方を返す
+      try {
+        store.closeOpenAttempts(runId, task.id, now());
+      } catch (closeError) {
+        throw combineFailures([e, closeError]);
+      }
       // 記録の失敗は、タスクの error にせずに投げ直す。executeRun が実行を interrupted で閉じてから返す
       if (typeof e === "object" && e !== null && storeFailures.has(e)) throw e;
       result = { status: "error", error: (e as Error).message };
@@ -539,7 +562,7 @@ class TaskRunner {
       await deleteBranch(repo, branch).catch(() => left.push(`ブランチ ${branch}`));
       if (left.length === 0) throw e;
       // 消せなかったものは clean でも見つからないので、何が残ったかを失敗に含めて返す
-      const reason = e instanceof Error ? e.message : String(e);
+      const reason = messageOf(e);
       const err = new Error(
         `${reason} (作った ${left.join(" と ")} を消せませんでした。手で消してください)`,
         {
