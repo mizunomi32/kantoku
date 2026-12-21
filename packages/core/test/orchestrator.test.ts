@@ -818,6 +818,36 @@ test("作った worktree とブランチを消せなければ、残ったもの�
   }
 });
 
+test("1 つのタスクが記録に失敗したら、ほかのレーンも新しいタスクを始めない", async () => {
+  const marker = path.join(shared, "c-started");
+  class FailingStore extends Store {
+    override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
+      if (args[1] === "a") throw new Error("disk full");
+      super.startAttempt(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    await expect(
+      runTasks(
+        config(
+          [
+            task("a", "echo x > x.txt"),
+            task("b", "sleep 0.5; echo y > y.txt"),
+            task("c", `touch ${q(marker)}; echo z > z.txt`),
+          ],
+          2,
+        ),
+        { taskFile: "k.yaml", runId: "run-stop-lanes", store },
+      ),
+    ).rejects.toThrow("disk full");
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(worktreePath(repo, "run-stop-lanes", "c"))).toBe(false);
+  } finally {
+    store.close();
+  }
+});
+
 describe("片付けられずに残ったものを、ほかの失敗で隠さない", () => {
   /** created の記録に失敗し、作った worktree もロックで消せなくする Store */
   function lockingStore(runId: string, failClose: boolean) {

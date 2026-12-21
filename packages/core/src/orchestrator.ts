@@ -227,10 +227,17 @@ async function runPool<T>(
   worker: (item: T) => Promise<void>,
 ): Promise<void> {
   let next = 0;
+  // どれかのレーンが失敗したら、ほかのレーンも新しい項目を取らない (動いているものは最後まで待つ)
+  let failed = false;
   const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const item = items[next++] as T;
-      await worker(item);
+      try {
+        await worker(item);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
     }
   });
   // 1 つのレーンが失敗しても、ほかのレーンのエージェントが終わるまで待ってから失敗を返す。

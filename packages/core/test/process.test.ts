@@ -420,17 +420,26 @@ describe("runProcess", () => {
     expect(res.tail).not.toContain("late");
   });
 
-  test("onSpawn が文字列にできない値を投げても、プロセスを止めて失敗を返す", async () => {
-    const res = await runProcess(
-      sh("sleep 5; echo late"),
-      opts({
-        onSpawn: () => {
-          throw Object.create(null);
-        },
-      }),
-    );
-    expect(res.recordError).toBe("プロセスの ID を書き込めませんでした");
-    expect(res.tail).not.toContain("late");
+  test("onSpawn が文字列にできない値を投げても、プロセスグループごと止めて失敗を返す", async () => {
+    const kill = vi.spyOn(process, "kill");
+    let pid = 0;
+    try {
+      const res = await runProcess(
+        sh("sleep 5; echo late"),
+        opts({
+          onSpawn: (p) => {
+            pid = p;
+            throw Object.create(null);
+          },
+        }),
+      );
+      expect(res.recordError).toBe("プロセスの ID を書き込めませんでした");
+      expect(res.tail).not.toContain("late");
+      // 先頭のプロセスだけでなく、グループ全体 (負の pid) に送っている
+      expect(kill).toHaveBeenCalledWith(-pid, "SIGKILL");
+    } finally {
+      kill.mockRestore();
+    }
   });
 
   test("出力をすべて読めたときは outputCut を付けない", async () => {
