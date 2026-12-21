@@ -176,7 +176,7 @@ describe("RunManager", () => {
         };
       })(),
     });
-    const good = await manager.submit(config(repo, [task("a", "sleep 0.5; echo a > a.txt")]), {
+    const good = await manager.submit(config(repo, [task("a", "sleep 5; echo a > a.txt")]), {
       taskFile: "kantoku.yaml",
       runId: "good",
     });
@@ -185,10 +185,17 @@ describe("RunManager", () => {
       runId: "bad",
     });
     await expect(manager.wait(runId)).resolves.toBeUndefined();
+    // good は 5 秒かかるので、shutdown を呼ぶ時点ではまだ動いている
+    expect(manager.active()).toEqual([good.runId]);
+    let goodDone = false;
+    void manager.wait(good.runId).then(() => {
+      goodDone = true;
+    });
     await expect(manager.shutdown()).resolves.toBeUndefined();
-    // shutdown は、失敗した実行のあとも、もう 1 つの実行が終わるまで待つ
+    // shutdown は、失敗した実行のあとも、もう 1 つの実行を止めて終わるまで待つ
+    expect(goodDone).toBe(true);
     expect(manager.active()).toEqual([]);
-    expect(store.getRun(good.runId)?.status).not.toBe("running");
+    expect(store.getRun(good.runId)?.status).toBe("interrupted");
     expect(store.getRun(runId)?.status).toBe("interrupted");
     expect(events).toContainEqual(
       expect.objectContaining({ type: "run.finished", runId, status: "interrupted" }),
