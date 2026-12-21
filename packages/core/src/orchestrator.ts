@@ -534,9 +534,20 @@ class TaskRunner {
     } catch (e) {
       // 作ったことを記録できなければ clean で消せないので、いま作ったものをここで消してから失敗を返す
       // (作る前に記録すると、衝突した既存のものまで clean の対象になる)
-      await removeWorktree(repo, worktree, { force: true }).catch(() => {});
-      await deleteBranch(repo, branch).catch(() => {});
-      throw e;
+      const left: string[] = [];
+      await removeWorktree(repo, worktree, { force: true }).catch(() => left.push(`worktree ${worktree}`));
+      await deleteBranch(repo, branch).catch(() => left.push(`ブランチ ${branch}`));
+      if (left.length === 0) throw e;
+      // 消せなかったものは clean でも見つからないので、何が残ったかを失敗に含めて返す
+      const reason = e instanceof Error ? e.message : String(e);
+      const err = new Error(
+        `${reason} (作った ${left.join(" と ")} を消せませんでした。手で消してください)`,
+        {
+          cause: e,
+        },
+      );
+      storeFailures.add(err);
+      throw err;
     }
     this.created.add(task.id);
 

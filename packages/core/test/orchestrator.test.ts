@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -785,6 +786,33 @@ test("worktree を作ったことを記録できなければ、作った worktre
     ).rejects.toThrow("disk full");
     expect(existsSync(worktreePath(repo, "run-created-fail", "a"))).toBe(false);
     expect(await git(repo, ["branch", "--list", "kantoku/run-created-fail/a"])).toBe("");
+  } finally {
+    store.close();
+  }
+});
+
+test("作った worktree とブランチを消せなければ、残ったものを失敗に含めて返す", async () => {
+  class FailingStore extends Store {
+    override updateTask(...args: Parameters<Store["updateTask"]>): void {
+      if (args[2].created) {
+        // ロックした worktree は --force 1 回では消せず、そのブランチも消せない
+        spawnSync("git", ["worktree", "lock", worktreePath(repo, "run-rollback-fail", "a")], { cwd: repo });
+        throw new Error("disk full");
+      }
+      super.updateTask(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    const failure = runTasks(config([task("a", "echo x > x.txt")]), {
+      taskFile: "k.yaml",
+      runId: "run-rollback-fail",
+      store,
+    });
+    await expect(failure).rejects.toThrow("disk full");
+    await expect(failure).rejects.toThrow(worktreePath(repo, "run-rollback-fail", "a"));
+    await expect(failure).rejects.toThrow("kantoku/run-rollback-fail/a");
+    expect(store.getRun("run-rollback-fail")?.status).toBe("interrupted");
   } finally {
     store.close();
   }
