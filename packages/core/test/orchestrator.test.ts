@@ -935,24 +935,28 @@ test("1 つのタスクが失敗したら、ほかの実行の枠が空くのを
 test("ほかのタスクが worktree を作っている間に失敗したら、そのタスクも試行を始めない", async () => {
   const marker = path.join(shared, "b-started");
   const waiting = path.join(shared, "b-waiting");
+  const timedOut = path.join(shared, "a-timed-out");
   const go = path.join(shared, "go");
-  // b の worktree を作る途中で合図を出し、a の失敗が伝わるまで待たせる (待ちすぎないよう 10 秒で切る)
+  // b の worktree を作る途中で合図を出し、a の失敗が伝わるまで待たせる。
+  // a は自分の worktree を作る途中で、b が待ち始めるのを待つ (Node のイベントループを止めないよう、待つのはフックの中。どちらも 10 秒で切る)
   const hook = path.join(repo, ".git", "hooks", "post-checkout");
   await writeFile(
     hook,
-    `#!/bin/sh\ncase "$PWD" in */b) touch ${q(waiting)}; i=0; while [ ! -e ${q(go)} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done ;; esac\n`,
+    [
+      "#!/bin/sh",
+      'case "$PWD" in',
+      `  */b) touch ${q(waiting)}; i=0; while [ ! -e ${q(go)} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done ;;`,
+      `  */a) i=0; while [ ! -e ${q(waiting)} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; [ -e ${q(waiting)} ] || touch ${q(timedOut)} ;;`,
+      "esac",
+      "",
+    ].join("\n"),
     { mode: 0o755 },
   );
   class FailingStore extends Store {
     override startAttempt(...args: Parameters<Store["startAttempt"]>): void {
       if (args[1] === "a") {
-        // b がフックで待ち始めてから a を失敗させる (b の git は別のプロセスなので、ここで待っても進む。10 秒で切る)
-        const until = Date.now() + 10_000;
-        while (!existsSync(waiting) && Date.now() < until) {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-        }
         // 時間切れなら別の理由で失敗させ、意図した順序にならなかったテストを通さない
-        if (!existsSync(waiting)) throw new Error("b がフックで待ち始めませんでした");
+        if (existsSync(timedOut)) throw new Error("b がフックで待ち始めませんでした");
         throw new Error("disk full");
       }
       super.startAttempt(...args);
