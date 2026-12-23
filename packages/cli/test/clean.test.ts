@@ -712,6 +712,85 @@ describe("変更を確かめきれないもの", () => {
   });
 });
 
+describe("作業をブランチに残せずに終わったタスクの、記録したコミット", () => {
+  const commitOf = (id: string) => {
+    const store = Store.forRepo(repo);
+    const task = store.getRun(runId)?.tasks.find((t) => t.id === id);
+    store.close();
+    return task?.commit as string;
+  };
+  const branch = (id: string) => `kantoku/${runId}/${id}`;
+  /** alpha の検証はコミットを作り直して、エージェントのコミットをブランチから外す。beta は成功する */
+  beforeEach(async () => {
+    await writeFile(
+      path.join(repo, "kantoku.yaml"),
+      `
+agents:
+  command:
+    # 外の beforeEach の実行と同じ内容だと、同じ秒のコミットが同じものになり、そのブランチに残る
+    run: echo "lost $KANTOKU_TASK_ID" > "$KANTOKU_TASK_ID.txt"
+defaults:
+  agent: command
+tasks:
+  - id: alpha
+    prompt: a
+    verify: echo more >> alpha.txt; git add -A; git commit -q --amend -m amended
+  - id: beta
+    prompt: b
+`,
+    );
+    const res = await cli(repo, "run", "kantoku.yaml");
+    expect(res.stdout).toContain("ブランチから外れました");
+    runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+  });
+
+  test("どのブランチにもなければ残す。squash マージしてブランチを消した、成功したタスクは片付ける", async () => {
+    const lost = commitOf("alpha");
+    await git(repo, ["checkout", "-q", "--", "."]);
+    await git(repo, ["merge", "-q", "--squash", branch("beta")]);
+    await git(repo, ["commit", "-q", "-m", "squash beta"]);
+    await git(wt("beta"), ["checkout", "-q", "--detach", "main~1"]);
+    await git(repo, ["branch", "-q", "-D", branch("beta")]);
+
+    const res = await expectAlphaKept(
+      "作業のあるコミットが、どのブランチにもないので残します",
+      "--delete-branches",
+    );
+    expect(res.stderr).toContain(`git branch <名前> ${lost.slice(0, 12)}`);
+    expect(await branches()).toBe("alpha");
+
+    await git(repo, ["branch", "rescued", lost]);
+    expect(await clean("--delete-branches")).toMatchObject({ code: 0, stderr: "" });
+    expect(existsSync(wt("alpha"))).toBe(false);
+    expect(await branches()).toBe("");
+  });
+
+  test("最初に確かめたあとでブランチが消されても、消す直前に気づいて残す", async () => {
+    await git(repo, ["branch", "rescued", commitOf("alpha")]);
+    const res = await cliWith(
+      {
+        processesUsingDirs: (dirs: string[]) => {
+          execFileSync("git", ["branch", "-q", "-D", "rescued"], { cwd: repo });
+          return new Map(dirs.map((d) => [d, []]));
+        },
+      },
+      repo,
+      "clean",
+      runId,
+    );
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("作業のあるコミットが、どのブランチにもないので残します");
+    expect(existsSync(wt("alpha"))).toBe(true);
+  });
+
+  test("一緒に消すほかのタスクのブランチにだけあれば、--delete-branches では残す", async () => {
+    const lost = commitOf("alpha");
+    await git(wt("beta"), ["reset", "-q", "--hard", lost]);
+    await expectAlphaKept("作業のあるコミットが、どのブランチにもないので残します", "--delete-branches");
+    expect(await git(repo, ["cat-file", "-t", lost])).toBe("commit");
+  });
+});
+
 describe("Git の版や、同時に動く Git との違い", () => {
   /** worktree list の -z を知らず、ロックも表示しない Git */
   const OLD_GIT = `case "$*" in

@@ -23,6 +23,7 @@ import {
   removeWorktree,
   retryBudget,
   type TaskRecord,
+  unreachableCommit,
   type WorktreeState,
   worktreeStatus,
 } from "@kantoku/core";
@@ -112,22 +113,25 @@ async function registrationReason(
   }
 }
 
+/** タスクの記録にあるコミットを失うなら、その理由 */
+type LostCommit = () => Promise<Reason | undefined>;
+
 /**
  * 消すと失う作業が残っていれば、その理由。--force では確かめない。
  * 登録や .git が壊れている worktree では、git status が元の作業ツリーの答えを返すので、変更の有無は確かめられない
  */
-async function workReason(repo: string, state: WorktreeState): Promise<Reason | undefined> {
+async function workReason(repo: string, state: WorktreeState, lost: LostCommit): Promise<Reason | undefined> {
   switch (state.kind) {
     case "normal":
     case "missing":
       try {
         let ignoredDirs: string[] = [];
         if (state.kind === "normal") {
-          const status = await worktreeStatus(state.dir);
+          const status = await worktreeStatus(state.dir, state.admin);
           if (status.dirty) return { text: "コミットしていない変更があるので残します", hint: FORCE_HINT };
           ignoredDirs = status.ignoredDirs;
         }
-        const reason = await registrationReason(repo, state);
+        const reason = (await registrationReason(repo, state)) ?? (await lost());
         if (reason) return reason;
         const nested = await nestedRepository(state.dir, ignoredDirs);
         if (nested === undefined) return undefined;
@@ -282,10 +286,34 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
     kept = true;
   };
 
+  /**
+   * 作業をタスクのブランチに残せずに終わったタスクで、作業のあるコミット (エラーの理由に書いて、記録したもの) が
+   * どのブランチにもタグにもなければ、その理由。worktree の HEAD の reflog が消えると、たどれなくなる。
+   * 成功したタスクでは、終わったときにブランチにあった。そのあとで外れたのは、利用者がブランチを書き直したか、
+   * squash マージなどをして消したからなので、確かめない (確かめると、ふつうに使い終えた実行を片付けられない)
+   */
+  const lostCommit = (t: TaskRecord) => async (): Promise<Reason | undefined> => {
+    if (!t.commit || t.commit === record.baseCommit) return undefined;
+    if (t.status === "passed" || t.status === "no-changes") return undefined;
+    // このタスクのブランチにある作業は、--delete-branches で消すように頼まれたもの。
+    // ほかのタスクのブランチにだけあるときは、一緒に消すと、頼まれていないものまで失う
+    const lost = await unreachableCommit(
+      repo,
+      t.commit,
+      opts.deleteBranches ? { exclude: branchName(record.id, "*"), keep: t.branch } : {},
+    );
+    if (!lost) return undefined;
+    const commit = t.commit.slice(0, 12);
+    return {
+      text: "作業のあるコミットが、どのブランチにもないので残します",
+      detail: `${commit}。残すなら git branch <名前> ${commit} でブランチを付けてから、やり直してください。--force はたどれなくします`,
+    };
+  };
+
   // 途中で止まった実行では、コミットする前の作業が残っていることがある
   const work = new Map<TaskRecord, Reason | undefined>();
   if (!force) {
-    for (const [t, s] of states) work.set(t, await workReason(repo, s));
+    for (const [t, s] of states) work.set(t, await workReason(repo, s, lostCommit(t)));
   }
   // 親が落ちたあとに残ったエージェントの子孫などが、まだ worktree で動いていることがある。
   // 消し始める直前に確かめる (ある時点の確認なので、このあとに始まるプロセスまでは防げない)。
@@ -381,7 +409,9 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
     }
     const known: WorktreeState = state;
     if (!force && (known.kind === "normal" || known.kind === "missing")) {
-      const reason = await registrationReason(repo, known).catch((e) => unknownWork(known, e));
+      const reason = await registrationReason(repo, known)
+        .then(async (found) => found ?? (await lostCommit(t)()))
+        .catch((e) => unknownWork(known, e));
       if (reason) throw new Refused(reasonLine(reason, rel));
     }
     return state;

@@ -1,7 +1,7 @@
 import type { Dirent } from "node:fs";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { GitError, git, type RetryBudget, readingWorktrees } from "./git.ts";
+import { branchExists, GitError, git, type RetryBudget, readingWorktrees } from "./git.ts";
 import { worktreePath } from "./orchestrator.ts";
 
 /** `git worktree list` の 1 件 */
@@ -418,6 +418,29 @@ export async function lostWithRegistration(
   const refs = ["--branches", "--tags", "--remotes"];
   const commit = await git(repo, [gitDir, "rev-list", "-n", "1", "HEAD", "--not", ...refs]);
   return commit ? { kind: "stranded", commit } : undefined;
+}
+
+/**
+ * 実行の記録にあるコミットが、どのブランチにもタグにもなければ true。もう消えているコミットは、失うものがないので false。
+ * exclude の形の名前のブランチは、数えない (このあと一緒に消すもの)。keep は、exclude に当たっても数えるブランチ
+ */
+export async function unreachableCommit(
+  repo: string,
+  commit: string,
+  opts: { exclude?: string; keep?: string } = {},
+): Promise<boolean> {
+  if (!/^[0-9a-f]{40,64}$/.test(commit)) return false;
+  const env = { GIT_GRAFT_FILE: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1" };
+  try {
+    await git(repo, ["cat-file", "-e", commit], env);
+  } catch (e) {
+    if (e instanceof GitError && e.exitCode === 1) return false;
+    throw e;
+  }
+  const keep =
+    opts.keep !== undefined && (await branchExists(repo, opts.keep)) ? [`refs/heads/${opts.keep}`] : [];
+  const refs = [...(opts.exclude ? [`--exclude=${opts.exclude}`] : []), "--branches", "--tags", "--remotes"];
+  return (await git(repo, ["rev-list", "-n", "1", commit, "--not", ...refs, ...keep], env)) !== "";
 }
 
 /**

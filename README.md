@@ -120,6 +120,7 @@ CLI の中で実行しているとき（daemon が動いていないとき、ま
 | 実行中として記録されている実行（使っているプロセスの pid を表示して、何も消さない）                                      | 消す                 |
 | コミットしていない変更がある worktree                                                                                    | 消す                 |
 | どのブランチにもないコミットがある worktree                                                                              | 消す                 |
+| 作業をブランチに残せずに終わったタスクで、記録したコミットがどのブランチにもタグにもない worktree                        | 消す                 |
 | rebase、merge、am、cherry-pick、revert、bisect の途中の worktree（退避した変更が、Git の登録の中にだけあることがある）   | 消す                 |
 | submodule を初期化した worktree。手で消したものも含む（submodule のコミットは、worktree の登録の中にだけあることがある） | 中のコミットごと消す |
 | 無視されるディレクトリ（`node_modules` を除く）の中に、別のリポジトリがある worktree                                     | 中身ごと消す         |
