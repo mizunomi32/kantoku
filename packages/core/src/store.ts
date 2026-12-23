@@ -893,7 +893,8 @@ export class Store {
   }
 
   /**
-   * runningRuns と同じものを、DB を変えずに読む。前の版の DB を新しい版に移行せず、ファイルも作らない。
+   * runningRuns と同じものを、DB を変えずに読む。前の版の DB を新しい版に移行せず、ファイルも作らない
+   * (-wal だけがあって -shm がないとき (コピーした DB など) は、SQLite が -shm を作る)。
    * DB がない (リンク先がないときも) か、まだ表がなければ、空。読めなければ例外を投げる
    */
   static peekRunningRuns(file: string): RunningRun[] {

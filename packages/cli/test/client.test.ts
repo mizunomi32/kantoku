@@ -289,6 +289,9 @@ describe("findDaemon がつなぐ相手", () => {
   const NET =
     "daemon.json の daemon は、別のネットワークの名前空間（別のコンテナなど）で待ち受けているので、ここからはつなぎません。記録とログを直接読みます";
 
+  const BOOT =
+    "daemon.json の daemon は、マシンの起動 ID がここと違う（別のマシンか別のコンテナ、または再起動の前のもの）ので、ここからはつなぎません。記録とログを直接読みます";
+
   test("::1 がこのマシンになければ、:: で待ち受ける daemon には 127.0.0.1 で繋ぐ", async () => {
     const found = await lookup({ host: "::" }, { interfaces: () => ["127.0.0.1"] });
     expect(found).toMatchObject({ origin: "http://127.0.0.1:4310", note: undefined });
@@ -325,6 +328,9 @@ describe("findDaemon がつなぐ相手", () => {
     ["ネットワークの名前空間しか記録がなく、違う", { netNs: "net:[2]" }, NET],
     // 参照用のトークンがない前の版のファイルなら、送るのはすべての操作を許すトークンになる
     ["参照用のトークンがなく、ネットワークの名前空間が違う", { netNs: "net:[2]", readToken: undefined }, NET],
+    ["起動 ID と pid の名前空間が違う", { ...here, pidNs: "pid:[2]", bootId: "other" }, BOOT],
+    ["起動 ID だけが違う", { ...here, bootId: "other", startTime: "1" }, BOOT],
+    ["参照用のトークンがなく、起動 ID が違う", { ...here, bootId: "other", readToken: undefined }, BOOT],
     ["マシンが起動し直している", { ...here, bootId: "old", startTime: "2" }, undefined],
     ["pid があり得ない", { pid: 0 }, undefined],
   ])("%s daemon には、トークンを送らない", async (_name, over, note) => {

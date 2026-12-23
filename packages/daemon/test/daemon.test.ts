@@ -466,13 +466,16 @@ describe("実行中のまま残る記録", () => {
       const { runId } = await d.manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" });
       await d.manager.wait(runId);
       const { dev, ino } = await stat(path.join(repo, ".kantoku", "daemon.lock"), { bigint: true });
-      const { startTime, pidNs, bootId } = ownIdentity();
+      const { startTime, pidNs, bootId, timeNs } = ownIdentity();
       expect(d.store.getRun(runId)?.executor).toMatchObject({
         startTime,
         pidNs,
         bootId,
         daemonLock: `${dev}:${ino}`,
       });
+      // daemon.json にも同じ値が入る。kantoku close は、これで、その daemon の実行かを見分ける
+      expect(d.info).toMatchObject({ startTime, pidNs, bootId, timeNs });
+      expect(d.store.getRun(runId)?.executor?.timeNs).toBe(timeNs);
     },
   );
 
@@ -496,6 +499,32 @@ describe("実行中のまま残る記録", () => {
       expect(d.store.getRun("elsewhere")?.status).toBe("running");
       const notice = logs.find((m) => m.includes("確かめられない実行が残っています: elsewhere\n"));
       expect(notice).toContain("kantoku close");
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "起動すると、マシンの再起動の前に、同じ pid・同じ開始時刻で動いていた daemon の実行を片付ける",
+    async () => {
+      await (await start()).stop();
+      const { dev, ino } = await stat(path.join(repo, ".kantoku", "daemon.lock"), { bigint: true });
+      const own = ownIdentity();
+      const store = Store.forRepo(repo);
+      for (const [id, lock] of [
+        ["before", `${dev}:${ino}`],
+        // このプロセスの中で、daemon とは別に動いているかもしれない
+        ["unlocked", null],
+      ] as const) {
+        seedOrphan(id, process.pid);
+        store.db
+          .prepare(
+            "UPDATE runs SET pid_start_time = ?, pid_ns = ?, boot_id = 'old', time_ns = ?, daemon_lock = ? WHERE id = ?",
+          )
+          .run(own.startTime ?? null, own.pidNs ?? null, own.timeNs ?? null, lock, id);
+      }
+      store.close();
+      const d = await start();
+      expect(d.store.getRun("before")?.status).toBe("interrupted");
+      expect(d.store.getRun("unlocked")?.status).toBe("running");
     },
   );
 });

@@ -223,7 +223,9 @@ export async function findDaemon(repo: string, io: Io): Promise<DaemonLookup> {
       note:
         access.refused === "net"
           ? "daemon.json の daemon は、別のネットワークの名前空間（別のコンテナなど）で待ち受けているので、ここからはつなぎません。記録とログを直接読みます"
-          : `daemon.json の接続先（${sanitizeLine(info.host)}）はループバックの IP アドレスではないので、ここからはつなぎません。記録とログを直接読みます`,
+          : access.refused === "boot"
+            ? "daemon.json の daemon は、マシンの起動 ID がここと違う（別のマシンか別のコンテナ、または再起動の前のもの）ので、ここからはつなぎません。記録とログを直接読みます"
+            : `daemon.json の接続先（${sanitizeLine(info.host)}）はループバックの IP アドレスではないので、ここからはつなぎません。記録とログを直接読みます`,
     };
   }
   // ここで作るクライアントが送るのは GET だけなので、参照用のトークンがあればそれを使う (すべての操作を許すトークンは送らない)。

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
-import { type FileHandle, lstat, mkdir, open, readFile } from "node:fs/promises";
-import { isIP } from "node:net";
+import { type FileHandle, lstat, mkdir, open } from "node:fs/promises";
+import { connect as connectTcp, isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -41,6 +41,8 @@ export interface DaemonIo {
   releaseSignals?: () => void;
   /** 止めずに終わると残るプロセスを動かしている間、登録しておく (Io と同じ) */
   holdProcesses?: (kill: () => void) => () => void;
+  /** 頼まれたことが終わったので、このあとは中断されても終了コードを変えない (Io と同じ) */
+  completed?: () => void;
   /** 残った daemon.json を片付けない (ロックのファイルも作らない)。何も作らずに daemon を探すとき */
   keepStale?: boolean;
   /** 待ち時間などの調整。テストや組み込みのためのもの */
@@ -87,7 +89,7 @@ export interface DaemonStartOptions {
 export type DaemonStatus =
   | {
       running: false;
-      /** daemon.json がこのマシンではないホストを指しているときの、その host:port。確かめていないので、動いているかは分からない */
+      /** daemon.json がこのマシンのものと確かめられないホストを指しているときの、その host:port。確かめていないので、動いているかは分からない */
       otherHost?: string;
     }
   | {
@@ -165,10 +167,12 @@ interface Target {
   fallbackUrl?: string;
   /**
    * 接続してはいけない理由。url の先にいるのは daemon ではない (トークンを別の相手に送ってしまう)。
+   * - "boot": daemon を起動したところの起動 ID が、ここと違う。別のマシンのものかもしれない
    * - "net": daemon は別のネットワークの名前空間で待ち受けている
    * - "address": 待ち受けているアドレスが、いまはこのマシンにない
+   * - "unlisted": このマシンのアドレスを調べられず、待ち受けているアドレスがこのマシンのものかを確かめられない
    */
-  noConnect?: "net" | "address";
+  noConnect?: "boot" | "net" | "address" | "unlisted";
 }
 
 /** つなぐ先のホスト */
@@ -235,6 +239,38 @@ async function probe(target: Target, io: DaemonIo, timeoutMs = HEALTH_TIMEOUT_MS
   if (first !== "missing") return first;
   if (target.fallbackUrl === undefined) return "no";
   const second = await ask(target.fallbackUrl);
+  return second === "missing" ? "no" : second;
+}
+
+/**
+ * つないではいけない相手のポートで、何かが待ち受けているか。TCP でつないで、何も送らずに (トークンも) 切る。
+ * 誰が待ち受けているかは分からないので、「そこにいない」("no") と言うためにだけ使う。
+ * 中断されたら、待たずに "unknown"
+ */
+async function listening(
+  target: Target,
+  signal?: AbortSignal,
+  timeoutMs = HEALTH_TIMEOUT_MS,
+): Promise<"yes" | "no" | "unknown"> {
+  const ask = (url: string) =>
+    new Promise<"yes" | "no" | "missing" | "unknown">((resolve) => {
+      if (signal?.aborted) return resolve("unknown");
+      const { hostname, port } = new URL(url);
+      const socket = connectTcp({ host: hostname.replace(/^\[|\]$/g, ""), port: Number(port || 80) });
+      const done = (answer: "yes" | "no" | "missing" | "unknown") => {
+        signal?.removeEventListener("abort", onAbort);
+        socket.destroy();
+        resolve(answer);
+      };
+      const onAbort = () => done("unknown");
+      signal?.addEventListener("abort", onAbort, { once: true });
+      socket.setTimeout(timeoutMs, () => done("unknown"));
+      socket.once("connect", () => done("yes"));
+      socket.on("error", (e) => done(addressMissing(e) ? "missing" : refused(e) ? "no" : "unknown"));
+    });
+  const first = await ask(target.url);
+  if (first !== "missing") return first;
+  const second = target.fallbackUrl === undefined ? "missing" : await ask(target.fallbackUrl);
   return second === "missing" ? "no" : second;
 }
 
@@ -358,6 +394,8 @@ type HostCheck =
   | { kind: "local"; connect: Connect }
   /** このマシンのものではないアドレスを指している */
   | { kind: "other" }
+  /** このマシンのアドレスの一覧を調べられないので、どちらとも言えない。"other" と同じに扱い、伝え方だけを変える */
+  | { kind: "unlisted" }
   /** ゾーン付きのアドレス。URL にできないので対応しない */
   | { kind: "zone" }
   /** IP アドレスではない (名前)。対応しない */
@@ -391,7 +429,8 @@ function checkHost(host: string, io: DaemonIo): HostCheck {
     };
   }
   const local = address === "::1" || /^127\.\d+\.\d+\.\d+$/.test(address) || interfaces?.has(address);
-  return local ? { kind: "local", connect: { host: address } } : { kind: "other" };
+  if (local) return { kind: "local", connect: { host: address } };
+  return { kind: interfaces ? "other" : "unlisted" };
 }
 
 /**
@@ -403,8 +442,15 @@ function approach(io: DaemonIo, info: DaemonInfo): { host: HostCheck; see: Sight
   const see = sight(io, info);
   const target: Target =
     host.kind !== "local"
-      ? { info, url: urlOf(info.host, info.port), noConnect: "address" }
-      : { ...targetOf(info, host.connect), ...(see.connect ? {} : { noConnect: "net" }) };
+      ? {
+          info,
+          url: urlOf(info.host, info.port),
+          noConnect: host.kind === "unlisted" ? "unlisted" : "address",
+        }
+      : {
+          ...targetOf(info, host.connect),
+          ...(see.connect ? {} : { noConnect: see.otherBoot ? "boot" : "net" }),
+        };
   return { host, see, target };
 }
 
@@ -415,19 +461,20 @@ const onLoopback = (target: Target) => isLoopbackHost(new URL(target.url).hostna
  * 見るだけのコマンド (status・list・logs) が、daemon.json の daemon につないでよいか。よければ、つなぐ先の URL。
  * だめなら、つながずに記録を読めばよいだけなので、動いているかどうかまでは調べず、ファイルも片付けない。
  * - "address": このマシンのループバックではない (名前も含む)
+ * - "boot": 起動 ID が違う。ここから見える同じアドレスにいるのは、別の相手かもしれない
  * - "net": 別のネットワークの名前空間で待ち受けている。ここから見える同じアドレスにいるのは、別の相手
  * - "gone": もう動いていない (マシンが起動し直した、または、ここから見えるはずのプロセスがない)
  */
 export function readableUrl(
   info: DaemonInfo,
   io: DaemonIo,
-): { url: string } | { refused: "address" | "net" | "gone" } {
+): { url: string } | { refused: "address" | "boot" | "net" | "gone" } {
   if (impossiblePid(info.pid)) return { refused: "gone" };
   const { host, see, target } = approach(io, info);
   if (host.kind !== "local" || !onLoopback(target)) return { refused: "address" };
   if (target.noConnect) {
     const gone = see.process === "gone" || (see.here && see.process === "other");
-    return { refused: gone ? "gone" : "net" };
+    return { refused: gone ? "gone" : see.otherBoot ? "boot" : "net" };
   }
   return { url: target.url };
 }
@@ -464,14 +511,49 @@ function logLine(message: string, pid = process.pid): string {
 
 const LOG_LINE_PID = /^\S+ \[(\d+)\] /;
 
+/** ログから見せる行を探す範囲。大きいログを読んでいる間、CLI を待たせない (中断の合図にも応じられなくなる) */
+const LOG_TAIL_BYTES = 256 * 1024;
+
 /**
- * ログの from バイト目より後から、pid のプロセスが出した行を返す。
+ * file の from バイト目より後のうち、終わりの LOG_TAIL_BYTES まで。途中から読むときは、最初の (切れている) 行を除く。
+ * 切れている行しかなければ、頭に印を付けて、その残りを返す
+ */
+async function logTail(file: string, from: number): Promise<string> {
+  const handle = await open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    // 行の境目で切れたのかが分かるように、1 バイト前から読む
+    const start = Math.max(from, size - LOG_TAIL_BYTES - 1);
+    if (start >= size) return "";
+    const buffer = Buffer.alloc(size - start);
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, start + filled);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    const text = buffer.subarray(0, filled);
+    if (start === from) return text.toString("utf8");
+    const newline = text.indexOf(10);
+    const rest = newline < 0 ? "" : text.subarray(newline + 1).toString("utf8");
+    if (rest.trim()) return rest;
+    // 文字の途中から始まっていれば、その文字の残り (UTF-8 の 2 バイト目以降) を除く
+    let first = 0;
+    while (first < 3 && ((text[first] ?? 0) & 0xc0) === 0x80) first++;
+    return `…${text.subarray(first).toString("utf8")}`;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * ログの from バイト目より後 (終わりの LOG_TAIL_BYTES まで) から、pid のプロセスが出した行を返す。
  * own が "only" なら pid の印が付いた行だけ、"loose" なら印のない行 (異常終了の出力など) も含める。ほかの pid の行は含めない
  */
 async function logLinesOf(file: string, from: number, pid: number | undefined, own: "only" | "loose") {
   let text: string;
   try {
-    text = (await readFile(file)).subarray(from).toString("utf8").trimEnd();
+    text = (await logTail(file, from)).trimEnd();
   } catch {
     return [];
   }
@@ -536,15 +618,16 @@ const signalable = (see: Sight) => see.process === "same" || see.process === "un
 
 /**
  * 動いているかどうかを言えない理由。
+ * - "boot": 起動 ID が違う daemon で、もういないとは確かめられない。接続しない
  * - "net": 別のネットワークの名前空間の daemon で、プロセスも確かめられない。接続しない
  * - "hidden": ここから見えない daemon が、応答しない
  * - "init": 名前空間の記録がない PID 1 の daemon が、応答しない
  * - "init-here": このコンテナの PID 1 として動いている daemon (開始時刻も同じ) が、応答しないか、接続できない。プロセスはある
  * - "unknown": 応答が、いるともいないとも言えなかった
  */
-type Unsure = "net" | "hidden" | "init" | "init-here" | "unknown";
+type Unsure = "boot" | "net" | "hidden" | "init" | "init-here" | "unknown";
 
-type RemoteReason = "other" | "zone" | "name";
+type RemoteReason = "other" | "unlisted" | "zone" | "name";
 
 type Located =
   | { kind: "none" }
@@ -622,7 +705,7 @@ async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
   // 起動 ID と pid の名前空間がどちらも記録されていて同じなら、プロセスは確かめられる。接続はしない。
   // "gone" では決めない (ホストの pid の名前空間の番号はどのマシンでも同じなので、ほかのマシンのファイルでも成り立つ)
   const ours = see.here && (see.process === "same" || see.process === "other");
-  if (host.kind !== "local" && !(host.kind === "other" && ours)) {
+  if (host.kind !== "local" && !((host.kind === "other" || host.kind === "unlisted") && ours)) {
     return { kind: "remote", info, reason: host.kind };
   }
   // マシンが起動し直している。確かめるまでもなく、そのプロセスはもうない
@@ -634,7 +717,7 @@ async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
     // 応答では確かめられない。プロセスが見える場所で動いた daemon なら、見えないことが、もういない証拠になる
     if (see.process === "same" && info.pid === 1) return { kind: "unsure", info, target, why: "init-here" };
     if (ours) return await stale();
-    return { kind: "unsure", info, target, why: "net" };
+    return { kind: "unsure", info, target, why: target.noConnect === "boot" ? "boot" : "net" };
   }
   const answer = await probe(target, io);
   if (io.signal?.aborted) return { kind: "aborted" };
@@ -658,6 +741,8 @@ async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
 const REMOTE_REASON: Record<RemoteReason, (info: DaemonInfo) => string> = {
   other: (info) =>
     `.kantoku/daemon.json は、このマシンではないホスト (${shownHostPort(info)}) の daemon を指しています。pid はこのマシンのものではないので`,
+  unlisted: (info) =>
+    `このマシンのネットワークインターフェースのアドレスを調べられず、.kantoku/daemon.json の host (${shownHostPort(info)}) がこのマシンのものかを確かめられないので`,
   name: (info) =>
     `.kantoku/daemon.json の host (${shownHostPort(info)}) は IP アドレスではなく、対応していないので`,
   zone: (info) =>
@@ -669,8 +754,11 @@ const remoteNote = (info: DaemonInfo, reason: RemoteReason) =>
   "  その daemon がもう動いていなければ、.kantoku/daemon.json を消してからやり直してください\n";
 
 const NO_CONNECT: Record<NonNullable<Target["noConnect"]>, (info: DaemonInfo) => string> = {
+  boot: () => "マシンの起動 ID がここと違う",
   net: () => "別のネットワークの名前空間で待ち受けている",
   address: (info) => `待ち受けているアドレス (${shownHostPort(info)}) が、いまはこのマシンにない`,
+  unlisted: (info) =>
+    `このマシンのアドレスを調べられず、待ち受けているアドレス (${shownHostPort(info)}) がこのマシンのものかを確かめられない`,
 };
 
 const initSilentNote = (target: Target) =>
@@ -698,6 +786,14 @@ const unsureNote = (found: Extract<Located, { kind: "unsure" }>) => {
         `daemon は、このコンテナの最初のプロセス (PID 1) として動いています（開始時刻が daemon.json と同じです）が、${target.noConnect ? `${NO_CONNECT[target.noConnect](info)}ので、接続しません` : `${target.url} が応答しません`}。\n` +
         `  ${target.noConnect ? "" : "起動の途中か、止まりかけています。"}PID 1 には決してシグナルを送らないので、CLI からは止められません。\n` +
         "  止めるには、コンテナを止めてください。ファイルは残しています\n"
+      );
+    case "boot":
+      return (
+        `.kantoku/daemon.json の daemon (pid ${info.pid}) は、マシンの起動 ID がここと違うので、接続しません（別のマシンか、起動 ID を別に見せるコンテナで動いているか、マシンを再起動する前のものです）。\n` +
+        `  ここから見える ${target.url} は、その daemon ではないかもしれません（別の相手にトークンを送らないため、確かめません）。\n` +
+        "  動いているかどうかは分からないので、何も止めず、ファイルも残しています。\n" +
+        "  コンテナで動かしているなら、そのコンテナの中で kantoku を実行してください。\n" +
+        "  その daemon を動かしたマシンやコンテナを確かめ、もう動いていなければ .kantoku/daemon.json を消してください\n"
       );
     case "net":
       return (
@@ -927,7 +1023,9 @@ function checkRequestedHost(
   say(
     check.kind === "other"
       ? `エラー: --host ${visible(host)} は、このマシンのアドレスではありません（ループバック、0.0.0.0 / ::、このマシンのネットワークインターフェースのアドレスを指定してください）\n`
-      : `エラー: --host ${visible(host)} は使えません。ゾーンのない IP アドレスを指定してください\n`,
+      : check.kind === "unlisted"
+        ? `エラー: このマシンのネットワークインターフェースのアドレスを調べられないので、--host ${visible(host)} がこのマシンのアドレスかを確かめられません。サンドボックスの外で実行するか、ループバックか 0.0.0.0 / :: を指定してください\n`
+        : `エラー: --host ${visible(host)} は使えません。ゾーンのない IP アドレスを指定してください\n`,
   );
   return { code: 1 };
 }
@@ -1015,8 +1113,15 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
   if (own && ownHost?.kind === "local" && ownSight?.process !== "gone") {
     const ownTarget = targetOf(own, ownHost.connect);
     // 別のネットワークの名前空間で書かれたファイルの相手には、接続しない (トークンを別の相手に送らないため)。
-    // そこの daemon には、どのみちここからは届かないので、「そこにいない」と分かったときと同じに扱う
-    const answer = ownSight?.connect === false ? "no" : await probe(ownTarget, io);
+    // そこの daemon には、どのみちここからは届かないので、「そこにいない」と分かったときと同じに扱う。
+    // 起動 ID が違うときは、ホストのネットワークを使うコンテナで動いていて、ここから届くことがある。トークンは送れないので、
+    // そのポートで誰も待ち受けていないときだけ「そこにいない」とする。誰かがいれば、その daemon かもしれないので片付けない
+    // (下の clearForStart が、確かめられない daemon として断る)
+    const answer = ownSight?.otherBoot
+      ? await listening(ownTarget, io.signal)
+      : ownSight?.connect === false
+        ? "no"
+        : await probe(ownTarget, io);
     if (io.signal?.aborted) return interrupted();
     if (answer === "no") {
       const { busy, changed, left } = await removeInfo(repo, own);
@@ -1238,6 +1343,8 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
         : undefined;
       if (info && url) {
         settled = true;
+        // 起動し終えた。ここから中断されても (もう届いていても)、daemon は動いているので、成功として伝える
+        io.completed?.();
         // 端末を閉じても、この CLI が終わっても動き続けるようにする
         child.unref();
         // 起動時の警告 (ループバック以外での待ち受け、前の daemon が残した実行の片付けなど) はログにしか出ないので見せる
@@ -1245,6 +1352,11 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
         const notes = (await logLinesOf(logFile, logStart, pid, "only")).filter((l) => !l.includes(STARTED));
         if (notes.length) io.stderr(`${notes.join("\n")}\n`);
         io.stdout(`${STARTED}: ${url}（pid ${info.pid}）\nログ: ${shownLog}\n`);
+        if (io.signal?.aborted) {
+          io.stderr(
+            "中断の合図が届きましたが、起動し終えていたので、daemon は動いたままです。止めるには kantoku daemon stop を実行してください\n",
+          );
+        }
         return 0;
       }
       if (Date.now() >= deadline) {
