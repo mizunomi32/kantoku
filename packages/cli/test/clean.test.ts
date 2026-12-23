@@ -6,6 +6,7 @@ import {
   chmod,
   lstat,
   mkdir,
+  readdir,
   readFile,
   rename,
   rm,
@@ -711,6 +712,107 @@ describe("記録と置き場所を、そのまま信じない", () => {
     expect(res.code).toBe(1);
     expect(existsSync(wt("alpha"))).toBe(true);
     expectBetaCleaned(res.stdout);
+  });
+});
+
+describe("リポジトリのない submodule の場所", () => {
+  const KEPT = "初期化していない submodule の場所にファイルがあるので残します";
+  /** alpha のコミットに、初期化していない submodule を持たせる。name は、シェルの printf に渡す形 */
+  const addLink = async (name = "sub") => {
+    const dir = wt("alpha");
+    const sub = `"$(printf '${name}')"`;
+    const script = `mkdir ${sub}; printf '160000 %s\\t%s\\0' "$(git rev-parse HEAD)" ${sub} | git update-index -z --index-info`;
+    execFileSync("sh", ["-c", script], { cwd: dir });
+    await git(dir, ["commit", "-q", "-m", "link"]);
+    return dir;
+  };
+
+  test.each([
+    ["ファイルがある", "echo work > sub/work"],
+    ["奥にファイルがある", "mkdir -p sub/a/b; echo work > sub/a/b/work"],
+    ["中に別のリポジトリがある", "git init -q sub/inner"],
+  ])("%sなら、理由と場所を伝えて残す。--force なら消す", async (_, script) => {
+    const dir = await addLink();
+    execFileSync("sh", ["-c", script], { cwd: dir });
+    const left = async () => (await readdir(path.join(dir, "sub"), { recursive: true })).length;
+    const before = await left();
+    const res = await expectAlphaKept(`${KEPT}: ${relOf("alpha")}（sub。`, "--delete-branches");
+    expect(res.stderr).toContain("--force は、確かめずに消します");
+    expect(await left()).toBe(before);
+    expect(await branches()).toBe("alpha");
+    expect((await clean("--force")).code).toBe(0);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  test("中の .git を消した submodule に残ったファイルも残す", async () => {
+    const dir = wt("alpha");
+    await git(dir, ["clone", "-q", repo, "sub"]);
+    await git(dir, ["add", "sub"]);
+    await git(dir, ["commit", "-q", "-m", "sub"]);
+    await rm(path.join(dir, "sub", ".git"), { recursive: true });
+    await expectAlphaKept(KEPT);
+    expect(existsSync(path.join(dir, "sub", "README.md"))).toBe(true);
+  });
+
+  test.skipIf(process.platform !== "linux")("場所の名前が UTF-8 でなくても見落とさない", async () => {
+    const dir = await addLink("s\\377[b");
+    execFileSync("sh", ["-c", "cd s*; echo work > work"], { cwd: dir });
+    await expectAlphaKept(KEPT);
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  test("GIT_LITERAL_PATHSPECS があっても見落とさない", async () => {
+    const dir = await addLink();
+    await writeFile(path.join(dir, "sub", "work"), "work");
+    vi.stubEnv("GIT_LITERAL_PATHSPECS", "1");
+    try {
+      await expectAlphaKept(KEPT);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test("最初に確かめたあとで書かれたファイルも、消す直前に気づいて残す", async () => {
+    const dir = await addLink();
+    const res = await withGit(
+      // 場所の中を確かめたあとに動く Git (ブランチにないコミットの確認) のところで書く
+      `case "$*" in *"worktrees/alpha rev-list"*) test -e "$dir/w" || { : > "$dir/w"; echo work > "${dir}/sub/work"; };; esac`,
+      () => clean(),
+    );
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain(KEPT);
+    expect(existsSync(path.join(dir, "sub", "work"))).toBe(true);
+    expectBetaCleaned(res.stdout);
+  });
+
+  test.each([
+    ["Git が失敗した", "echo fatal: だめ >&2; exit 128"],
+    [
+      "開けないディレクトリがあった",
+      "echo \"warning: could not open directory 'sub/x/': Permission denied\" >&2",
+    ],
+  ])("場所の中を確かめられなければ残す (%s)", async (_, body) => {
+    const dir = await addLink();
+    await withGit(`case "$*" in *"ls-files --others"*) ${body};; esac`, () =>
+      expectAlphaKept("変更の有無を確かめられないので残します"),
+    );
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  test.each([
+    ["空", "true"],
+    ["空のディレクトリと無視するファイルだけがある", "mkdir -p sub/d; echo x > sub/x.o"],
+    ["場所のディレクトリがない", "rmdir sub"],
+    ["sparse checkout で外した", "git sparse-checkout set --cone other"],
+    ["sparse checkout で外し、索引も sparse", "git sparse-checkout set --cone --sparse-index other"],
+  ])("失うものがなければ、これまでどおり消す (%s)", async (_, script) => {
+    await writeFile(path.join(repo, ".git", "info", "exclude"), ".kantoku/\n*.o\n");
+    const dir = await addLink();
+    execFileSync("sh", ["-c", script], { cwd: dir });
+    // sub を消したこと自体は、変更とみなされる
+    if (script === "rmdir sub") await git(dir, ["update-index", "--skip-worktree", "sub"]);
+    expect(await clean()).toMatchObject({ code: 0, stderr: "" });
+    expect(existsSync(dir)).toBe(false);
   });
 });
 

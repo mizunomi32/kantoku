@@ -2454,6 +2454,15 @@ describe("post-checkout フックが worktree の中でコミットしたとき"
     expect(await git(repo, ["branch", "--list", "kantoku/run-hook/a"])).toBe("");
   });
 
+  test("フックが、初期化していない submodule の場所にファイルを書いていたら、消さない", async () => {
+    const link = `160000,${await git(repo, ["rev-parse", "HEAD"])},sub`;
+    await git(repo, ["update-index", "--add", "--cacheinfo", link]);
+    await git(repo, ["commit", "-q", "-m", "link"]);
+    await hook("echo work > sub/work");
+    expect(await unrecorded()).toContain("を残しました");
+    expect(existsSync(path.join(worktreePath(repo, "run-hook", "a"), "sub", "work"))).toBe(true);
+  });
+
   test("フックが rebase の途中で止めていたら、退避した変更を消さない", async () => {
     await writeFile(path.join(repo, "tracked.txt"), "one\n");
     await git(repo, ["add", "tracked.txt"]);
