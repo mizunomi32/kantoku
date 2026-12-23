@@ -6,7 +6,7 @@ import path from "node:path";
 import { loadConfig, Store, VERSION } from "@kantoku/core";
 import { beforeEach, describe, expect, test } from "vitest";
 import { TEMPLATE } from "../src/cli.ts";
-import { cli, cliWith, deadPid, git, initRepo, tempDir } from "./helpers.ts";
+import { cli, cliWith, deadPid, git, initRepo, startCli, tempDir } from "./helpers.ts";
 
 let repo: string;
 beforeEach(async () => {
@@ -53,6 +53,8 @@ describe("ヘルプと引数", () => {
   test("--help と --version", async () => {
     expect(await cli(repo, "--help")).toMatchObject({ code: 0 });
     expect((await cli(repo, "--help")).stdout).toContain("kantoku run <file>");
+    expect((await cli(repo, "--help")).stdout).toContain("kantoku status --watch [runId]");
+    expect((await cli(repo, "--help")).stdout).toContain("kantoku logs <taskId>");
     expect(await cli(repo, "-v")).toEqual({ code: 0, stdout: `${VERSION}\n`, stderr: "" });
   });
 
@@ -112,7 +114,7 @@ describe("run", () => {
     expect(res.code).toBe(0);
     expect(res.stderr).toMatch(/\[alpha\] 試行 1 を開始（command）/);
     expect(res.stderr).toMatch(/\[beta\] 成功（1 files \+1 -0）/);
-    expect(res.stdout).toMatch(/alpha\s+command\s+成功\s+1\s+1 files \+1 -0/);
+    expect(res.stdout).toMatch(/alpha\s+command\s+成功\s+1\s+\d+秒\s+1 files \+1 -0/);
     expect(res.stdout).toContain("git merge --no-ff kantoku/");
 
     const runId = /実行 (\S+)（完了）/.exec(res.stdout)?.[1] as string;
@@ -414,6 +416,36 @@ tasks:
     expect(res.code).toBe(2);
     expect(res.stdout).toMatch(/idle\s+command\s+変更なし/);
   });
+
+  test.each([
+    ["SIGINT", true],
+    ["SIGTERM", false],
+  ])(
+    "%s で中断されたら実行を止める。止めていることを伝えるのは Ctrl-C のときだけ",
+    async (reason, announced) => {
+      await writeTasks(`
+agents:
+  command:
+    run: sleep 30
+tasks:
+  - id: slow
+    agent: command
+    prompt: 待って
+`);
+      const controller = new AbortController();
+      const res = await startCli(repo, ["run", "kantoku.yaml"], {
+        signal: controller.signal,
+        stderr: (s) => {
+          if (s.includes("[slow] 試行 1 を開始")) controller.abort(reason);
+        },
+      }).done;
+      expect(res.code).toBe(2);
+      expect(res.stdout).toMatch(/slow\s+command\s+中断/);
+      expect(
+        res.stderr.includes("中断します。実行中のエージェントを止めています…（もう一度 Ctrl-C で強制終了）"),
+      ).toBe(announced);
+    },
+  );
 
   test("タスクファイルの誤りは終了コード 1 で理由を表示する", async () => {
     await writeTasks("tasks:\n  - id: a\n    prompt: A\n    verfy: npm test\n");
