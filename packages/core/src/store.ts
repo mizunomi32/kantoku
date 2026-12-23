@@ -864,9 +864,13 @@ export class Store {
   }
 
   /** running と記録されている実行の、動かしているプロセスの記録 */
-  runningRuns(): Pick<RunRecord, "id" | "pid" | "executor">[] {
+  runningRuns(): Pick<RunRecord, "id" | "startedAt" | "pid" | "executor">[] {
     const rows = this.db.prepare("SELECT * FROM runs WHERE status = 'running' ORDER BY started_at").all();
-    return (rows as Row[]).map((r) => ({ id: str(r.id) as string, ...executorOf(r) }));
+    return (rows as Row[]).map((r) => ({
+      id: str(r.id) as string,
+      startedAt: str(r.started_at) as string,
+      ...executorOf(r),
+    }));
   }
 
   /** 実行の一覧を新しい順に返す */

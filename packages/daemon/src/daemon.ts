@@ -41,14 +41,14 @@ export interface DaemonOptions {
 
 /**
  * daemon は止めたが、記録を閉じられなかった実行がある (DB がロックされたまま、ディスクの不足など)。
- * プロセスは止め終えていて、残ったのは「実行中」の記録だけ。次に起動した daemon が閉じるか、kantoku close で閉じる
+ * プロセスは止め終えていて、残ったのは「実行中」の記録だけ。次に起動した daemon が閉じる (もう動いていないと確かめられれば) か、kantoku close で閉じる
  */
 export class RunsNotClosedError extends Error {
   readonly runIds: readonly string[];
   constructor(runIds: readonly string[]) {
     super(
       `次の実行の記録を閉じられませんでした（「実行中」のまま残っています）: ${runIds.join(", ")}\n` +
-        "  次に daemon を起動すると片付けます。daemon を使わないときは、kantoku close <runId> で閉じてください",
+        "  次に起動した daemon が、もう動いていないと確かめられれば片付けます。残ったときは、kantoku close <runId> で閉じてください",
     );
     this.name = "RunsNotClosedError";
     this.runIds = runIds;

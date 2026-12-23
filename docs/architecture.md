@@ -341,7 +341,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
     - 閉じるのは、登録した時刻・pid・動かし始められていたかが同じ記録だけ。同じ ID で登録し直された実行や、`claimRun` に失敗したあとでほかの呼び出しが動かし始めた実行は閉じず、閉じ直しもやめる
     - 閉じるまでは、この daemon の実行として扱う（`manages` が true）。`run.finished` は閉じたときに 1 度だけ送る。ほかが先に閉じていれば（`kantoku close`）、その状態で送る
     - 動かし始めていた実行には `recoveredAt` を入れ、終わっていない試行には、止め終えたかの記録がないこと（`unstopped`）を残す
-    - `shutdown` は最後に 1 度だけ閉じてみる。閉じられなくても終わり、残った実行は `unclosed()` で分かる。daemon の `stop()` は、ほかをすべて止めてから `RunsNotClosedError` で伝える
+    - `shutdown` は最後に 1 度だけ閉じてみる。閉じられなくても終わり、残った実行は `unclosed()` で分かる。daemon の `stop()` は、ほかをすべて止めてから `RunsNotClosedError` で伝える。`start --foreground` はこれを表示して終了コード 1 で終わる。`kantoku daemon stop` は、止めたあとに記録を読み、その daemon が動かしていて `running` のままの実行（強制終了で残ったものを含む）を標準エラー出力で知らせる。終了コードは 0 のまま（daemon は止まっていて、残った記録を片付けるのは次の起動なので、`stop && start` を止めない）
   - イベントの通知（`onEvent`）が失敗しても実行は止めず、その実行のエラーとして `onError` に渡す
 - **EventHub**
   - 全実行のイベントに daemon 内の連番 `seq` を振り、直近 1000 件を残す

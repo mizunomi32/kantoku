@@ -6,7 +6,7 @@ import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { ensureExcluded, kantokuDir, type RunSummary } from "@kantoku/core";
+import { ensureExcluded, kantokuDir, type RunSummary, Store } from "@kantoku/core";
 import {
   clearDaemonFile,
   DaemonAlreadyRunningError,
@@ -30,6 +30,7 @@ import {
 import { isLoopbackHost } from "./client.ts";
 import { type DaemonGet, DaemonResponseError, daemonGet } from "./daemon-http.ts";
 import { formatRunList } from "./format.ts";
+import { sanitizeLine } from "./sanitize.ts";
 
 /** daemon のコマンドが使う入出力。cli.ts の Io のうち、ここで使う部分 */
 export interface DaemonIo {
@@ -1253,6 +1254,36 @@ export function daemonStop(repo: string, io: DaemonIo): Promise<number> {
   return guarded(io, () => stop(repo, io));
 }
 
+/** 止めた daemon が動かしていて、記録が「実行中」のまま残った実行の知らせ。なければ undefined */
+async function openRuns(repo: string, info: DaemonInfo): Promise<string | undefined> {
+  const file = path.join(kantokuDir(repo), "kantoku.db");
+  let store: Store | undefined;
+  try {
+    // 記録がなければ、作らない
+    if (!(await lstat(file).catch(() => undefined))) return undefined;
+    store = new Store(file);
+    const ids = store
+      .runningRuns()
+      .filter(({ pid, startedAt, executor = {} }) => {
+        if (pid !== info.pid || (executor.pidNs ?? info.pidNs) !== info.pidNs) return false;
+        // 開始時刻がなければ、この daemon の起動よりあとに登録されたもの
+        return executor.startTime !== undefined && info.startTime !== undefined
+          ? executor.startTime === info.startTime
+          : Date.parse(startedAt) >= Date.parse(info.startedAt);
+      })
+      .map((run) => sanitizeLine(run.id));
+    if (!ids.length) return undefined;
+    return (
+      `警告: 次の実行の記録を閉じられず、「実行中」のまま残っています: ${ids.join(", ")}\n` +
+      "  次に起動した daemon が、もう動いていないと確かめられれば片付けます。残ったときは、kantoku close <runId> で閉じてください\n"
+    );
+  } catch (e) {
+    return `警告: 「実行中」のまま残った実行がないかを、確かめられませんでした: ${sanitizeLine(e instanceof Error ? e.message : String(e))}\n`;
+  } finally {
+    store?.close();
+  }
+}
+
 async function stop(repo: string, io: DaemonIo): Promise<number> {
   const kill = killOf(io);
   const verifyDeadline = Date.now() + (io.daemon?.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS);
@@ -1371,11 +1402,15 @@ async function stop(repo: string, io: DaemonIo): Promise<number> {
   // 強制終了されたときなど、daemon が自分で消せなかった分を片付ける
   // (ほかがロックを持っているなら、もう次の daemon が起動していて、そちらが置き換える)
   const { left } = await removeInfo(repo, info);
+  const open = await openRuns(repo, info);
   if (left) {
     io.stderr(`エラー: daemon は止めました (pid ${info.pid}) が、${leftNote(left)}`);
+    if (open) io.stderr(open);
     return 1;
   }
   io.stdout(`daemon を止めました (pid ${info.pid})\n`);
+  // daemon は止まったので、終了コードは 0 のまま (残った記録を片付けるのは次の起動なので、stop && start を止めない)
+  if (open) io.stderr(open);
   return 0;
 }
 

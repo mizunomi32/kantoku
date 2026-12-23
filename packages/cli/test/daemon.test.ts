@@ -331,6 +331,40 @@ describe("daemon start / status / stop", () => {
     expect(await daemonCli(["stop"])).toMatchObject({ code: 0, stdout: "daemon は動いていません\n" });
   });
 
+  test("stop は、記録を閉じられなかった実行を伝える。ほかのプロセスの実行は含めない", async () => {
+    expect((await daemonCli(["start"])).code).toBe(0);
+    const info = (await readDaemonFile(repo)) as DaemonInfo;
+    const store = Store.forRepo(repo);
+    try {
+      const base = {
+        repo,
+        baseRef: "HEAD",
+        baseCommit: "0".repeat(40),
+        taskFile: "",
+        concurrency: 1,
+        tasks: [],
+      };
+      const run = { ...base, status: "running" as const, pid: info.pid };
+      const { startTime, pidNs } = info;
+      const executor = { ...(startTime ? { startTime } : {}), ...(pidNs ? { pidNs } : {}) };
+      const later = new Date(Date.parse(info.startedAt) + 1).toISOString();
+      const earlier = new Date(Date.parse(info.startedAt) - 1).toISOString();
+      store.createRun({ ...run, id: "run-left", startedAt: later, executor });
+      // 値の記録がない (前の版か、/proc のない環境の) 実行は、登録した時刻で見分ける
+      store.createRun({ ...run, id: "run-plain", startedAt: later });
+      store.createRun({ ...run, id: "run-before", startedAt: earlier });
+      store.createRun({ ...run, id: "run-other", startedAt: later, pid: process.pid });
+      store.createRun({ ...run, id: "run-reused", startedAt: earlier, executor: { startTime: "1" } });
+    } finally {
+      store.close();
+    }
+    const res = await daemonCli(["stop"]);
+    // daemon は止まったので、成功
+    expect(res).toMatchObject({ code: 0, stdout: `daemon を止めました (pid ${info.pid})\n` });
+    expect(res.stderr).toContain("「実行中」のまま残っています: run-left, run-plain\n");
+    expect(res.stderr).toContain("kantoku close <runId>");
+  });
+
   test("status は実行中の実行だけを表示する", async () => {
     expect((await daemonCli(["start"])).code).toBe(0);
     const store = Store.forRepo(repo);
