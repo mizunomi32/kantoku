@@ -2,7 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./app.tsx";
 import { createAppRouter } from "./router.tsx";
-import { watchTokenInUrl } from "./session.ts";
+import { watchTokenInUrl } from "./token-url.ts";
 import "./styles.css";
 
 // ルーターが URL を読むより先に、トークンを取り除く

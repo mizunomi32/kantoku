@@ -1,11 +1,19 @@
+import { sanitizeLine } from "@kantoku/shared";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useRef } from "react";
 import { healthQuery } from "../api/client.ts";
+import { session } from "../session.ts";
+import { ApiText } from "./api-text.tsx";
 
 /** すべての画面に共通の枠。どのリポジトリの daemon を見ているかを、いつも出しておく */
 export function Frame({ children }: { children: ReactNode }) {
   const { data: health } = useQuery(healthQuery);
+  const main = useRef<HTMLElement>(null);
+  // 入力欄が消えて、フォーカスが行き場をなくすので、本文に移す
+  useEffect(() => {
+    if (session.state.typed) main.current?.focus();
+  }, []);
   return (
     <>
       <a className="skip" href="#main">
@@ -16,13 +24,13 @@ export function Frame({ children }: { children: ReactNode }) {
           kantoku
         </Link>
         {health && (
-          <span className="header-repo" title={health.repo}>
-            {health.repo.split("/").filter(Boolean).at(-1) ?? health.repo}
+          <span className="header-repo" title={sanitizeLine(health.repo)}>
+            <ApiText>{health.repo.split("/").filter(Boolean).at(-1) ?? health.repo}</ApiText>
           </span>
         )}
         {health?.scope === "read" && <span className="header-scope">参照のみ</span>}
       </header>
-      <main id="main" tabIndex={-1}>
+      <main id="main" ref={main} tabIndex={-1}>
         {children}
       </main>
     </>

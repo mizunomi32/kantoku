@@ -12,7 +12,7 @@ export function TokenForm({ rejected }: { rejected: boolean }) {
     e.preventDefault();
     const token = parseToken(input.current?.value ?? "");
     if (token) {
-      session.accept(token);
+      session.accept(token, true);
     } else {
       setInvalid(true);
       input.current?.focus();

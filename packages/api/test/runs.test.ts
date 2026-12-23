@@ -1,8 +1,21 @@
-import { type OrchestratorEvent, type RunConfig, Store, type Submission } from "@kantoku/core";
+import {
+  type OrchestratorEvent,
+  RerunError,
+  type RerunErrorCode,
+  type RunConfig,
+  Store,
+  type Submission,
+} from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EventHub } from "../../daemon/src/events.ts";
 import { createApp } from "../src/app.ts";
-import { MAX_PENDING_EVENTS, MAX_SUBMIT_BYTES, type RunControl, submissionDigest } from "../src/runs.ts";
+import {
+  MAX_PENDING_EVENTS,
+  MAX_SUBMIT_BYTES,
+  type RunControl,
+  rerunDigest,
+  submissionDigest,
+} from "../src/runs.ts";
 import { sseReader } from "./helpers.ts";
 
 const TOKEN = "test-token_0123456789";
@@ -16,6 +29,7 @@ let store: Store;
 let hub: EventHub;
 let submitted: { config: RunConfig; taskFile: string; submission?: Submission }[];
 let runs: RunControl;
+let reruns: { runId: string; tasks?: string[]; submission?: Submission }[];
 const active = new Set<string>();
 
 function addRun(id: string, status: "running" | "completed" = "running") {
@@ -37,11 +51,16 @@ beforeEach(() => {
   store = new Store(":memory:");
   hub = new EventHub(5);
   submitted = [];
+  reruns = [];
   active.clear();
   runs = {
     submit: async (config, opts) => {
       submitted.push({ config, ...opts });
       return { runId: "run-new" };
+    },
+    rerun: async (runId, opts) => {
+      reruns.push({ runId, ...opts });
+      return { runId: "run-again" };
     },
     cancel: (runId) => active.delete(runId),
     manages: (runId) => active.has(runId),
@@ -194,6 +213,72 @@ describe("POST /api/runs", () => {
     expect(res.status).toBe(500);
     expect(JSON.stringify(await res.json())).not.toContain("secret");
     expect(logError).toHaveBeenCalledOnce();
+  });
+});
+
+describe("POST /api/runs/:runId/rerun", () => {
+  const KEY = "0123456789abcdef";
+  const rerun = (body?: unknown, headers: Record<string, string> = {}) =>
+    app().request("/api/runs/run-1/rerun", {
+      method: "POST",
+      headers: { ...json, ...headers },
+      ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
+    });
+
+  test("本文を省くか tasks がなければ全部、あればそのタスクを頼み、202 と新しい実行 ID を返す", async () => {
+    for (const res of [await rerun(), await rerun({}), await rerun({ tasks: ["a"] })]) {
+      expect(res.status).toBe(202);
+      expect(await res.json()).toEqual({ runId: "run-again" });
+    }
+    expect(reruns).toEqual([{ runId: "run-1" }, { runId: "run-1" }, { runId: "run-1", tasks: ["a"] }]);
+  });
+
+  test.each([
+    ["空の tasks", { tasks: [] }],
+    ["null の tasks", { tasks: null }],
+    ["書き間違えたキー", { task: ["a"] }],
+    ["文字列でない ID", { tasks: [1] }],
+    ["配列の本文", []],
+    ["JSON でない本文", "{"],
+  ])("%s は 400 で、何も動かさない", async (_, body) => {
+    const res = await rerun(body);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: "invalid_request" } });
+    expect(reruns).toEqual([]);
+  });
+
+  test("Idempotency-Key を、内容のハッシュと一緒に渡す。形が正しくなければ 400", async () => {
+    await rerun({ tasks: ["a"] }, { "Idempotency-Key": KEY });
+    expect(reruns[0]?.submission).toEqual({ key: KEY, digest: rerunDigest("run-1", { tasks: ["a"] }) });
+    for (const key of ["", "short"]) {
+      expect((await rerun({}, { "Idempotency-Key": key })).status).toBe(400);
+    }
+    expect(reruns).toHaveLength(1);
+  });
+
+  test("内容のハッシュは、元の実行とタスクで変わり、ID の順と重なりでは変わらない", () => {
+    const digests = [
+      rerunDigest("run-1", {}),
+      rerunDigest("run-2", {}),
+      rerunDigest("run-1", { tasks: ["a"] }),
+      rerunDigest("run-1", { tasks: ["a", "b"] }),
+      submissionDigest({ config: "rerun", taskFile: "run-1" }),
+    ];
+    expect(new Set(digests).size).toBe(digests.length);
+    expect(rerunDigest("run-1", { tasks: ["b", "a", "b"] })).toBe(digests[3]);
+  });
+
+  test.each<[RerunErrorCode, number]>([
+    ["run_not_found", 404],
+    ["run_not_finished", 409],
+    ["rerun_unavailable", 409],
+    ["unknown_task", 400],
+    ["base_not_found", 409],
+  ])("できない理由 %s は %i で、code と文をそのまま返す", async (code, status) => {
+    runs.rerun = () => Promise.reject(new RerunError(code, "理由"));
+    const res = await rerun();
+    expect(res.status).toBe(status);
+    expect(await res.json()).toEqual({ error: { code, message: "理由" } });
   });
 });
 
