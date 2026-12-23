@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { Store } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { type Daemon, startDaemon, stopOnSignals } from "../src/daemon.ts";
+import { type Daemon, RunsNotClosedError, startDaemon, stopOnSignals } from "../src/daemon.ts";
 import {
   DaemonAlreadyRunningError,
   daemonFilePath,
@@ -423,4 +423,79 @@ describe("startDaemon", () => {
   test("maxAgents は 1 以上の整数", async () => {
     await expect(start({ maxAgents: 0 })).rejects.toThrow(RangeError);
   });
+});
+
+describe("実行中のまま残る記録", () => {
+  const breakRuns = (store: Store) =>
+    store.db.exec(`CREATE TRIGGER no_close BEFORE UPDATE OF status ON runs
+                   BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+
+  test("閉じられなかった実行の取り消しとイベントを 409 にせず、stop はその実行を伝える。次の daemon が片付ける", async () => {
+    const d = await start();
+    breakRuns(d.store);
+    const { runId } = await d.manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" });
+    await d.manager.wait(runId);
+
+    const headers = { authorization: `Bearer ${d.info.token}` };
+    const cancel = await fetch(`${d.url}/api/runs/${runId}/cancel`, { method: "POST", headers });
+    expect(cancel.status).toBe(202);
+    const controller = new AbortController();
+    const stream = await fetch(`${d.url}/api/events?runId=${runId}`, { headers, signal: controller.signal });
+    expect(stream.status).toBe(200);
+    controller.abort();
+
+    await expect(d.stop()).rejects.toThrow(runId);
+    await expect(d.stop()).rejects.toBeInstanceOf(RunsNotClosedError);
+    // 伝えるのは、ほかをすべて止めたあと
+    expect(await readDaemonFile(repo)).toBeUndefined();
+    await expect(fetch(`${d.url}/api/health`)).rejects.toThrow();
+
+    const store = Store.forRepo(repo);
+    store.db.exec("DROP TRIGGER no_close");
+    // このテストでは、止めた daemon のプロセスがまだ動いているので、終わったものにする
+    store.db.prepare("UPDATE runs SET pid = ? WHERE id = ?").run(deadPid(), runId);
+    store.close();
+    const next = await start();
+    expect(next.store.getRun(runId)?.status).toBe("interrupted");
+  });
+
+  test.skipIf(process.platform !== "linux")(
+    "動かす実行に、プロセスを見分ける値と、持っている daemon.lock を記録する",
+    async () => {
+      const d = await start();
+      const { runId } = await d.manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" });
+      await d.manager.wait(runId);
+      const { dev, ino } = await stat(path.join(repo, ".kantoku", "daemon.lock"), { bigint: true });
+      const { startTime, pidNs, bootId } = ownIdentity();
+      expect(d.store.getRun(runId)?.executor).toMatchObject({
+        startTime,
+        pidNs,
+        bootId,
+        daemonLock: `${dev}:${ino}`,
+      });
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "起動すると、再起動したコンテナの前の daemon (PID 1) の実行を片付ける。別のコンテナの実行は残して知らせる",
+    async () => {
+      const first = await start();
+      await first.stop();
+      const { dev, ino } = await stat(path.join(repo, ".kantoku", "daemon.lock"), { bigint: true });
+      seedOrphan("before", 1);
+      seedOrphan("elsewhere", 1);
+      const store = Store.forRepo(repo);
+      const mark = store.db.prepare(
+        "UPDATE runs SET pid_start_time = '1', pid_ns = 'pid:[2]', boot_id = ?, daemon_lock = ? WHERE id = ?",
+      );
+      mark.run(ownIdentity().bootId ?? null, `${dev}:${ino}`, "before");
+      mark.run(ownIdentity().bootId ?? null, `${dev}:0`, "elsewhere");
+      store.close();
+      const d = await start();
+      expect(d.store.getRun("before")?.status).toBe("interrupted");
+      expect(d.store.getRun("elsewhere")?.status).toBe("running");
+      const notice = logs.find((m) => m.includes("確かめられない実行が残っています: elsewhere\n"));
+      expect(notice).toContain("kantoku close");
+    },
+  );
 });

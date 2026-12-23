@@ -1,7 +1,7 @@
 import type { Dirent } from "node:fs";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { GitError, git, type RetryBudget, readingWorktrees } from "./git.ts";
+import { branchHasMark, GitError, git, type RetryBudget, readingWorktrees, removeWorktree } from "./git.ts";
 import { worktreePath } from "./orchestrator.ts";
 
 /** `git worktree list` の 1 件 */
@@ -96,7 +96,7 @@ export type WorktreeState =
   | { kind: "missing" | "normal"; dir: string; path: string; admin: string }
   | { kind: "broken"; dir: string; path: string; admin: string; reason: string }
   | { kind: "unregistered"; dir: string }
-  | { kind: "locked"; reason: string }
+  | { kind: "locked"; reason: string; admin?: string }
   | { kind: "foreign"; reason: string };
 
 const codeOf = (e: unknown) => (e as NodeJS.ErrnoException | null)?.code;
@@ -329,8 +329,11 @@ export async function inspectWorktree(regs: Registrations, w: RecordedWorktree):
   }
 
   const own = regs.linked.filter((r) => r.at === dir);
-  const locked = own.find((r) => r.locked !== undefined)?.locked;
-  if (locked !== undefined) return { kind: "locked", reason: locked };
+  const locked = own.find((r) => r.locked !== undefined);
+  if (locked?.locked !== undefined) {
+    const { admin } = locked;
+    return { kind: "locked", reason: locked.locked, ...(admin !== undefined ? { admin } : {}) };
+  }
   if (own.length > 1) return { kind: "foreign", reason: "同じ場所の登録が、2 つ以上あります" };
   const entry = own[0];
   if (entry && entry.admin === undefined) return { kind: "foreign", reason: "worktree の登録を読めません" };
@@ -353,6 +356,121 @@ export async function inspectWorktree(regs: Registrations, w: RecordedWorktree):
     return { kind: "unregistered", dir };
   }
   return link.kind === "ok" ? { kind: "normal", ...mine } : { kind: "broken", ...mine, reason: link.reason };
+}
+
+/**
+ * created を記録する前に落ちたタスクの、残ったブランチと worktree が、kantoku の作ったものか。何も変えない。
+ * 確かめられないものは、すべて false にする (作っている間に、ほかの人が同じ名前のものを作ったのかもしれない)。
+ *
+ * - ブランチ: 作り始める前に記録した乱数の印が、reflog にある。kantoku は「同じ名前のブランチがないこと」を条件に、
+ *   印を付けて作るので、印があるのは kantoku の作ったものだけ
+ * - worktree: この実行の場所に登録があり、そのブランチをチェックアウトしている。kantoku の作ったブランチの worktree は、
+ *   kantoku が git worktree add で作ったものと言える (Git は、空でない既存のディレクトリには作らない)
+ * - 登録のないディレクトリは、ほかの人が置いたものかもしれないので false
+ * - 何もなければ true (ブランチだけが残った)
+ */
+export async function madeByKantoku(
+  regs: Registrations,
+  w: RecordedWorktree,
+  branch: string,
+  mark: string,
+): Promise<boolean> {
+  try {
+    const state = await inspectWorktree(regs, w);
+    if (state.kind === "foreign" || state.kind === "unregistered") return false;
+    if (!(await branchHasMark(regs.repo, branch, mark))) return false;
+    if (state.kind === "absent") return true;
+    if (state.admin === undefined) return false;
+    const head = await git(regs.repo, [`--git-dir=${state.admin}`, "symbolic-ref", "--quiet", "HEAD"]);
+    return head === `refs/heads/${branch}`;
+  } catch {
+    return false;
+  }
+}
+
+/** 作ったばかりのブランチと worktree。commit は、ブランチを作ったコミット */
+export interface NewWorktree {
+  repo: string;
+  worktree: string;
+  branch: string;
+  mark: string;
+  commit: string;
+  /** 作る前から、その場所にほかの人のものがあった (placeTaken)。Git はそこに worktree を作らない */
+  taken: boolean;
+}
+
+/** 何もないか、空のディレクトリか (Git は、空のディレクトリには worktree を作る) */
+async function vacant(p: string): Promise<boolean> {
+  if (!(await pathPresent(p))) return true;
+  return readdir(p).then(
+    (names) => names.length === 0,
+    () => false,
+  );
+}
+
+const registeredAt = async (repo: string, at: string | undefined) =>
+  (await readAdmins(await adminRoot(repo))).filter((r) => r.at === at);
+
+/** worktree を作る場所に、すでに何かがあるか、登録があるか。確かめられなければ false (作れなかったときに、残ったものを広く疑う側) */
+export async function placeTaken(repo: string, worktree: string): Promise<boolean> {
+  try {
+    return !(await vacant(worktree)) || (await registeredAt(repo, await locate(worktree))).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 作ったばかりのブランチを消す。残したら false。
+ * post-checkout フックがコミットしていることがあるので、作ったときのコミットを指しているときだけ消す (確認と削除は Git が 1 度に行う)。
+ * worktree が残っているか、ほかの worktree が使っていれば、HEAD を切り離してコミットした作業があるかもしれないので残す。
+ * 作る前からあったもの (taken) は、kantoku の worktree ではないので、残っていてもブランチは消してよい
+ */
+export async function discardNewBranch(w: NewWorktree): Promise<boolean> {
+  const { repo, worktree, branch, mark, commit, taken } = w;
+  try {
+    // 印のないブランチは、衝突した既存のもの。kantoku の残したものはない
+    if (!(await branchHasMark(repo, branch, mark))) return true;
+    const ref = `refs/heads/${branch}`;
+    if (!taken) {
+      const at = await locate(worktree);
+      const { main, linked } = await readRegistrations(repo);
+      if (at === undefined || [...main, ...linked].some((r) => r.at === at || !r.certain)) return false;
+      if (!(await vacant(worktree))) return false;
+    }
+    if ((await listWorktrees(repo)).some((r) => r.branch === ref)) return false;
+    await git(repo, ["update-ref", "-d", ref, commit]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 作ったばかりの worktree を消す。フックがコミットしたか、変更や途中の操作 (rebase など) を残していれば、消さずに false。
+ * フックがもう消していれば true
+ */
+export async function discardNewWorktree(w: NewWorktree): Promise<boolean> {
+  const { repo, worktree, commit } = w;
+  try {
+    const at = await locate(worktree);
+    if (at === undefined) return false;
+    const [own, ...others] = await registeredAt(repo, at);
+    const present = await pathPresent(at);
+    if (!own) return !present;
+    const { admin } = own;
+    if (others.length || admin === undefined) return false;
+    const check = async () => {
+      if ((await git(repo, [`--git-dir=${admin}`, "rev-parse", "HEAD"])) !== commit) throw new Error("HEAD");
+      const state = { kind: present ? "normal" : "missing", dir: at, path: own.path, admin } as const;
+      const lost = await lostWithRegistration(repo, state);
+      if (lost) throw new Error(lost.kind);
+    };
+    await removeWorktree(repo, own.path, { check });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** worktree を消すと失う作業。登録 (admin) を消すだけでも失う */

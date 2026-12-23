@@ -1,12 +1,22 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, constants, openSync, readFileSync, readlinkSync, readSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  readSync,
+  writeFileSync,
+} from "node:fs";
 import {
   access,
   appendFile,
   chmod,
   mkdir,
   open,
+  readdir,
   readFile,
   rm,
   stat,
@@ -20,9 +30,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { processAlive, Store, VERSION } from "@kantoku/core";
+import { MIGRATIONS, processAlive, Store, VERSION } from "@kantoku/core";
 import {
   acquireDaemonLock,
+  DaemonAlreadyRunningError,
   type DaemonInfo,
   type DaemonLock,
   DEFAULT_HOST,
@@ -32,6 +43,7 @@ import {
   parseStartTime,
   readDaemonFile,
   type Sight,
+  startDaemon,
   tryDaemonLock,
   writeDaemonFile,
 } from "@kantoku/daemon";
@@ -328,6 +340,124 @@ describe("daemon start / status / stop", () => {
     expect(await exists(daemonFilePath(repo))).toBe(false);
     expect(await daemonCli(["status"])).toMatchObject({ code: 1, stdout: "daemon は動いていません\n" });
     expect(await daemonCli(["stop"])).toMatchObject({ code: 0, stdout: "daemon は動いていません\n" });
+  });
+
+  test("stop は、記録を閉じられなかった実行を伝える。ほかのプロセスの実行は含めない", async () => {
+    expect((await daemonCli(["start"])).code).toBe(0);
+    const info = (await readDaemonFile(repo)) as DaemonInfo;
+    const store = Store.forRepo(repo);
+    try {
+      const base = {
+        repo,
+        baseRef: "HEAD",
+        baseCommit: "0".repeat(40),
+        taskFile: "",
+        concurrency: 1,
+        tasks: [],
+      };
+      const run = { ...base, status: "running" as const, pid: info.pid };
+      const { startTime, pidNs } = info;
+      const executor = { ...(startTime ? { startTime } : {}), ...(pidNs ? { pidNs } : {}) };
+      const later = new Date(Date.parse(info.startedAt) + 1).toISOString();
+      const earlier = new Date(Date.parse(info.startedAt) - 1).toISOString();
+      store.createRun({ ...run, id: "run-left", startedAt: later, executor });
+      // 値の記録がない (前の版か、/proc のない環境の) 実行は、登録した時刻で見分ける
+      store.createRun({ ...run, id: "run-plain", startedAt: later });
+      store.createRun({ ...run, id: "run-before", startedAt: earlier });
+      store.createRun({ ...run, id: "run-other", startedAt: later, pid: process.pid });
+      store.createRun({ ...run, id: "run-reused", startedAt: earlier, executor: { startTime: "1" } });
+    } finally {
+      store.close();
+    }
+    const res = await daemonCli(["stop"]);
+    // daemon は止まったので、成功
+    expect(res).toMatchObject({ code: 0, stdout: `daemon を止めました (pid ${info.pid})\n` });
+    expect(res.stderr).toContain("「実行中」のまま残っています: run-left, run-plain\n");
+    expect(res.stderr).toContain("kantoku close <runId>");
+  });
+
+  describe("stop は、記録を読むだけで、作りも移行もしない", () => {
+    const file = () => path.join(repo, ".kantoku", "kantoku.db");
+    const files = async () => (await readdir(path.dirname(file()))).filter((f) => f.startsWith("kantoku.db"));
+    /** daemon を起動し、記録を put の置いたものに替えてから止める */
+    async function stopWith(put: (info: DaemonInfo) => unknown) {
+      expect((await daemonCli(["start"])).code).toBe(0);
+      const info = (await readDaemonFile(repo)) as DaemonInfo;
+      for (const f of await files()) await rm(path.join(path.dirname(file()), f));
+      await put(info);
+      const res = await daemonCli(["stop"]);
+      expect(res).toMatchObject({ code: 0, stdout: `daemon を止めました (pid ${info.pid})\n` });
+      return res.stderr;
+    }
+    /** 前の版の DB。その daemon の、実行中の実行が 1 つある */
+    function old(version: number, info: DaemonInfo, at = file()): DatabaseSync {
+      const db = new DatabaseSync(at);
+      db.exec("PRAGMA journal_mode = WAL");
+      for (const sql of MIGRATIONS.slice(0, version)) db.exec(sql);
+      db.exec(`PRAGMA user_version = ${version}`);
+      db.prepare(
+        "INSERT INTO runs(id, repo, base_ref, base_commit, task_file, concurrency, status, started_at) VALUES ('run-old', ?, 'HEAD', '0', '', 1, 'running', ?)",
+      ).run(repo, new Date(Date.parse(info.startedAt) + 1).toISOString());
+      if (version > 1) db.prepare("UPDATE runs SET pid = ?").run(info.pid);
+      return db;
+    }
+    const versionOf = () => {
+      const db = new DatabaseSync(file());
+      try {
+        return db.prepare("PRAGMA user_version").get()?.user_version;
+      } finally {
+        db.close();
+      }
+    };
+
+    test("リンク先のないリンクなら、リンク先を作らない", async () => {
+      const target = path.join(repo, "elsewhere.db");
+      expect(await stopWith(() => symlink(target, file()))).toBe("");
+      expect(await exists(target)).toBe(false);
+    });
+
+    test("空のファイルは、空のまま残す", async () => {
+      expect(await stopWith(() => writeFile(file(), ""))).toBe("");
+      expect(await readFile(file(), "utf8")).toBe("");
+      expect(await files()).toEqual(["kantoku.db"]);
+    });
+
+    test("前の版の DB は、移行せずに読む", async () => {
+      const stderr = await stopWith((info) => old(MIGRATIONS.length - 2, info).close());
+      expect(stderr).toContain("「実行中」のまま残っています: run-old\n");
+      expect(await files()).toEqual(["kantoku.db"]);
+      expect(versionOf()).toBe(MIGRATIONS.length - 2);
+    });
+
+    test("pid の記録がない版の DB なら、確かめられないと伝える", async () => {
+      expect(await stopWith((info) => old(1, info).close())).toContain(
+        "確かめられませんでした: 記録が古い形式",
+      );
+      expect(versionOf()).toBe(1);
+    });
+
+    test("まだ DB のファイルに移っていない WAL の内容も読む", async () => {
+      let open: DatabaseSync | undefined;
+      try {
+        const stderr = await stopWith(async (info) => {
+          // 止まる daemon は、消した DB の -wal を名前で消すことがあるので、別の場所に置く
+          const at = path.join(repo, "real.db");
+          open = old(MIGRATIONS.length - 2, info, at);
+          expect(existsSync(`${at}-wal`)).toBe(true);
+          await symlink(at, file());
+        });
+        expect(stderr).toContain("「実行中」のまま残っています: run-old\n");
+      } finally {
+        open?.close();
+      }
+      expect(versionOf()).toBe(MIGRATIONS.length - 2);
+    });
+
+    test("壊れた DB は、確かめられないと伝えて、そのまま残す", async () => {
+      const broken = "これは SQLite の DB ではない\n".repeat(200);
+      expect(await stopWith(() => writeFile(file(), broken))).toContain("確かめられませんでした: ");
+      expect(await readFile(file(), "utf8")).toBe(broken);
+    });
   });
 
   test("status は実行中の実行だけを表示する", async () => {
@@ -2808,12 +2938,31 @@ describe.skipIf(process.platform !== "linux")("pid の名前空間とマシン�
     },
   );
 
-  test("マシンの起動 ID が違えば、何も確かめずに残ったファイルとして片付ける", async () => {
-    // 開始時刻も名前空間も合い、pid のプロセスもある。それでも、再起動の前のプロセスはもうない
+  test("起動 ID が違っても、同じ名前空間に同じ開始時刻のプロセスがいれば、片付けない", async () => {
+    // boot_id を差し替えるコンテナで、/proc をマウントし直したとき。ロックを持たない前の版の daemon かもしれない
+    const daemon = await idle();
+    const info = {
+      ...fakeInfo(daemon.pid, 4321),
+      startTime: startOf(daemon.pid),
+      pidNs: me.pidNs,
+      bootId: "00000000-0000-0000-0000-000000000000",
+    };
+    await putFile(info);
+    const { kill, calls } = recordingKill();
+    for (const command of ["stop", "start"]) {
+      expect((await daemonCli([command], { kill })).code).toBe(1);
+      expect(await readDaemonFile(repo)).toEqual(info);
+    }
+    await expect(startDaemon({ repo, log: () => {} })).rejects.toThrow(DaemonAlreadyRunningError);
+    expect(await readDaemonFile(repo)).toEqual(info);
+    expect(calls).toEqual([]);
+  });
+
+  test("マシンの起動 ID が違い、その pid が別のプロセスなら、応答を確かめずに残ったファイルとして片付ける", async () => {
     const bystander = await idle();
     const stale = {
       ...fakeInfo(bystander.pid, 4321),
-      startTime: startOf(bystander.pid),
+      startTime: "1",
       pidNs: me.pidNs,
       bootId: "00000000-0000-0000-0000-000000000000",
     };
@@ -3018,6 +3167,8 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
     time: State;
     proc: boolean;
     start: Start;
+    /** シグナル 0 で、プロセスがあると分かるか */
+    alive: boolean;
   }
   const theirs = (state: State, name: string) => (state === "noFile" ? undefined : `${name}-a`);
   const ours = (state: State, name: string) =>
@@ -3045,7 +3196,13 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
     });
     const stat = (start: string) => `4242 (node) S ${"0 ".repeat(18)}${start} 0`;
     const procStat = () => (c.start === "absent" ? undefined : stat(c.start === "match" ? "100" : "999"));
-    const got = sight({ stdout: () => {}, stderr: () => {}, daemon: { self: () => self, procStat } }, info);
+    const kill = () => {
+      if (!c.alive) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    };
+    const got = sight(
+      { stdout: () => {}, stderr: () => {}, daemon: { self: () => self, procStat, kill } },
+      info,
+    );
     // 起動 ID と pid の名前空間が、どちらも記録されていて同じ
     expect(got.here).toBe(c.boot === "same" && c.pid === "same");
     return `${got.process}${got.connect ? "" : "!"}`;
@@ -3057,17 +3214,21 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
       for (const net of STATES)
         for (const time of STATES)
           for (const proc of [true, false])
-            for (const start of STARTS) all.push({ boot, pid, net, time, proc, start });
+            for (const start of STARTS)
+              for (const alive of [true, false]) all.push({ boot, pid, net, time, proc, start, alive });
 
   /** 実装とは別に書いた決め方。上から順に当てはめる */
   function expected(c: Case): Seen {
-    if (c.boot === "diff" && c.pid === "same") return "gone!";
     const see = expectedProcess(c);
     // ネットワークの名前空間が違えば、プロセスがどう見えても接続しない
-    return c.net === "diff" ? `${see}!` : see;
+    return c.net === "diff" || see === "gone" ? `${see}!` : see;
   }
   function expectedProcess(c: Case): Sight["process"] {
-    if (c.boot === "diff") return "hidden";
+    if (c.boot === "diff") {
+      if (c.pid !== "same" || !c.proc) return "hidden";
+      if (c.start === "absent") return c.alive ? "hidden" : "gone";
+      return c.start === "mismatch" && c.time !== "diff" ? "gone" : "hidden";
+    }
     // daemon.json に pid の名前空間があるのに、CLI のものと同じと言えない
     if (c.pid === "diff" || c.pid === "noSelf") return "hidden";
     // 応答で確かめられないので、同じ場所のプロセスだと記録から言えなければ、見えないものとして扱う
@@ -3079,7 +3240,7 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
   }
 
   test("どの組み合わせも、決めた表のとおりになる", () => {
-    expect(all).toHaveLength(4 ** 4 * 2 * 4);
+    expect(all).toHaveLength(4 ** 4 * 2 * 4 * 2);
     const wrong = all
       .filter((c) => see(c) !== expected(c))
       .map((c) => ({ ...c, got: see(c), want: expected(c) }));
@@ -3096,8 +3257,11 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
       const here = c.boot === "same" && c.pid === "same";
       // その daemon のプロセスと言える (シグナルを送る) のは、プロセスの見え方に関わる違いが 1 つもなく、/proc を信用でき、開始時刻が同じときだけ
       if (got === "same") expect(!differs && c.proc && c.start === "match", where).toBe(true);
-      // 確かめずに片付けるのは、起動 ID が違い、pid の名前空間が同じと分かっているときだけ
-      if (got === "gone") expect(c.boot === "diff" && c.pid === "same", where).toBe(true);
+      // 応答を確かめずに片付けるのは、起動 ID が違い、pid の名前空間が同じと分かっていて、そのプロセスがないと分かるときだけ
+      if (got === "gone") {
+        const absent = (c.start === "absent" && !c.alive) || (c.start === "mismatch" && c.time !== "diff");
+        expect(c.boot === "diff" && c.pid === "same" && c.proc && absent, where).toBe(true);
+      }
       // pid だけで判断する (前の版のファイルの扱い) のは、開始時刻がなく、起動 ID・pid・ネットワークに違う値がないときだけ
       // (時刻の名前空間は、開始時刻を比べるときにだけ効く)
       if (got === "unknown") {

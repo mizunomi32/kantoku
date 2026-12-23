@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, existsSync } from "node:fs";
+import { cpSync, existsSync, readlinkSync } from "node:fs";
 import {
   appendFile,
   chmod,
@@ -45,6 +45,7 @@ tasks:
   runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
 });
 
+const ownPidNs = () => readlinkSync("/proc/self/ns/pid");
 const relOf = (id: string) => `.kantoku/worktrees/${runId}/${id}`;
 const wt = (id: string, base = repo) => path.join(base, relOf(id));
 const branches = (cwd = repo) =>
@@ -496,6 +497,37 @@ describe("プロセスが残っているかもしれない実行", () => {
       `警告: プロセスが残っていないことを確かめられないまま消します: ${relOf("alpha")}（実行中として記録されたままの実行です。`,
     );
     expect(existsSync(wt("alpha"))).toBe(false);
+  });
+
+  test.skipIf(process.platform !== "linux")(
+    "別のコンテナが動かしていた実行は、同じ番号のグループがここになくても、止まったとはみなさない",
+    async () => {
+      editStore(
+        "UPDATE attempts SET unstopped = 'SIGKILL を送れません', pid = ? WHERE run_id = ? AND task_id = 'alpha'",
+        deadPid(),
+        runId,
+      );
+      editStore("UPDATE runs SET pid_ns = 'pid:[2]' WHERE id = ?", runId);
+      await expectAlphaKept("止められなかったプロセスが残っているかもしれないので残します");
+      // マシンが再起動していれば、残っていない
+      editStore("UPDATE runs SET pid_ns = ?, boot_id = 'before' WHERE id = ?", ownPidNs(), runId);
+      expect(await clean()).toMatchObject({ code: 0, stderr: "" });
+    },
+  );
+
+  test("別のコンテナが動かしていた実行を手で閉じたあとは、/proc を読めても、--force なしでは残す", async () => {
+    editStore(
+      "UPDATE runs SET status = 'running', pid = 1, pid_ns = 'pid:[2]', pid_start_time = '1' WHERE id = ?",
+      runId,
+    );
+    const running = await clean();
+    expect(running.stderr).toContain("ここからは見えない場所");
+    expect((await cli(repo, "close", runId, "--force")).code).toBe(0);
+    const kept = await clean();
+    expect(kept.code).toBe(1);
+    expect(kept.stderr).toContain("プロセスが残っていないことを確かめられないので残します");
+    expect(existsSync(wt("alpha"))).toBe(true);
+    expect((await clean("--force")).code).toBe(0);
   });
 });
 
