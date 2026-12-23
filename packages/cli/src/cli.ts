@@ -3,10 +3,15 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import {
   ConfigError,
+  failedTaskIds,
   GitError,
   killAllProcesses,
   MAX_CONCURRENCY,
   parseConfig,
+  planRerun,
+  RerunError,
+  type RunConfig,
+  type RunOptions,
   type RunRecord,
   type RunSummary,
   readTaskFile,
@@ -18,6 +23,7 @@ import {
 import { formatEvent, formatRun, formatRunList, formatTable, runExitCode } from "./format.ts";
 import type { Io } from "./io.ts";
 import { receivingDir, repoPlaces, rootAllowed, rootRefusal } from "./root.ts";
+import type { DaemonRequest } from "./run.ts";
 import { sanitize, sanitizeBlock, sanitizeLine } from "./sanitize.ts";
 
 export type { Io, Timing } from "./io.ts";
@@ -28,6 +34,8 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   kantoku init [file]              タスクファイルの雛形を作る（既定: kantoku.yaml）
   kantoku run <file>               タスクファイルのタスクを実行する。daemon が動いていれば daemon に任せ、進み具合を表示する
                                    （任せた実行は、Ctrl-C で表示をやめても、端末を閉じても続く）
+  kantoku rerun [runId]            終わった実行を、同じ設定でもう一度、新しい実行として動かす（既定: 最新の実行）。
+                                   ベースは、元の指定（base）をいま解決したコミット。前の実行の作業は引き継がない
   kantoku cancel [runId]           daemon に任せた実行を止める（既定: 実行中の最新のもの）
   kantoku status [runId]           実行の結果を表示する（runId を省略すると最新）
   kantoku status --watch [runId]   実行が終わるまで、状態を表示し続ける（Ctrl-C で終了）
@@ -42,10 +50,11 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
 
 オプション:
   -j, --concurrency <n>   run: 同時に動かすエージェントの数（1〜${MAX_CONCURRENCY}。タスクファイルの値を上書き）
-  --dry-run               run: 実行せずに計画だけ表示する
-  -d, --detach            run: daemon に任せたら、実行 ID を表示してすぐ終わる（daemon が動いていなければエラー）
-  --local                 run: daemon が動いていても、この CLI の中で実行する
-  --repo <dir>            status / logs / list / cancel / close / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
+  --dry-run               run / rerun: 実行せずに計画だけ表示する
+  -d, --detach            run / rerun: daemon に任せたら、実行 ID を表示してすぐ終わる（daemon が動いていなければエラー）
+  --local                 run / rerun: daemon が動いていても、この CLI の中で実行する
+  --failed                rerun: 成功（変更なしを含む）しなかったタスクだけを動かす
+  --repo <dir>            rerun / status / logs / list / cancel / close / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
   --json                  status / daemon status: JSON で出力する
   -w, --watch             status: 表示し続ける。端末では画面を描き直し、パイプでは変わった行だけを追記する
   --run <runId>           logs: 対象の実行（既定: 最新）
@@ -63,15 +72,15 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --host <address>        daemon start: 待ち受ける IP アドレス（既定: 127.0.0.1。名前は不可）
   --port <n>              daemon start: 待ち受けるポート（既定: 空いているポート）
   --max-agents <n>        daemon start: 同時に動かすエージェントの上限（既定: 3）
-  --allow-root            init / run / clean / daemon start: root で、持ち主が root でないリポジトリでも続ける
+  --allow-root            init / run / rerun / clean / daemon start: root で、持ち主が root でないリポジトリでも続ける
                           （付けないと、root のファイルを残さないよう、何もせずに終わる。KANTOKU_ALLOW_ROOT=1 でも同じ）
   -h, --help              このヘルプを表示する
   -v, --version           バージョンを表示する
 
 終了コード:
-  0  成功（run はすべてのタスクが成功）
+  0  成功（run と rerun はすべてのタスクが成功。rerun --failed で、動かすタスクがないときも）
   1  エラー（設定の誤り、git の失敗など）。daemon status は daemon が動いていないとき
-  2  run で成功しなかったタスクがある
+  2  run か rerun で成功しなかったタスクがある
   130  Ctrl-C や SIGTERM、端末を閉じたこと（SIGHUP）で中断した。daemon に任せた run では、表示をやめただけで、実行の結果は表さない
 `;
 
@@ -161,7 +170,7 @@ export async function main(argv: string[], given: Io): Promise<number> {
       io.stderr(`${sanitize(e.message)}\n\n${HELP}`);
       return 1;
     }
-    if (e instanceof ConfigError || e instanceof GitError) {
+    if (e instanceof ConfigError || e instanceof GitError || e instanceof RerunError) {
       io.stderr(`エラー: ${sanitizeBlock(e.message)}\n`);
       return 1;
     }
@@ -200,6 +209,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       port: { type: "string" },
       "max-agents": { type: "string" },
       "allow-root": { type: "boolean" },
+      failed: { type: "boolean" },
     },
   });
   const [command, arg, ...rest] = positionals;
@@ -225,6 +235,78 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
   /** ファイルを作るコマンドで、何かを作る前に確かめる。続けてはいけなければ、その理由 */
   const refuseRoot = (places: () => Promise<string[]>) =>
     allowRoot ? undefined : rootRefusal(places, argv, io.user);
+
+  /** --dry-run の表示 */
+  const showPlan = (config: RunConfig, base = config.base) => {
+    const rows = [["タスク", "エージェント", "検証", "再試行", "時間上限"]];
+    for (const t of config.tasks) {
+      rows.push([t.id, t.agent, t.verify ?? "-", String(t.retries), `${t.timeoutMinutes} 分`]);
+    }
+    out(
+      `リポジトリ: ${sanitizeLine(config.repo)}\nベース: ${sanitizeLine(base)}\n並列数: ${config.concurrency}\n\n`,
+    );
+    out(`${formatTable(rows)}\n`);
+    return 0;
+  };
+
+  /** 実行を daemon に任せるか、daemon が動いていなければ (--local でも) この CLI の中で動かす */
+  const launch = async (config: RunConfig, options: RunOptions, request: DaemonRequest): Promise<number> => {
+    const repo = await repoRoot(config.repo);
+    const refusal = await refuseRoot(() => repoPlaces(repo));
+    if (!values.local) {
+      const { runThroughDaemon } = await import("./run.ts");
+      // 任せるのは、タスクファイルの repo を担当する daemon。カレントディレクトリのものではない
+      const code = await runThroughDaemon({
+        repo,
+        request,
+        detach: values.detach === true,
+        // 動いている daemon に任せるだけなら、この CLI は何も作らないので、root でも断らない
+        // (daemon が root で動いていれば root のファイルができるが、それは daemon start で許したもの)
+        io: refusal ? { ...textIo, keepStale: true } : textIo,
+        localRefused: refusal !== undefined,
+      });
+      if (code !== undefined) return code;
+      // 断るなら、daemon の起動や --detach を外すことを勧めても、それも断ることになる
+      if (values.detach && !refusal) {
+        err(
+          "エラー: daemon が動いていないので、--detach では実行できません。\n" +
+            "  kantoku daemon start で起動するか、--detach を外してこの CLI の中で実行してください\n",
+        );
+        return 1;
+      }
+    }
+
+    if (refusal) {
+      err(
+        `${refusal}  リポジトリの daemon を持ち主が動かしていれば（kantoku daemon start）、root の ${command} も daemon に任せられます\n`,
+      );
+      return 1;
+    }
+
+    // Ctrl-C のときだけ、止めていることを伝える (止まるまで少しかかるため)
+    const onAbort = () => {
+      if (io.signal?.reason === "SIGINT") {
+        err("\n中断します。実行中のエージェントを止めています…（もう一度 Ctrl-C で強制終了）\n");
+      }
+    };
+    io.signal?.addEventListener("abort", onAbort, { once: true });
+    const release = io.holdProcesses?.(() => killAllProcesses("SIGKILL"));
+    const record = await runTasks(config, {
+      ...options,
+      ...(io.signal ? { signal: io.signal } : {}),
+      onEvent: (e) => {
+        const line = formatEvent(e);
+        if (line) err(`${timestamp()} ${line}\n`);
+      },
+    }).finally(() => {
+      release?.();
+      io.signal?.removeEventListener("abort", onAbort);
+    });
+    out(`\n${formatRun(record)}\n`);
+    return runExitCode(record);
+  };
+
+  if (values.failed && command !== "rerun") throw new UsageError("--failed は rerun だけで使えます");
 
   switch (command) {
     case "init": {
@@ -255,73 +337,49 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       const config = parseConfig(text, path.dirname(file));
       if (concurrency) config.concurrency = concurrency;
 
-      if (values["dry-run"]) {
-        const rows = [["タスク", "エージェント", "検証", "再試行", "時間上限"]];
-        for (const t of config.tasks) {
-          rows.push([t.id, t.agent, t.verify ?? "-", String(t.retries), `${t.timeoutMinutes} 分`]);
-        }
-        out(
-          `リポジトリ: ${sanitizeLine(config.repo)}\nベース: ${sanitizeLine(config.base)}\n並列数: ${config.concurrency}\n\n`,
-        );
-        out(`${formatTable(rows)}\n`);
-        return 0;
-      }
+      if (values["dry-run"]) return showPlan(config);
+      return launch(
+        config,
+        { taskFile: file },
+        { kind: "submit", taskFile: file, text, ...(concurrency !== undefined ? { concurrency } : {}) },
+      );
+    }
 
-      const repo = await repoRoot(config.repo);
-      const refusal = await refuseRoot(() => repoPlaces(repo));
-      if (!values.local) {
-        const { runThroughDaemon } = await import("./run.ts");
-        // 任せるのは、タスクファイルの repo を担当する daemon。カレントディレクトリのものではない
-        const code = await runThroughDaemon({
-          repo,
-          taskFile: file,
-          text,
-          ...(concurrency !== undefined ? { concurrency } : {}),
-          detach: values.detach === true,
-          // 動いている daemon に任せるだけなら、この CLI は何も作らないので、root でも断らない
-          // (daemon が root で動いていれば root のファイルができるが、それは daemon start で許したもの)
-          io: refusal ? { ...textIo, keepStale: true } : textIo,
-          localRefused: refusal !== undefined,
-        });
-        if (code !== undefined) return code;
-        // 断るなら、daemon の起動や --detach を外すことを勧めても、それも断ることになる
-        if (values.detach && !refusal) {
-          err(
-            "エラー: daemon が動いていないので、--detach では実行できません。\n" +
-              "  kantoku daemon start で起動するか、--detach を外してこの CLI の中で実行してください\n",
-          );
+    case "rerun": {
+      // 空の変数を渡されたときなどに、最新の実行を黙って動かさない (費用がかかる)
+      if (arg === "") throw new UsageError("実行 ID を指定してください");
+      // 効かないオプションを黙って無視すると、違うものを動かしてしまう (--run で実行を選んだつもり、など)
+      const allowed = ["failed", "detach", "local", "dry-run", "repo", "allow-root"];
+      const extra = Object.keys(values).find((name) => !allowed.includes(name));
+      if (extra) throw new UsageError(`--${extra} は rerun では使えません`);
+      if (values.detach && values.local) throw new UsageError("--detach と --local は一緒に使えません");
+      const repo = await targetRepo();
+      const store = await openStore(repo);
+      try {
+        const runId = arg ?? store?.latestRunId();
+        const record = runId ? store?.getRun(runId) : undefined;
+        if (!store || !record) {
+          err(arg ? `実行 ${sanitizeLine(arg)} は見つかりません\n` : "実行の履歴がありません\n");
           return 1;
         }
-      }
-
-      if (refusal) {
-        err(
-          `${refusal}  リポジトリの daemon を持ち主が動かしていれば（kantoku daemon start）、root の run も daemon に任せられます\n`,
-        );
-        return 1;
-      }
-
-      // Ctrl-C のときだけ、止めていることを伝える (止まるまで少しかかるため)
-      const onAbort = () => {
-        if (io.signal?.reason === "SIGINT") {
-          err("\n中断します。実行中のエージェントを止めています…（もう一度 Ctrl-C で強制終了）\n");
+        const tasks = values.failed ? failedTaskIds(record) : undefined;
+        if (tasks && !tasks.length && record.status !== "running") {
+          err(
+            `実行 ${sanitizeLine(record.id)} に、成功しなかったタスクはありません。何も実行しませんでした\n`,
+          );
+          return 0;
         }
-      };
-      io.signal?.addEventListener("abort", onAbort, { once: true });
-      const release = io.holdProcesses?.(() => killAllProcesses("SIGKILL"));
-      const record = await runTasks(config, {
-        taskFile: file,
-        ...(io.signal ? { signal: io.signal } : {}),
-        onEvent: (e) => {
-          const line = formatEvent(e);
-          if (line) err(`${timestamp()} ${line}\n`);
-        },
-      }).finally(() => {
-        release?.();
-        io.signal?.removeEventListener("abort", onAbort);
-      });
-      out(`\n${formatRun(record)}\n`);
-      return runExitCode(record);
+        const { config, ...plan } = await planRerun(store, repo, record.id, tasks);
+        if (values["dry-run"]) return showPlan(config, `${config.base} @ ${plan.baseCommit.slice(0, 8)}`);
+        // daemon に送り直しても別の実行を選ばないよう、実行 ID もタスクも、ここで決めたものを送る
+        return await launch(config, plan, {
+          kind: "rerun",
+          runId: record.id,
+          ...(tasks ? { tasks } : {}),
+        });
+      } finally {
+        store?.close();
+      }
     }
 
     case "cancel": {
@@ -364,7 +422,8 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       const store = await openStore(repo);
       try {
         const runId = arg ?? store?.latestRunId();
-        const record = runId ? store?.getRun(runId) : undefined;
+        // API から読んだときと同じ項目にする
+        const record = runId ? store?.getRun(runId, { details: true }) : undefined;
         if (!record || !store) {
           err(arg ? `実行 ${sanitizeLine(arg)} は見つかりません\n` : "実行の履歴がありません\n");
           return 1;
