@@ -514,6 +514,21 @@ describe("プロセスが残っているかもしれない実行", () => {
       expect(await clean()).toMatchObject({ code: 0, stderr: "" });
     },
   );
+
+  test("別のコンテナが動かしていた実行を手で閉じたあとは、/proc を読めても、--force なしでは残す", async () => {
+    editStore(
+      "UPDATE runs SET status = 'running', pid = 1, pid_ns = 'pid:[2]', pid_start_time = '1' WHERE id = ?",
+      runId,
+    );
+    const running = await clean();
+    expect(running.stderr).toContain("ここからは見えない場所");
+    expect((await cli(repo, "close", runId, "--force")).code).toBe(0);
+    const kept = await clean();
+    expect(kept.code).toBe(1);
+    expect(kept.stderr).toContain("プロセスが残っていないことを確かめられないので残します");
+    expect(existsSync(wt("alpha"))).toBe(true);
+    expect((await clean("--force")).code).toBe(0);
+  });
 });
 
 describe("Git の登録の中にだけある作業", () => {

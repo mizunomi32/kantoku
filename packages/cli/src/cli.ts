@@ -31,6 +31,8 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   kantoku status --watch [runId]   実行が終わるまで、状態を表示し続ける（Ctrl-C で終了）
   kantoku logs <taskId>            タスクの試行のログを表示する（既定: 最新の実行の、最新の試行）
   kantoku list                     過去の実行を一覧する
+  kantoku close <runId>            動かしていたプロセスが落ちて「実行中」のまま残った記録を、中断として閉じる
+                                   （プロセスは止めない。daemon は要らない）
   kantoku clean <runId>            実行で作った worktree を片付ける
   kantoku daemon start             daemon（実行を管理し、API を配信する常駐プロセス）を起動する
   kantoku daemon stop              daemon を止める（動いている実行は中断する）
@@ -41,7 +43,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --dry-run               run: 実行せずに計画だけ表示する
   -d, --detach            run: daemon に任せたら、実行 ID を表示してすぐ終わる（daemon が動いていなければエラー）
   --local                 run: daemon が動いていても、この CLI の中で実行する
-  --repo <dir>            status / logs / list / cancel / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
+  --repo <dir>            status / logs / list / cancel / close / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
   --json                  status / daemon status: JSON で出力する
   -w, --watch             status: 表示し続ける。端末では画面を描き直し、パイプでは変わった行だけを追記する
   --run <runId>           logs: 対象の実行（既定: 最新）
@@ -54,6 +56,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --delete-branches       clean: ブランチも削除する
   --force                 clean: 実行中の記録や、コミットしていない変更、worktree を使っているプロセスがあっても片付ける
                           （使っているプロセスがあれば、止めずに pid を警告として表示する。ロックした worktree は消さない）
+                          close: もう動いていないことを確かめられなくても閉じる（動いていると分かっている実行は閉じない）
   --foreground            daemon start: バックグラウンドにせず、その場で動かす（systemd など向け）
   --host <address>        daemon start: 待ち受ける IP アドレス（既定: 127.0.0.1。名前は不可）
   --port <n>              daemon start: 待ち受けるポート（既定: 空いているポート）
@@ -289,6 +292,18 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       try {
         const { cancelRun } = await import("./cancel.ts");
         return await cancelRun({ repo, store, ...(arg !== undefined ? { runId: arg } : {}), io });
+      } finally {
+        store?.close();
+      }
+    }
+
+    case "close": {
+      if (!arg) throw new UsageError("実行 ID を指定してください: kantoku close <runId>");
+      const repo = await targetRepo();
+      const store = await openStore(repo);
+      try {
+        const { closeRun } = await import("./close.ts");
+        return await closeRun({ repo, store, runId: arg, force: values.force === true, io });
       } finally {
         store?.close();
       }

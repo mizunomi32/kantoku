@@ -1005,3 +1005,56 @@ describe("動かしているプロセスの記録", () => {
     expect(recover(store, { isAlive: () => false })).toEqual(["old"]);
   });
 });
+
+describe("closeRun の照合", () => {
+  const at = "2026-12-20T12:00:00.000Z";
+  const startedAt = "2026-12-20T10:00:00.000Z";
+  const expected = { startedAt, pid: 50, claimed: true };
+
+  test.each([
+    ["登録した時刻", { ...expected, startedAt: "2026-12-20T09:00:00.000Z" }],
+    ["pid", { ...expected, pid: 51 }],
+    ["動かし始められたか", { ...expected, claimed: false }],
+  ])("%s が違えば閉じない", (_, expect_) => {
+    const store = open();
+    seed(store, "run-1", startedAt, 50);
+    store.claimRun("run-1", at);
+    expect(store.closeRun("run-1", at, { expect: expect_ })).toBe(false);
+    expect(store.getRun("run-1")?.status).toBe("running");
+    expect(store.closeRun("run-1", at, { expect: expected })).toBe(true);
+  });
+
+  test("止まったことを確かめていない説明は、起動した (しかけた) 終わっていない試行だけに入れ、前の説明を残す", () => {
+    const store = open();
+    seed(store, "run-1", startedAt, 50);
+    for (const attempt of [1, 2, 3, 4]) store.startAttempt("run-1", "a-task", attempt, startedAt);
+    store.db.exec(`
+      UPDATE attempts SET pid = 60, ended_at = '${at}' WHERE attempt = 1;
+      UPDATE attempts SET pid = 61 WHERE attempt = 2;
+      UPDATE attempts SET pid = ${PID_SPAWNING}, unstopped = '前から' WHERE attempt = 3;
+    `);
+    store.closeRun("run-1", at, { recovered: true, unstopped: "未確認" });
+    const run = store.getRun("run-1");
+    expect(run?.recoveredAt).toBe(at);
+    expect(run?.tasks.find((t) => t.id === "a-task")?.attempts.map((a) => a.unstopped)).toEqual([
+      undefined,
+      "未確認",
+      "前から",
+      undefined,
+    ]);
+  });
+
+  test("待たない指定なら、ほかの接続がロックしていてもすぐに失敗し、そのあとの書き込みは待つ設定に戻る", async () => {
+    const file = path.join(await tempDir("db"), "kantoku.db");
+    const store = open(file);
+    seed(store, "run-1", startedAt, 50);
+    const other = open(file);
+    other.db.exec("BEGIN IMMEDIATE");
+    const exec = vi.spyOn(store.db, "exec");
+    expect(() => store.closeRun("run-1", at, { wait: false })).toThrow(/locked/);
+    expect(exec.mock.calls[0]).toEqual(["PRAGMA busy_timeout = 0"]);
+    expect(store.db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+    other.db.exec("ROLLBACK");
+    expect(store.closeRun("run-1", at, { wait: false })).toBe(true);
+  });
+});

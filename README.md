@@ -100,12 +100,25 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 | `kantoku status --watch [runId]` | 実行が終わるまで、状態を表示し続ける                                                                                                                                                                                 |
 | `kantoku logs <taskId>`          | タスクの試行のログを表示する。`-f` で追記される分を表示し続ける                                                                                                                                                      |
 | `kantoku list`                   | 過去の実行を一覧する                                                                                                                                                                                                 |
+| `kantoku close <runId>`          | 動かしていたプロセスが落ちて「実行中」のまま残った記録を、中断として閉じる（[残った実行を閉じる](#実行中のまま残った実行を閉じる)）                                                                                  |
 | `kantoku clean <runId>`          | worktree を片付ける。`--delete-branches` でブランチも消す。変更やプロセスが残っている worktree は `--force` なしでは残す（[残すもの](#worktree-を片付ける)）                                                         |
 | `kantoku daemon start`           | daemon をバックグラウンドで起動する。`--foreground` でその場で動かす。`--host`（IP アドレス）、`--port`、`--max-agents` を指定できる                                                                                 |
 | `kantoku daemon stop`            | daemon を止める。動いている実行は中断する                                                                                                                                                                            |
 | `kantoku daemon status`          | daemon が動いているか、接続先、実行中の実行を表示する。`--json` で JSON を出す                                                                                                                                       |
 
 CLI の中で実行しているとき（daemon が動いていないとき、または `--local`）に Ctrl-C を押すと、動いているエージェントを止めます。それまでの変更はブランチに残ります。daemon に任せた実行では、Ctrl-C は表示をやめるだけです（[実行を daemon に任せる](#実行を-daemon-に任せる)）。
+
+### 実行中のまま残った実行を閉じる
+
+kantoku が強制終了されたり、ディスクの不足で記録を書けなかったりすると、もう動いていない実行が「実行中」のまま残ることがあります。daemon は起動時に、もう動いていないと分かる実行を片付けます。それでも残ったものや、daemon を使っていないときは、手で閉じます。
+
+```sh
+kantoku close 20261220-103502-7c1e
+```
+
+- 変えるのは記録だけです。プロセスは止めず、worktree とブランチにも触れません。閉じたあとは `kantoku clean` で片付けられます
+- まだ動いていると分かっている実行は、`--force` を付けても閉じません。`kantoku cancel` か、動かしている端末の Ctrl-C で止めてください
+- もう動いていないことを確かめられないとき（別のコンテナで動かしていた、同じ pid のプロセスがある、エージェントが残っていそうなど）は、確かめられなかったことを表示して、終了コード 1 で終わります。自分で確かめてから `--force` を付けてください
 
 ### worktree を片付ける
 

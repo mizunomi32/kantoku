@@ -274,7 +274,8 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
       }
       err(
         "  動いているなら kantoku cancel で止めてください（--local で動かしているなら、その端末で Ctrl-C）。\n" +
-          "  動かしていたプロセスが落ちたのなら、残っているプロセスを止め、残したい変更をコミットしてから --force を付けてください。\n" +
+          `  動かしていたプロセスが落ちたのなら、残っているプロセスを止め、kantoku close ${record.id} で記録を閉じてから、やり直してください。\n` +
+          "  閉じずに片付けるなら、残したい変更をコミットしてから --force を付けてください。\n" +
           `  ${FORCE_NOTE}\n`,
       );
       return 1;

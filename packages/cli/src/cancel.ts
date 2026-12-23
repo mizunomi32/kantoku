@@ -13,8 +13,9 @@ function notManaged(run: RunRecord, daemon: string): string {
   return (
     `実行 ${id} は、${daemon}ので、kantoku cancel では止められません。\n` +
     (run.pid !== undefined
-      ? `  動かしているのは pid ${run.pid} のプロセスと記録されています。kantoku run なら、その端末で Ctrl-C を押すと止まります\n`
-      : "  動かしているプロセスは記録されていません\n")
+      ? `  動かしているのは pid ${run.pid} のプロセスと記録されています。kantoku run なら、その端末で Ctrl-C を押すと止まります\n` +
+        `  そのプロセスがもう動いていないなら、kantoku close ${id} で記録を閉じられます\n`
+      : `  動かしているプロセスは記録されていません。もう動いていないなら、kantoku close ${id} で記録を閉じられます\n`)
   );
 }
 

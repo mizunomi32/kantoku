@@ -365,7 +365,7 @@ describe("logs -f（daemon なし）", () => {
     expect(res).toEqual({
       code: 1,
       stdout: "ここまで\n",
-      stderr: `実行 ${dead} を動かしていたプロセス（pid ${pid}）はもう動いていません。記録は実行中のままです\n`,
+      stderr: `実行 ${dead} を動かしていたプロセス（pid ${pid}）はもう動いていません。記録は実行中のままです（kantoku close 20261221-100000-dead で閉じられます）\n`,
     });
   });
 });
@@ -529,7 +529,7 @@ describe("logs -f（daemon あり）", () => {
     expect(res).toEqual({
       code: 1,
       stdout: "届いた分\n残り\n",
-      stderr: `実行 ${dead} を動かしていたプロセス（pid ${pid}）はもう動いていません。記録は実行中のままです\n`,
+      stderr: `実行 ${dead} を動かしていたプロセス（pid ${pid}）はもう動いていません。記録は実行中のままです（kantoku close 20261221-100000-dead で閉じられます）\n`,
     });
     expect(daemon.requests.filter((r) => r.path.includes("/log?"))).toHaveLength(1);
   });

@@ -30,7 +30,7 @@ export function runAbandoned(run: RunRecord): boolean {
 }
 
 export function abandonedMessage(run: RunRecord): string {
-  return `実行 ${sanitizeLine(run.id)} を動かしていたプロセス（pid ${run.pid}）はもう動いていません。記録は実行中のままです`;
+  return `実行 ${sanitizeLine(run.id)} を動かしていたプロセス（pid ${run.pid}）はもう動いていません。記録は実行中のままです（kantoku close ${sanitizeLine(run.id)} で閉じられます）`;
 }
 
 export type Outcome =

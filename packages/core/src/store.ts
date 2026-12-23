@@ -121,7 +121,8 @@ export interface RunRecord {
   /** executeRun が動かし始めた時刻 (Store.claimRun)。まだ誰も動かしていなければ無い */
   claimedAt?: string;
   /**
-   * recoverInterrupted がこの実行を片付けた時刻。動かしていたプロセスが落ちたあとに閉じた実行で、
+   * この実行を、終わりを見届けずに閉じた時刻 (recoverInterrupted、kantoku close、daemon の閉じ直し)。
+   * 動かしていたプロセスが落ちたか、結果を記録できなかった実行で、
    * 別のプロセスグループに移った子孫などが worktree を使い続けていないことまでは確かめていない。
    * clean は、それを確かめられない環境では、この印のある実行を --force なしでは片付けない
    */
@@ -598,14 +599,28 @@ export class Store {
 
   /**
    * 実行を interrupted で閉じる。終わっていないタスクは interrupted にし、終わっていない試行には終了時刻を入れる。
-   * running でない実行には何もしない。閉じたら true
+   * running でない実行と、expect と違う実行には何もしない。閉じたら true
    */
-  closeRun(runId: string, endedAt: string): boolean {
+  closeRun(runId: string, endedAt: string, opts: CloseOptions = {}): boolean {
     let closed = false;
-    this.transaction(() => {
-      closed = this.closeRunRows(runId, endedAt, false);
-    });
+    const close = () =>
+      this.transaction(() => {
+        if (opts.expect && !this.isStill(runId, opts.expect)) return;
+        closed = this.closeRunRows(runId, endedAt, opts.recovered === true, opts.unstopped);
+      });
+    if (opts.wait === false) this.withoutWaiting(close);
+    else close();
     return closed;
+  }
+
+  /** ほかの接続のロックが外れるのを待たずに fn を行う。待つ間は、イベントループごと止まるため */
+  private withoutWaiting(fn: () => void): void {
+    this.db.exec("PRAGMA busy_timeout = 0");
+    try {
+      fn();
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    }
   }
 
   /** 実行が、前に見たときと同じものか。トランザクションの中で呼ぶ */
@@ -618,9 +633,10 @@ export class Store {
 
   /**
    * closeRun の本体。トランザクションの中で呼ぶ。
-   * recovered は、動かしていたプロセスが落ちたあとに外から閉じるとき (recoverInterrupted) に true にし、recoveredAt を入れる
+   * recovered は、終わりを見届けずに閉じるときに true にし、recoveredAt を入れる。
+   * unstopped は、終わっていない試行のうち、プロセスを起動した (しかけた) ものに入れる説明 (もう入っていれば、そのまま残す)
    */
-  private closeRunRows(runId: string, endedAt: string, recovered: boolean): boolean {
+  private closeRunRows(runId: string, endedAt: string, recovered: boolean, unstopped?: string): boolean {
     const run = this.db
       .prepare(
         `UPDATE runs SET status = 'interrupted', ended_at = :endedAt, recovered_at = :recoveredAt
@@ -628,6 +644,14 @@ export class Store {
       )
       .run({ runId, endedAt, recoveredAt: recovered ? endedAt : null });
     if (Number(run.changes) === 0) return false;
+    if (unstopped !== undefined) {
+      this.db
+        .prepare(
+          `UPDATE attempts SET unstopped = COALESCE(unstopped, :unstopped)
+           WHERE run_id = :runId AND ended_at IS NULL AND pid IS NOT NULL`,
+        )
+        .run({ runId, unstopped });
+    }
     this.db
       .prepare("UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL")
       .run({ runId, endedAt });
