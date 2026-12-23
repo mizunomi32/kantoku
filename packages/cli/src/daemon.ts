@@ -8,15 +8,21 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { ensureExcluded, kantokuDir, type RunSummary } from "@kantoku/core";
 import {
+  clearDaemonFile,
   DaemonAlreadyRunningError,
+  DaemonFileRemoveError,
   type DaemonInfo,
+  DaemonLockError,
   DEFAULT_HOST,
   daemonFilePath,
+  daemonLockHeld,
+  impossiblePid,
+  isZombieStat,
   ownIdentity,
   type ProcessIdentity,
-  parseStartTime,
   readDaemonFile,
-  removeDaemonFile,
+  type Sight,
+  sight as sightFrom,
   startDaemon,
   stopOnSignals,
 } from "@kantoku/daemon";
@@ -44,6 +50,8 @@ export interface DaemonHooks {
   stopTimeoutMs?: number;
   /** stop で、pid のプロセスがこの daemon かどうかを確かめられないときに、確かめ直す時間 */
   verifyTimeoutMs?: number;
+  /** ロックを持つ daemon がいるのに daemon.json から分からないとき、見直す時間 */
+  heldWaitMs?: number;
   /** 応答しなかった子プロセスに SIGTERM を送ってから SIGKILL を送るまでの猶予 */
   killGraceMs?: number;
   /** このマシンのネットワークインターフェースに付いているアドレス（既定: os.networkInterfaces）*/
@@ -83,6 +91,15 @@ export type DaemonStatus =
       unverified: true;
       pid: number;
       url: string;
+    }
+  | {
+      /**
+       * daemon が .kantoku/daemon.lock をロックしているのに、daemon.json からはその daemon が分からない
+       * (ファイルがない、壊れている、またはもういないはずの daemon のもの)。どの daemon かは分からないので、pid と url はない
+       */
+      running: false;
+      unverified: true;
+      locked: true;
     }
   | {
       running: true;
@@ -138,6 +155,12 @@ interface Target {
   url: string;
   /** url のアドレスがこのマシンにないと分かったときだけ試す先 */
   fallbackUrl?: string;
+  /**
+   * 接続してはいけない理由。url の先にいるのは daemon ではない (トークンを別の相手に送ってしまう)。
+   * - "net": daemon は別のネットワークの名前空間で待ち受けている
+   * - "address": 待ち受けているアドレスが、いまはこのマシンにない
+   */
+  noConnect?: "net" | "address";
 }
 
 /** つなぐ先のホスト */
@@ -183,6 +206,7 @@ const readTokenOf = (info: DaemonInfo) => info.readToken ?? info.token;
 
 /** fallbackUrl は、url のアドレスがこのマシンにないと分かったときだけ試す */
 async function probe(target: Target, io: DaemonIo, timeoutMs = HEALTH_TIMEOUT_MS): Promise<Probe> {
+  if (target.noConnect) return "unknown";
   const get = io.daemon?.get ?? daemonGet;
   const ask = async (url: string): Promise<Probe | "missing"> => {
     try {
@@ -253,13 +277,35 @@ async function readInfo(repo: string): Promise<DaemonInfo | undefined> {
   }
 }
 
-async function removeInfo(repo: string, pid: number): Promise<void> {
+/** 片付けるはずの daemon.json を消せなかった理由。lock は、daemon.lock をロックできなかったときの説明 */
+type Left = { reason: string } | { lock: string };
+
+/**
+ * 残ったと分かった daemon.json (info の起動が書いたもの) を片付ける。
+ * - busy: ほかがロックを持ったままなので残した
+ * - changed: もうないか、別の起動のものに変わっていた
+ * - left: 消せなかった
+ */
+async function removeInfo(
+  repo: string,
+  info: DaemonInfo,
+  waitMs?: number,
+): Promise<{ busy?: true; changed?: true; left?: Left }> {
   try {
-    await removeDaemonFile(repo, pid);
+    const result = await clearDaemonFile(repo, info, waitMs);
+    return result === "busy" ? { busy: true } : result === "changed" ? { changed: true } : {};
   } catch (e) {
-    throw new DaemonFileError(e);
+    if (e instanceof DaemonLockError) return { left: { lock: e.message } };
+    if (e instanceof DaemonFileRemoveError) return { left: { reason: e.reason } };
+    throw e;
   }
 }
+
+const leftNote = (left: Left) =>
+  "lock" in left
+    ? `.kantoku/daemon.json を片付けられませんでした。${left.lock}\n`
+    : `.kantoku/daemon.json を消せませんでした (${visible(left.reason)})。\n` +
+      "  ファイルとディレクトリの権限や、ファイルシステムが読み取り専用でないかを確かめて、消してください\n";
 
 /** daemon.json を読めなかったときは、1 行で伝えて終了コード 1 にする (何も確かめず、何も消さない) */
 async function guarded(io: DaemonIo, run: () => Promise<number>): Promise<number> {
@@ -395,17 +441,6 @@ async function logLinesOf(file: string, from: number, pid: number | undefined, o
   });
 }
 
-/** Linux の pid の上限 (PID_MAX_LIMIT)。これより大きい pid のプロセスはない */
-const PID_MAX = 4_194_304;
-
-/**
- * daemon のプロセスの ID としてあり得ない値。0 と負の数は、シグナルの宛先としてはプロセスグループや全プロセスを指す。
- * 1 はあり得る (コンテナの最初のプロセスとして動かした daemon) ので、ここには含めず、別に扱う
- */
-function impossiblePid(pid: number): boolean {
-  return !Number.isSafeInteger(pid) || pid <= 0 || pid > PID_MAX;
-}
-
 type Kill = (pid: number, signal: NodeJS.Signals | 0) => void;
 
 /**
@@ -436,13 +471,6 @@ function procStat(io: DaemonIo, pid: number): string | undefined {
   }
 }
 
-/** 終わったが親がまだ回収していないプロセス (ゾンビ) か。/proc を読めない環境では false */
-function zombie(io: DaemonIo, pid: number): boolean {
-  const stat = procStat(io, pid);
-  // 2 つ目の欄 (コマンド名) は括弧で囲まれ、空白や括弧を含み得る。状態はその次の欄
-  return stat?.slice(stat.lastIndexOf(")") + 2).startsWith("Z") ?? false;
-}
-
 /** プロセスが動いているか。権限がなくて確かめられないものは、動いているとみなす (core の processAlive と同じ)。ゾンビは終わったものとみなす */
 function alive(io: DaemonIo, pid: number): boolean {
   try {
@@ -450,66 +478,22 @@ function alive(io: DaemonIo, pid: number): boolean {
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === "EPERM";
   }
-  return !zombie(io, pid);
+  return !isZombieStat(procStat(io, pid));
 }
 
-/**
- * daemon.json を書いたプロセスが、この CLI からどう見えるか。pid の数字だけでは分からないので、daemon が書き残したもの
- * (マシンの起動 ID、pid・ネットワーク・時刻の名前空間、開始時刻) を、この CLI のものと比べる。判断はすべてここで決める。
- *
- * それぞれの値は「同じ」「違う」「分からない (どちらかにない)」のどれか。上から順に当てはめ、最初に合った行で決まる:
- *
- * | 条件                                                         | 見え方        | シグナル | 接続 | 「いない」と分かったとき |
- * | ------------------------------------------------------------ | ------------- | -------- | ---- | ------------------------ |
- * | 起動 ID が違い、pid の名前空間が同じ                         | "gone"        | 送らない | しない | (確かめずに片付ける)   |
- * | ネットワークの名前空間が違う                                 | "unreachable" | 送らない | しない | (残す)                 |
- * | 起動 ID が違う (pid の名前空間は違う、または分からない)      | "hidden"      | 送らない | する | 残す                     |
- * | pid の名前空間が違う (daemon.json にあり、CLI のものと違う)  | "hidden"      | 送らない | する | 残す                     |
- * | daemon.json に開始時刻がない                                 | "unknown"     | pid で送る | する | 片付ける (PID 1 は残す) |
- * | /proc がこの CLI の名前空間のものではない                    | "hidden"      | 送らない | する | 残す                     |
- * | 時刻の名前空間が違う                                         | "hidden"      | 送らない | する | 残す                     |
- * | /proc の開始時刻が同じ                                       | "same"        | 送る (PID 1 は送らない) | する | 片付ける (PID 1 は残す) |
- * | /proc の開始時刻が違う、またはプロセスがない                 | "other"       | 送らない | する | 片付ける                 |
- *
- * - "gone": その名前空間は、いまはこの CLI のもの。そこで動いていた daemon が別の起動 ID を見ていたのなら、再起動の前のもの。
- *   起動 ID だけでは決めない (コンテナごとに別の起動 ID を見せる環境がある。pid の名前空間も違えば、別のコンテナで動いているかもしれない)。
- *   ホストの最初の pid の名前空間の番号は、再起動しても変わらない
- * - "unreachable": この CLI から見える同じアドレスとポートは、daemon のものではない (ほかの利用者が待ち受けているかもしれない)。
- *   トークンを送らない。動いているかどうかは分からない
- * - "hidden": そのプロセスは、ここからは見えない、または開始時刻を比べられない。同じ番号の pid は別のプロセスかもしれないので、
- *   確認 (シグナル 0) も含めてシグナルを送らない。つながらなくても、止まっているとは言えない
- * - "same": その daemon のプロセス
- * - "other": その daemon のプロセスは、ここにはもうない。その pid にはシグナルを送らない
- * - "unknown": 比べるものがない (前の版や、/proc のない環境が書いたもの)。pid の有無と応答で判断する
- */
-export type Sight = "gone" | "unreachable" | "hidden" | "same" | "other" | "unknown";
-
-export function sight(io: DaemonIo, info: DaemonInfo): Sight {
-  const self = selfOf(io);
-  /** 両方にあって、違う */
-  const differs = (theirs: string | undefined, ours: string | undefined) =>
-    theirs !== undefined && ours !== undefined && theirs !== ours;
-  const bootDiffers = differs(info.bootId, self.bootId);
-  if (bootDiffers && info.pidNs !== undefined && info.pidNs === self.pidNs) return "gone";
-  if (differs(info.netNs, self.netNs)) return "unreachable";
-  if (bootDiffers) return "hidden";
-  if (info.pidNs !== undefined && info.pidNs !== self.pidNs) return "hidden";
-  if (info.startTime === undefined) return "unknown";
-  if (!self.procTrusted) return "hidden";
-  if (differs(info.timeNs, self.timeNs)) return "hidden";
-  const stat = procStat(io, info.pid);
-  return stat !== undefined && parseStartTime(stat) === info.startTime ? "same" : "other";
-}
+/** daemon.json を書いたプロセスが、この CLI からどう見えるか。決め方の表は @kantoku/daemon の sight にある */
+export const sight = (io: DaemonIo, info: DaemonInfo): Sight =>
+  sightFrom(info, selfOf(io), (pid) => procStat(io, pid));
 
 /** pid にシグナルを送ってよい見え方か (その daemon のプロセスか、比べるものがない) */
-const signalable = (see: Sight) => see === "same" || see === "unknown";
+const signalable = (see: Sight) => see.process === "same" || see.process === "unknown";
 
 /**
  * 動いているかどうかを言えない理由。
- * - "net": 別のネットワークの名前空間の daemon。接続しない
+ * - "net": 別のネットワークの名前空間の daemon で、プロセスも確かめられない。接続しない
  * - "hidden": ここから見えない daemon が、応答しない
  * - "init": 名前空間の記録がない PID 1 の daemon が、応答しない
- * - "init-here": このコンテナの PID 1 として動いている daemon (開始時刻も同じ) が、応答しない。プロセスはある
+ * - "init-here": このコンテナの PID 1 として動いている daemon (開始時刻も同じ) が、応答しないか、接続できない。プロセスはある
  * - "unknown": 応答が、いるともいないとも言えなかった
  */
 type Unsure = "net" | "hidden" | "init" | "init-here" | "unknown";
@@ -519,12 +503,12 @@ type RemoteReason = "other" | "zone" | "name";
 type Located =
   | { kind: "none" }
   | { kind: "aborted" }
-  /** pid があり得ない値だったので、ファイルを片付けた */
-  | { kind: "invalid"; pid: number }
+  /** pid があり得ない値だったので、ファイルを片付けた (left があれば、片付けられなかった。busy と changed は locate が見直す) */
+  | { kind: "invalid"; pid: number; busy?: true; changed?: true; left?: Left }
   /** このマシンを指しているとは確かめられなかった。何も確かめず、ファイルも残す */
   | { kind: "remote"; info: DaemonInfo; reason: RemoteReason }
-  /** その daemon はもう動いていなかったので、ファイルを片付けた */
-  | { kind: "stale"; pid: number }
+  /** その daemon はもう動いていなかったので、ファイルを片付けた (left があれば、片付けられなかった) */
+  | { kind: "stale"; pid: number; busy?: true; changed?: true; left?: Left }
   /**
    * pid のプロセスが、この CLI から見える。confirmed なら、開始時刻も同じ (その daemon のプロセスと確かめた)。
    * そうでなければ、同じ pid の別のプロセスかもしれない
@@ -536,51 +520,96 @@ type Located =
    */
   | { kind: "unseen"; info: DaemonInfo; target: Target; url: string }
   /** この CLI から見えるプロセスとしては確かめられず、応答からも、動いていないとは言い切れなかった。ファイルは残す */
-  | { kind: "unsure"; info: DaemonInfo; target: Target; why: Unsure };
+  | { kind: "unsure"; info: DaemonInfo; target: Target; why: Unsure }
+  /**
+   * daemon.json からは「いない」としか言えないのに、daemon.lock を持っている daemon がいる。待っても変わらなかった。
+   * pid は、残っている daemon.json のもの (ロックの持ち主とは限らない)
+   */
+  | { kind: "held"; pid?: number };
+
+/** ロックを持つ daemon がいるのに daemon.json から分からないとき、見直す時間。起動や停止の途中なら、この間に終わる */
+const HELD_WAIT_MS = 2_000;
+
+/**
+ * daemon が動いているかを調べる。daemon.json から「いない」と言えても、daemon.lock を持つ daemon がいれば、そうは言わない。
+ * 起動の途中 (公開の前) や停止の途中 (ファイルを消してからロックを外すまで) なら、すぐに変わるので、しばらく見直す
+ */
+async function locate(repo: string, io: DaemonIo): Promise<Located> {
+  const deadline = performance.now() + (io.daemon?.heldWaitMs ?? HELD_WAIT_MS);
+  for (;;) {
+    const found = await locateOnce(repo, io);
+    if (found.kind !== "none" && found.kind !== "stale" && found.kind !== "invalid") return found;
+    const { busy, changed, left } = found.kind === "none" ? {} : found;
+    // 自分で消せたのなら、そのときロックを持っていたのは自分で、daemon はいない
+    if (found.kind !== "none" && !busy && !changed && !left) return found;
+    if (!busy && !changed && daemonLockHeld(repo) !== true) {
+      // 確かめる直前に、daemon が公開したか、止まり終えたかもしれない。none なら、もう一度だけ読む
+      const appeared = found.kind === "none" && (await readInfo(repo)) !== undefined;
+      if (!appeared) return found;
+    }
+    if (io.signal?.aborted) return { kind: "aborted" };
+    if (performance.now() >= deadline)
+      return { kind: "held", ...(found.kind === "stale" ? { pid: found.pid } : {}) };
+    await sleep(POLL_MS);
+  }
+}
 
 /**
  * daemon.json を読み、その daemon が動いているかを調べる。動いていないと分かったファイルは片付ける。
  * pid のプロセスを daemon のものと確かめられないとき (pid が 1、開始時刻が違う、プロセスがない) は、シグナルは確認も含めて送らず、
- * /api/health の応答で判断する。応答すればファイルは残す (別の pid の名前空間で動いている)
+ * /api/health の応答で判断する。応答すればファイルは残す (別の pid の名前空間で動いている)。
+ * 接続してはいけない相手 (アドレスがこのマシンにない、ネットワークの名前空間が違う) でも、プロセスを確かめられるなら、それだけで判断する
  */
-async function locate(repo: string, io: DaemonIo): Promise<Located> {
+async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
   const info = await readInfo(repo);
   if (!info) return { kind: "none" };
   if (impossiblePid(info.pid)) {
-    await removeInfo(repo, info.pid);
-    return { kind: "invalid", pid: info.pid };
+    return { kind: "invalid", pid: info.pid, ...(await removeInfo(repo, info, 0)) };
   }
+  const stale = async (): Promise<Located> => ({
+    kind: "stale",
+    pid: info.pid,
+    // ロックは待たない (locate が見直す)
+    ...(await removeInfo(repo, info, 0)),
+  });
   const host = checkHost(info.host, io);
-  if (host.kind !== "local") return { kind: "remote", info, reason: host.kind };
-  const target = targetOf(info, host.connect);
   const see = sight(io, info);
-  if (see === "gone") {
-    // マシンが起動し直している。確かめるまでもなく、そのプロセスはもうない
-    await removeInfo(repo, info.pid);
-    return { kind: "stale", pid: info.pid };
+  // アドレスがこのマシンのものでなくても、このマシンで動かした daemon のことがある (VPN や DHCP のアドレスがなくなった)。
+  // 起動 ID と pid の名前空間がどちらも記録されていて同じなら、プロセスは確かめられる。接続はしない。
+  // "gone" では決めない (ホストの pid の名前空間の番号はどのマシンでも同じなので、ほかのマシンのファイルでも成り立つ)
+  const ours = see.here && (see.process === "same" || see.process === "other");
+  if (host.kind !== "local" && !(host.kind === "other" && ours)) {
+    return { kind: "remote", info, reason: host.kind };
   }
+  const target: Target =
+    host.kind !== "local"
+      ? { info, url: urlOf(info.host, info.port), noConnect: "address" }
+      : { ...targetOf(info, host.connect), ...(see.connect ? {} : { noConnect: "net" }) };
+  // マシンが起動し直している。確かめるまでもなく、そのプロセスはもうない
+  if (see.process === "gone") return await stale();
   if (info.pid !== 1 && signalable(see) && alive(io, info.pid)) {
-    return { kind: "alive", info, target, confirmed: see === "same" };
+    return { kind: "alive", info, target, confirmed: see.process === "same" };
   }
-  // 別のネットワークの名前空間の daemon には、接続しない (同じポートで待ち受ける別の相手に、トークンを送らないため)
-  if (see === "unreachable") return { kind: "unsure", info, target, why: "net" };
+  if (target.noConnect) {
+    // 応答では確かめられない。プロセスが見える場所で動いた daemon なら、見えないことが、もういない証拠になる
+    if (see.process === "same" && info.pid === 1) return { kind: "unsure", info, target, why: "init-here" };
+    if (ours) return await stale();
+    return { kind: "unsure", info, target, why: "net" };
+  }
   const answer = await probe(target, io);
   if (io.signal?.aborted) return { kind: "aborted" };
   if (typeof answer === "object") return { kind: "unseen", info, target, url: answer.url };
   // 「そこにいない」という応答で止まっていると言えるのは、その daemon がこの CLI と同じ場所で動いていたと分かるときだけ。
   // 見えない場所 (別のコンテナ) の daemon は、届かなくても動いているかもしれない (コンテナの中のループバックで待ち受ける daemon には、外からは届かない)。
   // 名前空間の記録がない PID 1 の daemon も、コンテナの中のものかもしれない
-  const here = see !== "hidden" && !(info.pid === 1 && see !== "other");
-  if (answer === "no" && here) {
-    await removeInfo(repo, info.pid);
-    return { kind: "stale", pid: info.pid };
-  }
+  const here = see.process !== "hidden" && !(info.pid === 1 && see.process !== "other");
+  if (answer === "no" && here) return await stale();
   const why: Unsure =
-    see === "hidden"
+    see.process === "hidden"
       ? "hidden"
-      : info.pid === 1 && see === "unknown"
+      : info.pid === 1 && see.process === "unknown"
         ? "init"
-        : info.pid === 1 && see === "same"
+        : info.pid === 1 && see.process === "same"
           ? "init-here"
           : "unknown";
   return { kind: "unsure", info, target, why };
@@ -599,10 +628,25 @@ const remoteNote = (info: DaemonInfo, reason: RemoteReason) =>
   `${REMOTE_REASON[reason](info)}、接続もシグナルの送信もしません。\n` +
   "  その daemon がもう動いていなければ、.kantoku/daemon.json を消してからやり直してください\n";
 
+const NO_CONNECT: Record<NonNullable<Target["noConnect"]>, (info: DaemonInfo) => string> = {
+  net: () => "別のネットワークの名前空間で待ち受けている",
+  address: (info) => `待ち受けているアドレス (${shownHostPort(info)}) が、いまはこのマシンにない`,
+};
+
 const initSilentNote = (target: Target) =>
   `.kantoku/daemon.json は PID 1 の daemon（コンテナの最初のプロセスとして動かしたもの）を指していますが、${target.url} が応答しません。\n` +
   "  PID 1 のプロセスは確かめないので、動いているかどうかは分かりません。ファイルは残しています。\n" +
   "  もう動いていなければ、.kantoku/daemon.json を消してください（コンテナを再起動したときは、新しい daemon が自分で置き換えます）\n";
+
+/** ロックを持つ daemon がいるのに、daemon.json からは分からないときの説明 */
+const heldNote = (pid?: number) =>
+  `daemon が .kantoku/daemon.lock をロックしているので、動いているか、起動や停止の途中のようですが、${
+    pid === undefined
+      ? ".kantoku/daemon.json がないか読み取れない"
+      : `.kantoku/daemon.json にあるのは、もういないはずの daemon (pid ${pid}) のものな`
+  }ので、どの daemon かを確かめられません。\n` +
+  "  何も止めず、何も消していません。少し待っても変わらなければ、sudo fuser .kantoku/daemon.lock などで、\n" +
+  "  このファイルを開いているプロセスを探し、daemon であることを確かめてから止めてください\n";
 
 const unsureNote = (found: Extract<Located, { kind: "unsure" }>) => {
   const { info, target } = found;
@@ -611,13 +655,13 @@ const unsureNote = (found: Extract<Located, { kind: "unsure" }>) => {
       return initSilentNote(target);
     case "init-here":
       return (
-        `daemon は、このコンテナの最初のプロセス (PID 1) として動いています（開始時刻が daemon.json と同じです）が、${target.url} が応答しません。\n` +
-        "  起動の途中か、止まりかけています。PID 1 には決してシグナルを送らないので、CLI からは止められません。\n" +
+        `daemon は、このコンテナの最初のプロセス (PID 1) として動いています（開始時刻が daemon.json と同じです）が、${target.noConnect ? `${NO_CONNECT[target.noConnect](info)}ので、接続しません` : `${target.url} が応答しません`}。\n` +
+        `  ${target.noConnect ? "" : "起動の途中か、止まりかけています。"}PID 1 には決してシグナルを送らないので、CLI からは止められません。\n` +
         "  止めるには、コンテナを止めてください。ファイルは残しています\n"
       );
     case "net":
       return (
-        `.kantoku/daemon.json の daemon (pid ${info.pid}) は、別のネットワークの名前空間（別のコンテナなど）で起動されたものなので、接続しません。\n` +
+        `.kantoku/daemon.json の daemon (pid ${info.pid}) は、別のネットワークの名前空間（別のコンテナなど）で起動されたもので、プロセスもここからは確かめられないので、接続しません。\n` +
         `  ここから見える ${target.url} は、その daemon のものではありません（別の相手にトークンを送らないため、確かめません）。\n` +
         "  動いているかどうかは分からないので、何も止めず、ファイルも残しています。\n" +
         "  その daemon を動かしたコンテナが動いているかを確かめ、もう動いていなければ .kantoku/daemon.json を消してください\n"
@@ -648,11 +692,14 @@ const unseenNote = (info: DaemonInfo, url: string) =>
 
 /** pid のプロセスはあるが、daemon として応答しないときの説明。confirmed は、開始時刻でその daemon のプロセスと確かめたか */
 const silentNote = (info: DaemonInfo, target: Target, confirmed: boolean) =>
-  confirmed
-    ? `daemon のプロセス (pid ${info.pid}) はありますが、${target.url} が応答しません。起動の途中か、止まりかけています\n`
-    : `pid ${info.pid} のプロセスはありますが、このリポジトリの daemon としては応答しません (${target.url})。\n` +
-      "  起動の途中か止まりかけの daemon か、daemon が落ちたあとに同じ pid を別のプロセスが使っているのかもしれません。\n" +
-      `  ps -p ${info.pid} でプロセスを確かめ、daemon でなければ .kantoku/daemon.json を消してください\n`;
+  target.noConnect
+    ? `daemon は動いています (pid ${info.pid}。プロセスの開始時刻が daemon.json と同じです) が、${NO_CONNECT[target.noConnect](info)}ので、接続しません。\n` +
+      "  止めるには kantoku daemon stop を実行してください\n"
+    : confirmed
+      ? `daemon のプロセス (pid ${info.pid}) はありますが、${target.url} が応答しません。起動の途中か、止まりかけています\n`
+      : `pid ${info.pid} のプロセスはありますが、このリポジトリの daemon としては応答しません (${target.url})。\n` +
+        "  起動の途中か止まりかけの daemon か、daemon が落ちたあとに同じ pid を別のプロセスが使っているのかもしれません。\n" +
+        `  ps -p ${info.pid} でプロセスを確かめ、daemon でなければ .kantoku/daemon.json を消してください\n`;
 
 /** 実行を任せる daemon を探した結果。kind の意味は client.ts の DaemonAccess と同じ */
 export type ResolvedDaemon =
@@ -692,14 +739,17 @@ export async function resolveDaemon(repo: string, io: DaemonIo): Promise<Resolve
     case "stale":
       return { kind: "none" };
     case "invalid":
-      return { kind: "none", note: invalidNote(found.pid) };
+      return { kind: "none", note: invalidNote(found.pid, found.left) };
     case "remote":
       return { kind: "unusable", reason: remoteNote(found.info, found.reason) };
     case "unsure":
       return { kind: "unusable", reason: unsureNote(found) };
+    case "held":
+      return { kind: "unusable", reason: heldNote(found.pid) };
     default:
   }
   const { info, target } = found;
+  if (target.noConnect) return { kind: "unusable", reason: silentNote(info, target, true) };
   if (!isLoopbackHost(new URL(target.url).hostname)) {
     return {
       kind: "unusable",
@@ -717,7 +767,7 @@ export async function resolveDaemon(repo: string, io: DaemonIo): Promise<Resolve
           : `daemon (${target.url}) が応答しなくなりました\n`,
     };
   }
-  if (found.kind === "unseen" && sight(io, info) === "other") {
+  if (found.kind === "unseen" && sight(io, info).process === "other") {
     return {
       kind: "unusable",
       reason:
@@ -762,7 +812,8 @@ async function waitHealthy(
 /**
  * start の前に、いまある daemon.json を調べる。起動してはいけないときは終了コードを返す。
  * 動いていないと分かったファイルと、あり得ない pid のファイルは片付ける。
- * startDaemon は daemon.json の pid をそのまま確かめるので、その前に必ずこれを通す
+ * startDaemon もロックを取ってから確かめ直すが、接続はせず、host も見ない。応答で分かることと、
+ * ほかのマシンのファイルかどうかは、ここでしか確かめないので、その前に必ずこれを通す
  */
 async function clearForStart(
   repo: string,
@@ -778,8 +829,19 @@ async function clearForStart(
     case "aborted":
       return { code: 130 };
     case "invalid":
-      say(invalidNote(found.pid));
+    case "stale":
+      if (found.left) {
+        // 置き換えることもできない
+        say(
+          `エラー: ${leftNote(found.left)}  前の daemon (pid ${found.pid}) が残したものです。起動しません\n`,
+        );
+        return { code: 1 };
+      }
+      if (found.kind === "invalid") say(invalidNote(found.pid));
       return undefined;
+    case "held":
+      say(`エラー: ${heldNote(found.pid)}  起動しません\n`);
+      return { code: 1 };
     case "remote":
       say(`エラー: ${remoteNote(found.info, found.reason)}`);
       return { code: 1 };
@@ -795,6 +857,10 @@ async function clearForStart(
       );
       return { code: 1 };
     case "alive": {
+      if (found.target.noConnect) {
+        say(`エラー: ${silentNote(found.info, found.target, found.confirmed)}`);
+        return { code: 1 };
+      }
       const url = await healthy(found.target, io);
       if (io.signal?.aborted) return { code: 130 };
       if (url) return running(found.info, url);
@@ -870,8 +936,10 @@ async function openLog(file: string): Promise<{ handle: FileHandle; size: number
   }
 }
 
-const invalidNote = (pid: number) =>
-  `.kantoku/daemon.json の pid (${pid}) は daemon のものではあり得ないので、ファイルを片付けました\n`;
+const invalidNote = (pid: number, left?: Left) =>
+  left
+    ? `.kantoku/daemon.json の pid (${pid}) は daemon のものではあり得ません。${leftNote(left)}`
+    : `.kantoku/daemon.json の pid (${pid}) は daemon のものではあり得ないので、ファイルを片付けました\n`;
 
 const seconds = (ms: number) => `${Math.round(ms / 100) / 10} 秒`;
 
@@ -887,29 +955,41 @@ export async function daemonStart(repo: string, given: DaemonStartOptions, io: D
 }
 
 async function startForeground(repo: string, opts: DaemonStartOptions, io: DaemonIo): Promise<number> {
-  // 止める合図は daemon が自分で受ける (1 度目で実行を止めて終わり、2 度目でエージェントを強制終了する)
-  io.releaseSignals?.();
   const say = (text: string) => io.stderr(logLine(text.trimEnd()));
+  // 起動の前の確認の間に届いた合図は、呼び出し側が受けて io.signal で伝える。まだ何も始めていないので、そのまま終わる。
+  // 起動したあとの停止と同じく終了コード 0 にする (終了コードを決めるのは daemon なので、呼び出し側の処理は外す)
+  const interrupted = () => {
+    io.releaseSignals?.();
+    say("起動の途中で止める合図を受けたので、起動せずに終わります");
+    return 0;
+  };
   // daemon.json の pid がこのプロセス自身なら、前の代のもの (コンテナを再起動すると、daemon は前と同じ pid になる。
   // PID 1 でも、docker run --init などの下の pid 2 以降でも)。このプロセスはまだ daemon を始めていないので、このプロセスのものではない。
   // ただし、別のコンテナの daemon が、同じ pid で動いていることがある。届くなら応答するので、「そこにいない」と分かったときだけ片付ける。
-  // 再起動したコンテナと、届かない別のコンテナの daemon は、中からは見分けられない (どちらも、別の名前空間の同じ pid で、つながらない)。
-  // クラッシュのあとに自分で起動し直せることを優先して片付ける (互いに届かないコンテナで 1 つのリポジトリを共有する使い方には対応しない)。
+  // 再起動したコンテナと、届かない別のコンテナの daemon は、daemon.json からは見分けられない (どちらも、別の名前空間の同じ pid で、つながらない)。
+  // 別のコンテナの daemon が動いていれば daemon.lock を持っているので、片付けられずに断る (ロックを持たない前の版の daemon だけは見分けられない)。
   // ほかのマシンのアドレスを指すファイルは、下の確認が、ほかのホストのファイルとして断る
   const own = await readInfo(repo);
   const ownHost = own?.pid === process.pid ? checkHost(own.host, io) : undefined;
   const ownSight = own ? sight(io, own) : undefined;
-  if (own && ownHost?.kind === "local" && ownSight !== "gone") {
+  if (own && ownHost?.kind === "local" && ownSight?.process !== "gone") {
     const ownTarget = targetOf(own, ownHost.connect);
     // 別のネットワークの名前空間で書かれたファイルの相手には、接続しない (トークンを別の相手に送らないため)。
     // そこの daemon には、どのみちここからは届かないので、「そこにいない」と分かったときと同じに扱う
-    const answer = ownSight === "unreachable" ? "no" : await probe(ownTarget, io);
-    if (io.signal?.aborted) return 130;
+    const answer = ownSight?.connect === false ? "no" : await probe(ownTarget, io);
+    if (io.signal?.aborted) return interrupted();
     if (answer === "no") {
-      await removeInfo(repo, process.pid);
-      say(
-        `.kantoku/daemon.json の pid (${process.pid}) はこのプロセス自身なので、前に動いていた daemon が残したものとして片付けました\n`,
-      );
+      const { busy, changed, left } = await removeInfo(repo, own);
+      if (busy || left) {
+        // ロックを持つものがいるなら、届かない別のコンテナの、同じ pid の daemon が動いている
+        say(`エラー: ${left ? leftNote(left) : new DaemonAlreadyRunningError().message}`);
+        return 1;
+      }
+      // ほかの起動が置き直したファイルは、このあとの確認 (clearForStart) が調べる
+      if (!changed)
+        say(
+          `.kantoku/daemon.json の pid (${process.pid}) はこのプロセス自身なので、前に動いていた daemon が残したものとして片付けました\n`,
+        );
     } else if (answer === "unknown") {
       say(
         `エラー: .kantoku/daemon.json の pid (${process.pid}) はこのプロセスと同じですが、その daemon (${ownTarget.url}) の応答を確かめられないので、起動しません。\n` +
@@ -921,55 +1001,65 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
   const requested = checkRequestedHost(opts.host ?? DEFAULT_HOST, io, say);
   if ("code" in requested) return requested.code;
   const cleared = await clearForStart(repo, io, say);
+  if (io.signal?.aborted) return interrupted();
   if (cleared) return cleared.code;
-  let daemon: Awaited<ReturnType<typeof startDaemon>>;
-  try {
-    daemon = await startDaemon({
-      repo,
-      ...(opts.host !== undefined ? { host: opts.host } : {}),
-      ...(opts.port !== undefined ? { port: opts.port } : {}),
-      ...(opts.maxAgents !== undefined ? { maxAgents: opts.maxAgents } : {}),
-      log: (m) => io.stderr(logLine(m)),
-    });
-  } catch (e) {
-    if (e instanceof DaemonAlreadyRunningError) {
-      io.stderr(logLine(`エラー: ${e.message}`));
-      return 1;
-    }
-    if (isListenError(e)) {
-      // ポートが使われている、アドレスが使えない、など
-      io.stderr(logLine(`エラー: 待ち受けを始められませんでした: ${e.message}`));
-      return 1;
-    }
-    throw e;
-  }
-  io.stdout(
-    logLine(`${STARTED}: ${daemonUrl(daemon.info)}（pid ${daemon.info.pid}、リポジトリ: ${daemon.repo}）`),
-  );
 
-  return new Promise<number>((resolve) => {
-    const finish = (code: number, message: string) => {
-      release();
-      io.signal?.removeEventListener("abort", onAbort);
-      io.stdout(logLine(message));
-      resolve(code);
-    };
-    const release = stopOnSignals(daemon, (signal, result) => {
-      if (result.forced) finish(1, `${signal} をもう一度受けたので、エージェントを強制終了して終わります`);
-      else if (result.error) {
-        finish(1, `daemon の停止に失敗しました: ${(result.error as Error)?.message ?? result.error}`);
-      } else finish(0, `${signal} を受けて daemon を止めました`);
-    });
-    // シグナルを呼び出し側が受けている場合 (組み込みやテスト) は、中断の合図で止める
-    const onAbort = () => {
-      daemon.stop().then(
-        () => finish(0, "daemon を止めました"),
-        (e: unknown) => finish(1, `daemon の停止に失敗しました: ${(e as Error)?.message ?? e}`),
-      );
-    };
-    if (io.signal?.aborted) onAbort();
-    else io.signal?.addEventListener("abort", onAbort, { once: true });
+  let finish: (code: number, message: string) => void = () => {};
+  const finished = new Promise<{ code: number; message: string }>((resolve) => {
+    finish = (code, message) => resolve({ code, message });
   });
+  const failed = (error: unknown) =>
+    error instanceof DaemonFileRemoveError
+      ? finish(1, `daemon を止めましたが、${leftNote({ reason: error.reason }).trimEnd()}`)
+      : finish(1, `daemon の停止に失敗しました: ${(error as Error)?.message ?? error}`);
+
+  const starting = startDaemon({
+    repo,
+    ...(opts.host !== undefined ? { host: opts.host } : {}),
+    ...(opts.port !== undefined ? { port: opts.port } : {}),
+    ...(opts.maxAgents !== undefined ? { maxAgents: opts.maxAgents } : {}),
+    log: (m) => io.stderr(logLine(m)),
+  });
+  // 止める合図は、起動の途中から daemon が自分で受ける (1 度目で実行を止めて終わり、2 度目でエージェントを強制終了する)。
+  // 呼び出し側の処理を外すのは、付け終えてから。処理のない間があると、PID 1 ではシグナルが失われ、それ以外では既定の動作で落ちる
+  const release = stopOnSignals(starting, (signal, result) => {
+    if (result.forced) finish(1, `${signal} をもう一度受けたので、エージェントを強制終了して終わります`);
+    else if (result.error) failed(result.error);
+    else finish(0, `${signal} を受けて daemon を止めました`);
+  });
+  io.releaseSignals?.();
+  let onAbort = () => {};
+  try {
+    const started = await Promise.race([starting, finished]);
+    if ("info" in started) {
+      io.stdout(
+        logLine(
+          `${STARTED}: ${daemonUrl(started.info)}（pid ${started.info.pid}、リポジトリ: ${started.repo}）`,
+        ),
+      );
+      // シグナルを呼び出し側が受けている場合 (組み込みやテスト) は、中断の合図で止める
+      onAbort = () => {
+        started.stop().then(() => finish(0, "daemon を止めました"), failed);
+      };
+      if (io.signal?.aborted) onAbort();
+      else io.signal?.addEventListener("abort", onAbort, { once: true });
+    }
+    const { code, message } = await finished;
+    io.stdout(logLine(message));
+    return code;
+  } catch (e) {
+    const known =
+      e instanceof DaemonAlreadyRunningError ||
+      e instanceof DaemonLockError ||
+      e instanceof DaemonFileRemoveError;
+    if (!known && !isListenError(e)) throw e;
+    // 待ち受けの失敗は、ポートが使われている、アドレスが使えない、など
+    io.stderr(logLine(`エラー: ${known ? "" : "待ち受けを始められませんでした: "}${e.message}`));
+    return 1;
+  } finally {
+    release();
+    io.signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 async function startBackground(repo: string, opts: DaemonStartOptions, io: DaemonIo): Promise<number> {
@@ -1121,7 +1211,15 @@ async function stop(repo: string, io: DaemonIo): Promise<number> {
   const kill = killOf(io);
   const verifyDeadline = Date.now() + (io.daemon?.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS);
   const found = await locate(repo, io);
-  const gone = (pid: number) => {
+  const held = (pid?: number) => {
+    io.stderr(`エラー: ${heldNote(pid)}`);
+    return 1;
+  };
+  const gone = (pid: number, left?: Left) => {
+    if (left) {
+      io.stderr(`エラー: daemon (pid ${pid}) は動いていませんが、${leftNote(left)}`);
+      return 1;
+    }
     io.stdout(`daemon は動いていません（pid ${pid} が残した daemon.json を片付けました）\n`);
     return 0;
   };
@@ -1133,14 +1231,16 @@ async function stop(repo: string, io: DaemonIo): Promise<number> {
       io.stdout("daemon は動いていません\n");
       return 0;
     case "invalid":
-      io.stderr(invalidNote(found.pid));
+      io.stderr(invalidNote(found.pid, found.left));
       io.stdout("daemon は動いていません\n");
-      return 0;
+      return found.left ? 1 : 0;
     case "remote":
       io.stderr(`エラー: ${remoteNote(found.info, found.reason)}`);
       return 1;
     case "stale":
-      return gone(found.pid);
+      return gone(found.pid, found.left);
+    case "held":
+      return held(found.pid);
     case "unseen":
       // 応答しても、ここから見える同じ番号の pid は、その daemon ではない。シグナルは送らず、ファイルも残す
       io.stderr(`エラー: ${unseenNote(found.info, found.url)}`);
@@ -1170,8 +1270,9 @@ async function stop(repo: string, io: DaemonIo): Promise<number> {
       return 130;
     }
     if (verified === "gone") {
-      await removeInfo(repo, info.pid);
-      return gone(info.pid);
+      const { busy, left } = await removeInfo(repo, info);
+      if (busy) return held(info.pid);
+      return gone(info.pid, left);
     }
     if (!verified) {
       io.stderr(
@@ -1222,7 +1323,12 @@ async function stop(repo: string, io: DaemonIo): Promise<number> {
     await sleep(POLL_MS);
   }
   // 強制終了されたときなど、daemon が自分で消せなかった分を片付ける
-  await removeInfo(repo, info.pid);
+  // (ほかがロックを持っているなら、もう次の daemon が起動していて、そちらが置き換える)
+  const { left } = await removeInfo(repo, info);
+  if (left) {
+    io.stderr(`エラー: daemon は止めました (pid ${info.pid}) が、${leftNote(left)}`);
+    return 1;
+  }
   io.stdout(`daemon を止めました (pid ${info.pid})\n`);
   return 0;
 }
@@ -1241,14 +1347,21 @@ interface Inspected {
 async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
   const found = await locate(repo, io);
   if (found.kind === "aborted") return { status: { running: false }, aborted: true };
-  if (found.kind === "invalid") return { status: { running: false }, note: invalidNote(found.pid) };
+  if (found.kind === "invalid")
+    return { status: { running: false }, note: invalidNote(found.pid, found.left) };
   if (found.kind === "remote") {
     return {
       status: { running: false, otherHost: hostPort(found.info) },
       text: remoteNote(found.info, found.reason),
     };
   }
-  if (found.kind === "none" || found.kind === "stale") return { status: { running: false } };
+  if (found.kind === "none") return { status: { running: false } };
+  if (found.kind === "held") {
+    return { status: { running: false, unverified: true, locked: true }, text: heldNote(found.pid) };
+  }
+  if (found.kind === "stale") {
+    return { status: { running: false }, ...(found.left ? { note: leftNote(found.left) } : {}) };
+  }
   const { info, target } = found;
   if (found.kind === "unsure") {
     return {

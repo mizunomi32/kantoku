@@ -12,16 +12,10 @@ import {
   Store,
   VERSION,
 } from "@kantoku/core";
-import {
-  DaemonAlreadyRunningError,
-  type DaemonInfo,
-  findRunningDaemon,
-  ownIdentity,
-  removeDaemonFile,
-  writeDaemonFile,
-} from "./daemon-file.ts";
+import { type DaemonInfo, ownIdentity, removeDaemonFile, writeDaemonFile } from "./daemon-file.ts";
 import { DEFAULT_EVENT_BUFFER, EventHub } from "./events.ts";
 import { DEFAULT_MAX_AGENTS, RunManager } from "./manager.ts";
+import { acquireDaemonLock, claimDaemonFile } from "./ownership.ts";
 
 export const DEFAULT_HOST = "127.0.0.1";
 
@@ -49,7 +43,10 @@ export interface Daemon {
   readonly store: Store;
   readonly hub: EventHub;
   readonly manager: RunManager;
-  /** 新しい実行を断り、動いている実行を止めて interrupted にし、daemon.json を消す。何度呼んでもよい */
+  /**
+   * 新しい実行を断り、動いている実行を止めて interrupted にし、daemon.json を消す。何度呼んでもよい。
+   * daemon.json を消せなければ、ほかをすべて止めたうえで DaemonFileRemoveError
+   */
   stop(): Promise<void>;
 }
 
@@ -101,9 +98,25 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     throw new RangeError(`エージェントの上限は 1 以上の整数にしてください: ${maxAgents}`);
   }
 
-  // DB を開く前に、二重起動でないことを確かめる (確定するのは daemon.json を作ったとき)
-  const running = await findRunningDaemon(repo);
-  if (running && running.pid !== process.pid) throw new DaemonAlreadyRunningError(running.pid);
+  await ensureExcluded(repo, ".kantoku/");
+  // DB を開く前に、このリポジトリの daemon になる権利を取る。止まって daemon.json を消し終えるまで持ち続ける
+  const lock = await acquireDaemonLock(repo);
+  try {
+    // ロックを知らない前の版の daemon が動いていないことを確かめ、残ったファイルを片付ける
+    await claimDaemonFile(repo);
+    return await startOwned({ ...opts, repo, host, maxAgents, log }, () => lock.release());
+  } catch (e) {
+    lock.release();
+    throw e;
+  }
+}
+
+/** ロックを取った daemon の起動。起動に成功したら、止め終わったときに release を呼ぶ (失敗したときは呼び出し側が外す) */
+async function startOwned(
+  opts: DaemonOptions & Required<Pick<DaemonOptions, "host" | "maxAgents" | "log">>,
+  release: () => void,
+): Promise<Daemon> {
+  const { repo, host, maxAgents, log } = opts;
   if (!LOOPBACK.has(host)) {
     log(
       `警告: ${host} で待ち受けます。トークンを知っている人は、ネットワークからこの daemon を操作できます。` +
@@ -112,10 +125,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     );
   }
 
-  await ensureExcluded(repo, ".kantoku/");
   const store = Store.forRepo(repo);
   let server: Server | undefined;
-  let published = false;
+  let published: DaemonInfo | undefined;
   // 復旧が終わるまで、API の応答を待たせる。先に応答すると、落ちた実行が running に見えたまま更新が届かない
   // 購読者や、復旧に失敗して起動をやめる daemon に投入される実行ができてしまう
   let open: (ok: boolean) => void = () => {};
@@ -170,7 +182,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       version: VERSION,
     };
     await writeDaemonFile(repo, info);
-    published = true;
+    published = info;
 
     // 前の daemon の実行を片付けるのは、待ち受けと daemon.json の公開に成功してから。
     // 起動に失敗した daemon は、履歴を書き換えない
@@ -188,16 +200,30 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     let stopping: Promise<void> | undefined;
     const stop = () => {
       stopping ??= (async () => {
+        // ロックを外すのは、daemon.json を消してから。先に外すと、次の daemon が起動の途中で、このファイルを見る
+        const withdraw = async () => {
+          try {
+            await removeDaemonFile(repo, info);
+          } finally {
+            release();
+          }
+        };
         // 実行の停止に失敗しても、サーバー・DB・daemon.json の後片付けは必ず行う
         try {
-          await manager.shutdown();
-        } finally {
-          // 止めた実行の run.finished までを SSE で送り終えられるよう、配信元を閉じてから、接続が閉じるのを少し待つ
-          hub.close();
-          await closeServer(httpServer, opts.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS);
-          store.close();
-          await removeDaemonFile(repo, info.pid);
+          try {
+            await manager.shutdown();
+          } finally {
+            // 止めた実行の run.finished までを SSE で送り終えられるよう、配信元を閉じてから、接続が閉じるのを少し待つ
+            hub.close();
+            await closeServer(httpServer, opts.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS);
+            store.close();
+          }
+        } catch (e) {
+          // 伝えるのは実行の停止の失敗。daemon.json も消せなければ、それはログに残す
+          await withdraw().catch((failed: Error) => log(failed.message));
+          throw e;
         }
+        await withdraw();
       })();
       return stopping;
     };
@@ -209,7 +235,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     if (server?.listening) await closeServer(server);
     store.close();
     // 公開したあとの失敗 (復旧の書き込みなど) では、自分の daemon.json を残さない
-    if (published) await removeDaemonFile(repo, process.pid).catch(() => {});
+    if (published) await removeDaemonFile(repo, published).catch((failed: Error) => log(failed.message));
     throw e;
   }
 }
@@ -219,14 +245,22 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
  * 止めている間にもう一度シグナルが来たら、エージェントのプロセスを SIGKILL で止め、forced: true で呼ぶ。
  * シグナルはプロセス全体に届くので、これはプロセスを終えるためのもの。SIGKILL は、この daemon の実行に限らず、
  * このプロセスの中で core が動かしているエージェントと検証のすべてに送る (1 プロセスに 1 つの daemon を前提とする)。
+ *
+ * 起動中の daemon (startDaemon の Promise) も渡せる。起動中に届いたシグナルは、起動し終えてから止める合図として扱う。
+ * 起動に失敗したときは onStopped を呼ばない (失敗は startDaemon を呼んだ側が受ける)。
  * 解除する関数を返す
  */
 export function stopOnSignals(
-  daemon: Daemon,
+  daemon: Daemon | Promise<Daemon>,
   onStopped: (signal: NodeJS.Signals, result: { forced: boolean; error?: unknown }) => void,
   signals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"],
 ): () => void {
   let stopping = false;
+  const stop = (signal: NodeJS.Signals, started: Daemon) =>
+    started.stop().then(
+      () => onStopped(signal, { forced: false }),
+      (error: unknown) => onStopped(signal, { forced: false, error }),
+    );
   const handler = (signal: NodeJS.Signals) => {
     if (stopping) {
       killAllProcesses("SIGKILL");
@@ -234,10 +268,12 @@ export function stopOnSignals(
       return;
     }
     stopping = true;
-    daemon.stop().then(
-      () => onStopped(signal, { forced: false }),
-      (error: unknown) => onStopped(signal, { forced: false, error }),
-    );
+    if (daemon instanceof Promise) {
+      daemon.then(
+        (started) => stop(signal, started),
+        () => {},
+      );
+    } else void stop(signal, daemon);
   };
   for (const s of signals) process.on(s, handler);
   return () => {
