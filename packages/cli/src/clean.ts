@@ -3,7 +3,6 @@ import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import {
   branchExists,
-  branchHasMark,
   branchName,
   deleteBranch,
   type ExecutorSight,
@@ -546,13 +545,18 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   for (const t of record.tasks) {
     const state = states.get(t);
     if (!state) {
-      if (interrupted(t) && (record.status !== "running" || force)) {
+      if (interrupted(t)) {
         const branch = branchName(record.id, t.id);
-        const ours = await branchHasMark(repo, branch, t.creationMark).catch(() => false);
-        const rests = [...((await pathPresent(t.worktree)) ? [relOf(t)] : []), ...(ours ? [branch] : [])];
+        const present = await pathPresent(t.worktree);
+        const rests = [
+          ...(present ? [relOf(t)] : []),
+          ...((await branchExists(repo, branch)) ? [branch] : []),
+        ];
         if (rests.length) {
           keep(
-            `worktree を作っている途中で止まった実行の残りのようですが、kantoku が作ったものだと確かめられないので残します: ${rests.join("、")}（--force でも消しません。中を確かめて、手で片付けてください）`,
+            creating
+              ? `動いている実行が、まだ作っている途中かもしれないので残します: ${rests.join("、")}（--force でも消しません。実行が終わってから、やり直してください）`
+              : `worktree を作っている途中で止まった実行の残りのようですが、kantoku が作ったものだと確かめられないので残します: ${rests.join("、")}（--force でも消しません。中を確かめて、手で片付けてください）`,
           );
         }
         continue;

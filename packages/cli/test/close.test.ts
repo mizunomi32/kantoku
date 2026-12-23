@@ -213,6 +213,59 @@ await runTasks({ version: 1, repo, base: "HEAD", concurrency: 1, tasks: [task] }
     expect(await branches()).not.toBe("");
   });
 
+  test("途中までしか片付けなくても、次の clean で続きから片付ける", async () => {
+    await crash();
+    await cli(repo, "close", RUN);
+    expect((await cli(repo, "clean", RUN)).code).toBe(0);
+    expect(record().tasks[0]).toMatchObject({ created: true });
+    // 印がなくなっても、kantoku のものと確かめたことは記録にある
+    await git(repo, ["reflog", "expire", "--expire=all", `refs/heads/${branch}`]);
+    expect((await cli(repo, "clean", RUN, "--delete-branches")).code).toBe(0);
+    expect(await branches()).toBe("");
+  });
+
+  test("印が消えていれば、ブランチも残したことを伝える", async () => {
+    const worktree = await crash();
+    await cli(repo, "close", RUN);
+    await git(repo, ["reflog", "expire", "--expire=all", `refs/heads/${branch}`]);
+    const both = await cli(repo, "clean", RUN, "--delete-branches", "--force");
+    expect(both.code).toBe(1);
+    expect(both.stderr).toContain(`確かめられないので残します: .kantoku/worktrees/${RUN}/a、${branch}（`);
+    await git(repo, ["worktree", "remove", worktree]);
+    const alone = await cli(repo, "clean", RUN, "--delete-branches", "--force");
+    expect(alone.code).toBe(1);
+    expect(alone.stderr).toContain(`確かめられないので残します: ${branch}（`);
+    expect(await branches()).not.toBe("");
+  });
+
+  test.skipIf(!existsSync("/proc/self/stat"))(
+    "動いている実行のものは、まだ作っている途中かもしれないので、--force でも残す",
+    async () => {
+      const worktree = await crash();
+      const mark = ownExecutorMark();
+      openStore(repo)
+        .db.prepare("UPDATE runs SET pid = ?, pid_start_time = ?, pid_ns = ?, boot_id = ?")
+        .run(process.pid, mark.startTime ?? null, mark.pidNs ?? null, mark.bootId ?? null);
+      const res = await cli(repo, "clean", RUN, "--delete-branches", "--force");
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain("まだ作っている途中かもしれないので残します");
+      expect(existsSync(worktree)).toBe(true);
+      expect(await branches()).not.toBe("");
+      expect(record().tasks[0]).toMatchObject({ created: false, creationMark: expect.any(String) });
+    },
+  );
+
+  test("その場所の worktree が、ほかのブランチのものなら消さない", async () => {
+    const worktree = await crash();
+    await cli(repo, "close", RUN);
+    await git(repo, ["worktree", "remove", worktree]);
+    await git(repo, ["worktree", "add", "-q", "-b", "mine", worktree]);
+    const res = await cli(repo, "clean", RUN, "--delete-branches", "--force");
+    expect(res.code).toBe(1);
+    expect(existsSync(worktree)).toBe(true);
+    expect(await branches()).not.toBe("");
+  });
+
   test("ブランチは kantoku のものでも、その場所にほかの人のものがあれば消さない", async () => {
     const worktree = await crash();
     await cli(repo, "close", RUN);
