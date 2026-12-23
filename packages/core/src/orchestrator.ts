@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type AgentAdapter, adapters as defaultAdapters } from "./agents.ts";
@@ -21,7 +20,7 @@ import {
   type LogIssue,
   type OpenLog,
   OUTPUT_CUT_REASON,
-  openLogFile,
+  openLogFileInNewDir,
   type ProcessResult,
   runProcess,
 } from "./process.ts";
@@ -141,6 +140,8 @@ export interface ExecuteOptions {
   killGraceMs?: number;
   /** ログの書き出し先を開く。テストで書き込みの失敗を起こすのに使う */
   openLog?: OpenLog;
+  /** プロセスが動いている間、進まないログをあきらめるまでの時間 (runProcess に渡す) */
+  logStallMs?: number;
 }
 
 export interface RunOptions extends Omit<PrepareOptions, "store">, Omit<ExecuteOptions, "store"> {
@@ -696,21 +697,10 @@ class TaskRunner {
     const adapter = this.c.adapters[task.agent];
     const worktree = worktreePath(repo, runId, task.id);
     const taskDir = taskLogDir(repo, runId, task.id);
-    // ログの置き場を作れなくても、タスクは動かす。作れなかった理由は、ログを開くとき (openTaskLog) に作り直して確かめ、
+    // ログの置き場を作れなくても、タスクは動かす。作れなかった理由は、ログを開くとき (openLogFileInNewDir) に作り直して確かめ、
     // 試行ごとに、ログが欠けた理由として記録する
     await mkdir(taskDir, { recursive: true }).catch(() => {});
-    /**
-     * このタスクのログを開く。置き場がなければ作り、作れなければ、その理由で失敗する。
-     * 置き場がないままファイルを開くと、理由が「ファイルがない」(ENOENT) になり、本当の原因 (権限など) が残らない
-     */
-    const openTaskLog: OpenLog = (file) => {
-      try {
-        mkdirSync(taskDir, { recursive: true });
-      } catch (e) {
-        throw new Error(`ログの置き場を作れません: ${messageOf(e)}`);
-      }
-      return (opts.openLog ?? openLogFile)(file);
-    };
+    const openTaskLog = opts.openLog ?? openLogFileInNewDir;
     const branch = `kantoku/${runId}/${task.id}`;
     await addWorktree(repo, worktree, branch, baseCommit);
     // 既存のブランチや worktree と衝突して作れなかったものは、clean で消さない
@@ -779,6 +769,7 @@ class TaskRunner {
         onSpawn: (pid: number) => store.updateAttempt(runId, task.id, attempt, { pid }),
         ...(opts.signal ? { signal: opts.signal } : {}),
         ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
+        ...(opts.logStallMs !== undefined ? { logStallMs: opts.logStallMs } : {}),
       };
     };
 
