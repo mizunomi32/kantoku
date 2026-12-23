@@ -157,6 +157,12 @@ async function readSse(res: Response, onMessage?: (m: { event: string; data: str
 }
 
 describe("GET .../log?follow=1", () => {
+  test("HEAD では追従を始めない", async () => {
+    await writeLog("abc");
+    const res = await app().request(url("?follow=1"), { method: "HEAD", headers: auth });
+    expect(res.status).toBe(405);
+  });
+
   test("追記分を流し、試行が終わったら end を送って閉じる", async () => {
     const file = await writeLog("one\n");
     const res = await app().request(url("?follow=1"), { headers: auth });

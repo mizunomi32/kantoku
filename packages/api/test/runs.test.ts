@@ -58,6 +58,9 @@ const post = (body: unknown, headers: Record<string, string> = json) =>
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
 
+/** いまの daemon (hub) が振る SSE の ID */
+const id = (seq: number) => `${hub.epoch}-${seq}`;
+
 const event = (runId: string, n = 0): OrchestratorEvent => ({
   type: "task.attempt",
   runId,
@@ -204,10 +207,10 @@ describe("GET /api/events", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toMatch(/^text\/event-stream/);
     // これまでの分は送らない。ready の seq より後のイベントだけが届く
-    expect(await sse.nextEvent()).toEqual({ event: "ready", id: "1", data: JSON.stringify({ seq: 1 }) });
+    expect(await sse.nextEvent()).toEqual({ event: "ready", id: id(1), data: JSON.stringify({ seq: 1 }) });
     const sent = hub.publish(event("run-1", 2));
     const message = await sse.nextEvent();
-    expect(message).toMatchObject({ event: "task.attempt", id: "2" });
+    expect(message).toMatchObject({ event: "task.attempt", id: id(2) });
     expect(JSON.parse(message?.data ?? "")).toEqual(sent);
     await sse.cancel();
   });
@@ -218,8 +221,14 @@ describe("GET /api/events", () => {
     await sse.nextEvent();
     hub.publish(event("run-2"));
     hub.publish(event("run-1"));
-    expect(await sse.nextEvent()).toMatchObject({ id: "2" });
+    expect(await sse.nextEvent()).toMatchObject({ id: id(2) });
     await sse.cancel();
+  });
+
+  test("HEAD では購読を始めない", async () => {
+    const res = await app().request("/api/events", { method: "HEAD", headers: auth });
+    expect(res.status).toBe(405);
+    expect(hub.subscriberCount).toBe(0);
   });
 
   test("runId の形式が正しくなければ 400、なければ 404", async () => {
@@ -232,18 +241,18 @@ describe("GET /api/events", () => {
 
   test("Last-Event-ID があれば、その続きから送る", async () => {
     for (let i = 1; i <= 3; i++) hub.publish(event("run-1", i));
-    const { sse } = await open("", { "Last-Event-ID": "1" });
-    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "2" });
-    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "3" });
+    const { sse } = await open("", { "Last-Event-ID": id(1) });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: id(2) });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: id(3) });
     hub.publish(event("run-1", 4));
-    expect(await sse.nextEvent()).toMatchObject({ id: "4" });
+    expect(await sse.nextEvent()).toMatchObject({ id: id(4) });
     await sse.cancel();
   });
 
   test("Last-Event-ID: 0 なら、残っている最初から送る", async () => {
     hub.publish(event("run-1", 1));
     const { sse } = await open("", { "Last-Event-ID": "0" });
-    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "1" });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: id(1) });
     await sse.cancel();
   });
 
@@ -252,22 +261,25 @@ describe("GET /api/events", () => {
     hub.publish(event("run-1", 1));
     hub.publish(event("run-2", 2));
     hub.publish(event("run-1", 3));
-    const { sse } = await open("?runId=run-1", { "Last-Event-ID": "1" });
-    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "3" });
+    const { sse } = await open("?runId=run-1", { "Last-Event-ID": id(1) });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: id(3) });
     await sse.cancel();
   });
 
   test.each([
-    ["バッファから消えている", "1"],
-    ["daemon の連番より大きい", "999"],
-    ["数字でない", "abc"],
+    ["バッファから消えている", () => id(1)],
+    ["daemon の連番より大きい", () => id(999)],
+    // 連番だけなら続きを送れてしまう。前の daemon の続きとして送ると、新しい daemon の最初の分が抜ける
+    ["前の daemon が振った ID (daemon が再起動した)", () => "0123456789ab-5"],
+    ["起動の印がない", () => "5"],
+    ["形式が違う", () => "abc"],
   ])("続きを送れなければ reset を送り、以後のイベントを流す (%s)", async (_name, lastEventId) => {
     // 残すのは 5 件。7 件流すと 1 と 2 が消える
     for (let i = 1; i <= 7; i++) hub.publish(event("run-1", i));
-    const { sse } = await open("", { "Last-Event-ID": lastEventId });
-    expect(await sse.nextEvent()).toEqual({ event: "reset", id: "7", data: JSON.stringify({ seq: 7 }) });
+    const { sse } = await open("", { "Last-Event-ID": lastEventId() });
+    expect(await sse.nextEvent()).toEqual({ event: "reset", id: id(7), data: JSON.stringify({ seq: 7 }) });
     hub.publish(event("run-1", 8));
-    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "8" });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: id(8) });
     await sse.cancel();
   });
 
@@ -290,9 +302,13 @@ describe("GET /api/events", () => {
   test("読むのが追いつかない接続には、ためずに reset を送る", async () => {
     const { sse } = await open();
     await sse.nextEvent();
-    // 読まないまま、上限を超える数を流す
-    const total = MAX_PENDING_EVENTS + 500;
-    for (let i = 1; i <= total; i++) hub.publish(event("run-1", i));
+    // 少し流して、読まれないまま書き込みが止まるのを待つ
+    for (let i = 1; i <= 20; i++) hub.publish(event("run-1", i));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // 書き込みが止まっている間に、上限を超える数を流す
+    const total = 20 + MAX_PENDING_EVENTS + 500;
+    for (let i = 21; i <= total; i++) hub.publish(event("run-1", i));
+
     const seen: string[] = [];
     let reset: { seq: number } | undefined;
     for (;;) {
@@ -304,11 +320,14 @@ describe("GET /api/events", () => {
       }
       seen.push(message.id ?? "");
     }
-    expect(seen.length).toBeLessThanOrEqual(MAX_PENDING_EVENTS);
+    // 止まる前に送り始めていた分は、順番どおりに届く。ためていた残りは捨てられる
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.length).toBeLessThanOrEqual(20);
+    expect(seen).toEqual(seen.map((_, i) => id(i + 1)));
     expect(reset).toEqual({ seq: total });
     // reset のあとは、その続きが届く
     hub.publish(event("run-1", 0));
-    expect(await sse.nextEvent()).toMatchObject({ id: String(total + 1) });
+    expect(await sse.nextEvent()).toMatchObject({ id: id(total + 1) });
     await sse.cancel();
   });
 });

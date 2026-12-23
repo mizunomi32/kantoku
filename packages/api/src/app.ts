@@ -22,6 +22,7 @@ import {
 import {
   DEFAULT_KEEP_ALIVE_MS,
   type EventFeed,
+  eventId,
   type FeedEvent,
   MAX_PENDING_EVENTS,
   MAX_SUBMIT_BYTES,
@@ -80,9 +81,8 @@ const submitBody: MiddlewareHandler<
   return next();
 };
 
-function toSSE(e: FeedEvent): { event: string; id: string; data: string } {
-  return { event: e.type, id: String(e.seq), data: JSON.stringify(e) };
-}
+/** SSE を返すルートを GET 以外で呼ばれたときの説明 */
+const SSE_GET_ONLY = "イベントの流れは GET で受け取ってください";
 
 export const DEFAULT_RUN_LIMIT = 20;
 export const MAX_RUN_LIMIT = 200;
@@ -200,6 +200,8 @@ export function createApp(deps: ApiDeps) {
     })
     // 実行のイベントを SSE で流す。id は連番 (seq)、event はイベントの種類、data はイベントの JSON
     .get("/events", (c) => {
+      // hono は HEAD も GET のハンドラーで処理し、本文を読まずに捨てる。流れが閉じられないので、購読が残り続ける
+      if (c.req.method !== "GET") return c.json(apiError("method_not_allowed", SSE_GET_ONLY), 405);
       const runId = c.req.query("runId");
       if (runId !== undefined) {
         if (!isSafeId(runId)) {
@@ -209,7 +211,14 @@ export function createApp(deps: ApiDeps) {
           return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
         }
       }
-      const lastEventId = parseLastEventId(c.req.header("Last-Event-ID"));
+      const { epoch } = deps.events;
+      const lastEventId = parseLastEventId(c.req.header("Last-Event-ID"), epoch);
+      const toSSE = (e: FeedEvent) => ({ event: e.type, id: eventId(epoch, e.seq), data: JSON.stringify(e) });
+      const mark = (event: "ready" | "reset", seq: number) => ({
+        event,
+        id: eventId(epoch, seq),
+        data: JSON.stringify({ seq }),
+      });
       const keepAliveMs = deps.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
       return streamSSE(c, async (stream) => {
         const wanted = (e: FeedEvent) => runId === undefined || e.runId === runId;
@@ -239,11 +248,11 @@ export function createApp(deps: ApiDeps) {
           const reset = async () => {
             sent = deps.events.lastSeq;
             pending = pending.filter((e) => e.seq > sent);
-            await stream.writeSSE({ event: "reset", id: String(sent), data: JSON.stringify({ seq: sent }) });
+            await stream.writeSSE(mark("reset", sent));
           };
           if (lastEventId === undefined) {
             // 新しい接続。購読が始まったことを伝える。これより後に状態を取れば、以後のイベントと食い違わない
-            await stream.writeSSE({ event: "ready", id: String(sent), data: JSON.stringify({ seq: sent }) });
+            await stream.writeSSE(mark("ready", sent));
           } else {
             const replay = lastEventId === null ? undefined : deps.events.since(lastEventId);
             if (lastEventId !== null && replay?.complete) {
@@ -254,7 +263,7 @@ export function createApp(deps: ApiDeps) {
                 if (wanted(e)) await stream.writeSSE(toSSE(e));
               }
             } else {
-              // 続きがもう残っていない (または Last-Event-ID を読めない)。状態を取り直させる
+              // 続きがもう残っていない、または前の起動で振った id や読めない id。状態を取り直させる
               await reset();
             }
           }
@@ -316,7 +325,10 @@ export function createApp(deps: ApiDeps) {
       }
       const file = logPath(deps.info.repo, runId, taskId, attempt, kind);
 
-      if (c.req.query("follow") !== "1") {
+      const follow = c.req.query("follow") === "1";
+      // HEAD で追従を始めると、本文が読まれず、流れが閉じられない (/events と同じ)
+      if (follow && c.req.method !== "GET") return c.json(apiError("method_not_allowed", SSE_GET_ONLY), 405);
+      if (!follow) {
         const final = attemptFinished(run, taskId, attempt);
         const chunk = await readLogChunk(file, offset, MAX_LOG_CHUNK, final);
         if (!chunk) return c.json(apiError("log_not_found", "ログはまだありません"), 404);

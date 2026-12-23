@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { OrchestratorEvent } from "@kantoku/core";
 
 /** daemon 内で連番を振ったイベント。seq は SSE の id に使う */
@@ -19,6 +20,11 @@ export class EventHub {
   private readonly buffer: SeqEvent[] = [];
   private readonly listeners = new Set<(event: SeqEvent) => unknown>();
   private seq = 0;
+  /**
+   * この配信元 (daemon の 1 回の起動) の印。連番は起動のたびに 1 から振り直すので、
+   * 前の起動で振った連番と区別するために、SSE の id に付ける
+   */
+  readonly epoch = randomBytes(6).toString("hex");
 
   constructor(capacity = DEFAULT_EVENT_BUFFER) {
     if (!(Number.isInteger(capacity) && capacity > 0)) {
@@ -52,7 +58,7 @@ export class EventHub {
     const events = this.buffer.filter((e) => e.seq > after);
     const oldest = this.buffer[0]?.seq ?? this.seq + 1;
     // after の次 (after + 1) が残っている最古のもの以上なら、欠けていない。
-    // after が最後の連番より大きいのは、daemon が再起動して連番が振り直された場合なので、取り直させる
+    // after が最後の連番より大きいのは、この配信元が振っていない連番なので、取り直させる
     const complete = after <= this.seq && after + 1 >= oldest;
     return { events, complete };
   }

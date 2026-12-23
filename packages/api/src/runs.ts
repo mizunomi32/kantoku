@@ -19,6 +19,8 @@ export type FeedEvent = OrchestratorEvent & { seq: number };
 
 /** イベントの配信元。daemon は EventHub をそのまま渡す */
 export interface EventFeed {
+  /** 配信元 (daemon の 1 回の起動) の印。英数字。連番は起動のたびに振り直すので、SSE の id に付けて区別する */
+  readonly epoch: string;
   /** 最後に振った連番。まだなければ 0 */
   readonly lastSeq: number;
   /** after より後のイベント。complete が false なら、古いものが消えていて続きを送れない */
@@ -72,9 +74,21 @@ export function submitRejection(
   }
 }
 
-/** Last-Event-ID を連番として読む。なければ undefined、連番として読めなければ null */
-export function parseLastEventId(raw: string | undefined): number | null | undefined {
+/** SSE の id。連番に配信元の印を付け、前の起動で振った連番と区別できるようにする */
+export function eventId(epoch: string, seq: number): string {
+  return `${epoch}-${seq}`;
+}
+
+/**
+ * Last-Event-ID から連番を読む。なければ undefined。
+ * いまの配信元が振った id として読めなければ null (形式が違う、または前の起動で振った id)。
+ * "0" だけは、いまの配信元の最初から、という意味で受け付ける
+ */
+export function parseLastEventId(raw: string | undefined, epoch: string): number | null | undefined {
   if (raw === undefined || raw === "") return undefined;
-  if (!/^\d{1,15}$/.test(raw)) return null;
-  return Number(raw);
+  if (raw === "0") return 0;
+  const prefix = `${epoch}-`;
+  if (!raw.startsWith(prefix)) return null;
+  const seq = raw.slice(prefix.length);
+  return /^\d{1,15}$/.test(seq) ? Number(seq) : null;
 }

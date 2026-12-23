@@ -34,13 +34,13 @@ async function events(q = "", headers: Record<string, string> = {}) {
 
 /** run.finished まで読んで、イベントの種類を返す */
 async function untilFinished(sse: ReturnType<typeof sseReader>, runId: string) {
-  const seen: { event: string; id: number; data: Record<string, unknown> }[] = [];
+  const seen: { event: string; id: string; data: Record<string, unknown> }[] = [];
   for (;;) {
     const message = await sse.nextEvent();
     if (!message) throw new Error("run.finished の前に閉じられました");
     if (message.event === "ready" || message.event === "reset") continue;
     const data = JSON.parse(message.data ?? "{}") as Record<string, unknown>;
-    seen.push({ event: message.event ?? "", id: Number(message.id), data });
+    seen.push({ event: message.event ?? "", id: message.id ?? "", data });
     if (message.event === "run.finished" && data.runId === runId) return seen;
   }
 }
@@ -62,8 +62,8 @@ describe("daemon の API", () => {
       "run.finished",
     ]);
     expect(seen.at(-1)?.data).toMatchObject({ runId, status: "completed" });
-    // id は連番で、data の seq と同じ
-    expect(seen.map((e) => e.id)).toEqual(seen.map((e) => e.data.seq));
+    // id は、起動の印と連番 (data の seq と同じ)
+    expect(seen.map((e) => e.id)).toEqual(seen.map((e) => `${daemon.hub.epoch}-${e.data.seq}`));
     await sse.cancel();
 
     const run = await (await fetch(`${daemon.url}/api/runs/${runId}`, { headers: auth })).json();
