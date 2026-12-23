@@ -5,6 +5,7 @@ import {
   ownExecutorMark,
   ownView,
   type ProcessIdentity,
+  sight,
   sightExecutor,
 } from "../src/identity.ts";
 
@@ -38,6 +39,21 @@ function look(
   });
   return { ...seen, signaled };
 }
+
+describe("sight: 起動 ID が違い、/proc にその pid が見えないとき", () => {
+  const see = (pid: number, isAlive: () => boolean) =>
+    sight({ ...mark, bootId: "boot-b", pid }, self, () => undefined, isAlive).process;
+  test("シグナル 0 でもいないと分かったときだけ gone。隠れているだけかもしれなければ hidden", () => {
+    expect(see(50, () => false)).toBe("gone");
+    expect(see(50, () => true)).toBe("hidden");
+  });
+  test("pid 1 は、シグナル 0 を送らずに hidden とする", () => {
+    const never = () => {
+      throw new Error("シグナルを送ってはいけない");
+    };
+    expect(see(1, never)).toBe("hidden");
+  });
+});
 
 describe("sightExecutor", () => {
   test("pid と開始時刻が同じなら動いている。終わって回収を待つだけのものは、動いていない", () => {

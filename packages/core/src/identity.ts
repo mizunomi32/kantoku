@@ -93,7 +93,7 @@ export function ownStartTime(
  *
  * | 条件                                                         | 見え方    | シグナル | 「いない」と分かったとき |
  * | ------------------------------------------------------------ | --------- | -------- | ------------------------ |
- * | 起動 ID が違い、pid の名前空間が同じで、その pid が、/proc から見てもういない | "gone" | 送らない | (応答を確かめずに片付ける) |
+ * | 起動 ID が違い、pid の名前空間が同じで、その pid が、もういない | "gone" | 送らない | (応答を確かめずに片付ける) |
  * | 起動 ID が違い、pid の名前空間が同じ (上のほか)              | "hidden"  | 送らない | 残す                     |
  * | 起動 ID が違う (pid の名前空間は違う、または分からない)      | "hidden"  | 送らない | 残す                     |
  * | pid の名前空間が違う (daemon.json にあり、読む側と違う)      | "hidden"  | 送らない | 残す                     |
@@ -106,7 +106,9 @@ export function ownStartTime(
  *
  * - "gone": その名前空間は、いまは読む側のもの。そこで動いていた daemon が別の起動 ID を見ていたのなら、ふつうは再起動の前のもの。
  *   ただし、同じ名前空間でも、起動 ID が違って見えることがある (boot_id を差し替えるコンテナで、/proc をマウントし直したとき)。
- *   そこで、その pid のプロセスがないか、開始時刻の違う別のものだと /proc で分かったときだけにする。確かめられなければ "hidden"
+ *   そこで、その pid が開始時刻の違う別のものだと /proc で分かったときと、/proc になく、シグナル 0 (isAlive) でもいないと
+ *   分かったときだけにする。/proc になくてもシグナル 0 ではいるもの (hidepid で隠した /proc) と、確かめられないものは "hidden"。
+ *   PID 1 にはシグナル 0 も送らないので、/proc になければ "hidden"
  *   起動 ID だけでは決めない (コンテナごとに別の起動 ID を見せる環境がある。pid の名前空間も違えば、別のコンテナで動いているかもしれない)。
  *   ホストの最初の pid の名前空間の番号は、再起動しても変わらない
  * - "hidden": そのプロセスは、ここからは見えない、または開始時刻を比べられない。同じ番号の pid は別のプロセスかもしれないので、
@@ -132,6 +134,7 @@ export function sight(
   info: ProcessMark & { pid: number },
   self: ProcessIdentity,
   procStat: (pid: number) => string | undefined,
+  isAlive: (pid: number) => boolean,
 ): Sight {
   /** 両方にあって、違う */
   const differs = (theirs: string | undefined, ours: string | undefined) =>
@@ -148,7 +151,8 @@ export function sight(
   if (bootDiffers) {
     if (!samePidNs || !self.procTrusted) return seen("hidden");
     const stat = procStat(info.pid);
-    if (stat === undefined) return seen("gone");
+    // /proc に見えないだけのことがある (hidepid で隠した /proc)。PID 1 にはシグナル 0 も送らないので、確かめられない
+    if (stat === undefined) return seen(info.pid <= 1 || isAlive(info.pid) ? "hidden" : "gone");
     const started = parseStartTime(stat);
     const comparable = info.startTime !== undefined && started !== undefined;
     return seen(
@@ -266,7 +270,7 @@ export function sightExecutor(
   });
   if (pid === undefined) return unsure("no-pid");
   const stat = impossiblePid(pid) ? undefined : view.procStat(pid);
-  const see = sight({ ...executor, pid }, view.self, () => stat);
+  const see = sight({ ...executor, pid }, view.self, () => stat, view.isAlive);
   switch (see.process) {
     case "gone":
       // 起動 ID が違うだけでは、名前空間ごとなくなったとは言えない (同じ名前空間で違って見えることがある)。エージェントは別に確かめる

@@ -2696,7 +2696,13 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
     });
     const stat = (start: string) => `4242 (node) S ${"0 ".repeat(18)}${start} 0`;
     const procStat = () => (c.start === "absent" ? undefined : stat(c.start === "match" ? "100" : "999"));
-    const got = sight({ stdout: () => {}, stderr: () => {}, daemon: { self: () => self, procStat } }, info);
+    const kill = () => {
+      if (!c.alive) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    };
+    const got = sight(
+      { stdout: () => {}, stderr: () => {}, daemon: { self: () => self, procStat, kill } },
+      info,
+    );
     // 起動 ID と pid の名前空間が、どちらも記録されていて同じ
     expect(got.here).toBe(c.boot === "same" && c.pid === "same");
     return `${got.process}${got.connect ? "" : "!"}`;
@@ -2708,7 +2714,8 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
       for (const net of STATES)
         for (const time of STATES)
           for (const proc of [true, false])
-            for (const start of STARTS) all.push({ boot, pid, net, time, proc, start });
+            for (const start of STARTS)
+              for (const alive of [true, false]) all.push({ boot, pid, net, time, proc, start, alive });
 
   /** 実装とは別に書いた決め方。上から順に当てはめる */
   function expected(c: Case): Seen {
@@ -2719,7 +2726,7 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
   function expectedProcess(c: Case): Sight["process"] {
     if (c.boot === "diff") {
       if (c.pid !== "same" || !c.proc) return "hidden";
-      if (c.start === "absent") return "gone";
+      if (c.start === "absent") return c.alive ? "hidden" : "gone";
       return c.start === "mismatch" && c.time !== "diff" ? "gone" : "hidden";
     }
     // daemon.json に pid の名前空間があるのに、CLI のものと同じと言えない
@@ -2750,10 +2757,12 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
       const here = c.boot === "same" && c.pid === "same";
       // その daemon のプロセスと言える (シグナルを送る) のは、プロセスの見え方に関わる違いが 1 つもなく、/proc を信用でき、開始時刻が同じときだけ
       if (got === "same") expect(!differs && c.proc && c.start === "match", where).toBe(true);
-      // 応答を確かめずに片付けるのは、起動 ID が違い、pid の名前空間が同じと分かっていて、そのプロセスがないと /proc で分かるときだけ
+      // 応答を確かめずに片付けるのは、起動 ID が違い、pid の名前空間が同じと分かっていて、そのプロセスがないと分かるときだけ
       if (got === "gone") {
-        const absent = c.start === "absent" || (c.start === "mismatch" && c.time !== "diff");
+        const absent = (c.start === "absent" && !c.alive) || (c.start === "mismatch" && c.time !== "diff");
         expect(c.boot === "diff" && c.pid === "same" && c.proc && absent, where).toBe(true);
+    /** シグナル 0 で、プロセスがあると分かるか */
+    alive: boolean;
       }
       // pid だけで判断する (前の版のファイルの扱い) のは、開始時刻がなく、起動 ID・pid・ネットワークに違う値がないときだけ
       // (時刻の名前空間は、開始時刻を比べるときにだけ効く)

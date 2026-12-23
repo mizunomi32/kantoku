@@ -533,7 +533,12 @@ function alive(io: DaemonIo, pid: number): boolean {
 
 /** daemon.json を書いたプロセスが、この CLI からどう見えるか。決め方の表は @kantoku/daemon の sight にある */
 export const sight = (io: DaemonIo, info: DaemonInfo): Sight =>
-  sightFrom(info, selfOf(io), (pid) => procStat(io, pid));
+  sightFrom(
+    info,
+    selfOf(io),
+    (pid) => procStat(io, pid),
+    (pid) => alive(io, pid),
+  );
 
 /** pid にシグナルを送ってよい見え方か (その daemon のプロセスか、比べるものがない) */
 const signalable = (see: Sight) => see.process === "same" || see.process === "unknown";

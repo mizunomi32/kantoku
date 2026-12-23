@@ -289,7 +289,7 @@ function verdict(info: DaemonInfo, holding: boolean): "running" | "stale" | "uns
   if (impossiblePid(info.pid)) return "stale";
   const self = ownIdentity();
   const stat = readProcStat(self, info.pid);
-  const see = sight(info, self, () => stat);
+  const see = sight(info, self, () => stat, processAlive);
   if (see.process === "gone") return "stale";
   if (see.process === "hidden") return "unsure";
   // このプロセスの pid が書かれているのに、ロックが取れた。いま動いている daemon のものではない
