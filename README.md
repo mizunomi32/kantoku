@@ -108,6 +108,7 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 | `kantoku daemon start`           | daemon をバックグラウンドで起動する。`--foreground` でその場で動かす。`--host`（IP アドレス）、`--port`、`--max-agents` を指定できる                                                                                 |
 | `kantoku daemon stop`            | daemon を止める。動いている実行は中断する                                                                                                                                                                            |
 | `kantoku daemon status`          | daemon が動いているか、接続先、実行中の実行を表示する。`--json` で JSON を出す                                                                                                                                       |
+| `kantoku web`                    | ブラウザで画面を開く URL を表示する。`--read` で、見るだけの URL にする（[ブラウザで見る](#ブラウザで見る)）                                                                                                         |
 
 CLI の中で実行しているとき（daemon が動いていないとき、または `--local`）に Ctrl-C を押すと、動いているエージェントを止めます。それまでの変更はブランチに残ります。SIGTERM が届いたときと、端末を閉じたとき（SIGHUP）も同じで、どれも終了コード 130 で終わります。Ctrl-\（SIGQUIT）では、エージェントを強制終了して、何も待たずにそのシグナルで終わります（実行の記録は「実行中」のまま残り、次に起動した daemon が、エージェントがもういないと確かめられれば片付けます。残ったときは `kantoku close` で閉じてください）。ほかに止めるもののないコマンド（`clean`、daemon に任せた `run` など）は、端末を閉じるとそのまま終わります（`nohup` を付けても、端末を閉じると止まります。続けたい実行は daemon に任せてください）。ディスクがいっぱいなどで表示を書けなくなっても、実行は止めずに最後まで動かします（続きの表示は出ません。標準出力に結果を出せなかったときは、すべて成功していても終了コード 1）。daemon に任せた実行では、Ctrl-C は表示をやめるだけです（[実行を daemon に任せる](#実行を-daemon-に任せる)）。
 
@@ -301,6 +302,24 @@ WantedBy=default.target
 
 systemd で動かしている daemon は、`kantoku daemon stop` ではなく `systemctl --user stop kantoku` で止めてください。`daemon stop` を 2 度実行すると、daemon は強制終了して終了コード 1 で終わるので、`Restart=on-failure` では失敗とみなされ、起動し直されるおそれがあります（systemd の上では確かめていません）。system unit にするときは、リポジトリの持ち主を `User=` に指定してください（[root で動かすとき](#root-で動かすとき)）。
 
+#### ブラウザで見る
+
+daemon は、同じアドレスとポートで画面も配信します。
+
+```bash
+kantoku daemon start
+kantoku web          # 開く URL を表示する（標準出力に出るのは URL だけ）
+kantoku web --read   # 見るだけの URL
+```
+
+- **`kantoku web` の URL を知っている人は、daemon を動かしている利用者の権限で、任意のコマンドを実行できます。** URL にすべてを許すトークンが入っているためです。ほかの人に渡したり、チャットや issue に貼ったりしないでください
+- `--read` の URL で見られるのは、すべての実行の記録とログです。実行の投入や取り消しはできません
+- トークンは URL の `#` より後ろに入っています。ブラウザはそこをサーバーに送らないので、アクセスの記録には残りませんが、ブラウザの履歴や端末の表示には残ることがあります
+- トークンは daemon を起動するたびに変わります（`--port` を付けなければポートも）。起動し直したら、もう一度 `kantoku web` を実行してください
+- 別のマシンのブラウザで見るときは、daemon を `127.0.0.1` のままにして、SSH のトンネルを使ってください。daemon を `--port 4310` で起動し、手元で `ssh -L 4310:127.0.0.1:4310 <サーバー>` を動かせば、サーバーで表示した URL をそのまま開けます。ループバックではないアドレスだけで待ち受ける daemon の URL は、トークンを暗号化せずに送ることになるので表示しません
+- 画面そのもの（HTML や JavaScript）は、トークンなしで誰にでも返します。リポジトリや実行の情報は入っていません
+- ソースから動かすときは、先に `pnpm build` で画面をビルドしておきます。ビルドし直した画面は、daemon を起動し直すと出ます
+
 #### root で動かすとき
 
 root で（`sudo` などで）動いていて、リポジトリの最上位、`.kantoku/`（シンボリックリンクなら、その先）、git のディレクトリのどれか 1 つでも持ち主が root でなければ、`run`・`rerun`・`clean`・`daemon start`・`init` は、何もせずに終了コード 1 で終わります。root のファイル（`.kantoku/` の記録とログ、`.git/` のブランチや設定など）が残り、持ち主が使えなくなることがあるためです。
@@ -429,7 +448,7 @@ pnpm install
 | `pnpm test`                 | テスト（Vitest）                                                        |
 | `pnpm lint` / `pnpm format` | lint と整形（Biome）                                                    |
 | `pnpm typecheck`            | 型チェック                                                              |
-| `pnpm build`                | `packages/*/dist` にビルド                                              |
+| `pnpm build`                | `packages/*/dist` にビルド（画面は、daemon の `dist/web` にも写す）     |
 
 テストは本物のエージェントを使わず、シェルコマンドのエージェント（`command`）で動かします。
 

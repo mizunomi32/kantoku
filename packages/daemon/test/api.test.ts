@@ -1,6 +1,8 @@
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
+import http from "node:http";
 import { connect, type Socket } from "node:net";
+import path from "node:path";
 import { attemptLogPath } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { sseReader } from "../../api/test/helpers.ts";
@@ -536,7 +538,11 @@ describe("daemon の API", () => {
     const PIPELINED = 20;
     const get = (route: string, token: string) =>
       `GET ${route} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n\r\n`.repeat(PIPELINED);
-    async function restart(options: { maxConnections?: number; connectionTimeoutMs?: number }) {
+    async function restart(options: {
+      maxConnections?: number;
+      connectionTimeoutMs?: number;
+      webDir?: string;
+    }) {
       await daemon.stop();
       daemon = await startDaemon({ repo, killGraceMs: 200, log: () => {}, ...options });
       auth = { Authorization: `Bearer ${daemon.info.token}` };
@@ -596,6 +602,44 @@ describe("daemon の API", () => {
       await connection();
       await vi.waitFor(() => expect(idle.closed || used.closed).toBe(true), { timeout: 10_000 });
       expect(used.closed).toBe(false);
+    });
+
+    test("画面のたくさんのファイルを、ブラウザと同じ 6 本の接続で受け取れる。パスで置き場の外には出られない", async () => {
+      const webDir = path.join(repo, "ui");
+      await mkdir(path.join(webDir, "assets"), { recursive: true });
+      await writeFile(path.join(webDir, "index.html"), "INDEX");
+      const names = Array.from({ length: 40 }, (_, i) => `/assets/f${i}-abc.js`);
+      for (const name of names) await writeFile(path.join(webDir, name), name.repeat(5000));
+      await restart({ maxConnections: 8, webDir });
+      // 流れ続ける接続を開いたまま (画面が開いているとき) でも読める
+      const sse = await events();
+      expect(await sse.nextEvent()).toMatchObject({ event: "ready" });
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 6 });
+      const load = (route: string) =>
+        new Promise<string>((resolve, reject) => {
+          // http.get の path は、URL と違って正規化されずに、そのまま送られる
+          http
+            .get({ host: "127.0.0.1", port: daemon.info.port, path: route, agent }, (res) => {
+              let text = "";
+              res.setEncoding("utf8");
+              res.on("data", (part) => {
+                text += part;
+              });
+              res.on("end", () => resolve(text));
+              res.on("error", reject);
+            })
+            .on("error", reject);
+        });
+      try {
+        expect(await load("/")).toBe("INDEX");
+        expect(await Promise.all(names.map(load))).toEqual(names.map((name) => name.repeat(5000)));
+        for (const route of ["/../README.md", "/assets/../../README.md", "/..%2fREADME.md", "//README.md"]) {
+          expect(await load(route)).not.toContain("# test");
+        }
+      } finally {
+        agent.destroy();
+        await sse.cancel();
+      }
     });
 
     test("ふつうの応答を受け取らない相手は、決めた時間で切る", async () => {

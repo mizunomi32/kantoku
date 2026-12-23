@@ -91,12 +91,24 @@ describe("参照用のトークン", () => {
   test("GET /api/health は scope: read と daemon の情報を返す", async () => {
     const res = await app().request("/api/health", { headers: read });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, scope: "read", idempotencyKey: true, ...info() });
+    expect(await res.json()).toEqual({
+      ok: true,
+      scope: "read",
+      idempotencyKey: true,
+      web: false,
+      ...info(),
+    });
   });
 
   test("すべてを許すトークンの GET /api/health は scope: full", async () => {
     const res = await app().request("/api/health", { headers: full });
-    expect(await res.json()).toEqual({ ok: true, scope: "full", idempotencyKey: true, ...info() });
+    expect(await res.json()).toEqual({
+      ok: true,
+      scope: "full",
+      idempotencyKey: true,
+      web: false,
+      ...info(),
+    });
   });
 
   test("実行の一覧と詳細を読める", async () => {

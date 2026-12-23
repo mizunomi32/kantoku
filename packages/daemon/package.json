@@ -14,6 +14,9 @@
   "files": [
     "dist"
   ],
+  "scripts": {
+    "prepack": "node ../../scripts/copy-web.mjs --required"
+  },
   "engines": {
     "node": ">=26"
   },
