@@ -120,6 +120,70 @@ describe("daemon の API", () => {
     expect(await again.json()).toMatchObject({ error: { code: "run_not_running" } });
   });
 
+  test("参照用のトークンでは、イベントとログを読めるが、投入と取り消しはできない", async () => {
+    const read = { Authorization: `Bearer ${daemon.info.readToken}` };
+    const health = await fetch(`${daemon.url}/api/health`, { headers: read });
+    expect(await health.json()).toMatchObject({ ok: true, scope: "read", repo });
+
+    // 投入は断られ、実行は作られない
+    const refused = await fetch(`${daemon.url}/api/runs`, {
+      method: "POST",
+      headers: { ...read, "Content-Type": "application/json" },
+      body: JSON.stringify({ config: yaml("echo a > a.txt") }),
+    });
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ error: { code: "forbidden" } });
+    expect(daemon.store.listRuns()).toEqual([]);
+
+    // すべてを許すトークンで投入した実行を、参照用のトークンで見る
+    const res = await fetch(`${daemon.url}/api/events`, { headers: read });
+    expect(res.status).toBe(200);
+    const sse = sseReader(res);
+    expect(await sse.nextEvent()).toMatchObject({ event: "ready" });
+    const { runId } = (await (await submit({ config: yaml("echo hello; exec sleep 30") })).json()) as {
+      runId: string;
+    };
+    for (;;) {
+      const message = await sse.nextEvent();
+      if (!message) throw new Error("task.attempt の前に閉じられました");
+      if (message.event === "task.attempt") break;
+    }
+
+    // 取り消しは断られ、実行は動き続ける
+    const cancel = (headers: Record<string, string>) =>
+      fetch(`${daemon.url}/api/runs/${runId}/cancel`, { method: "POST", headers });
+    const denied = await cancel(read);
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ error: { code: "forbidden" } });
+    expect(daemon.manager.active()).toContain(runId);
+
+    const list = await fetch(`${daemon.url}/api/runs`, { headers: read });
+    expect(await list.json()).toMatchObject({ runs: [{ id: runId, status: "running" }] });
+
+    // ログを追う。エージェントの出力が届く
+    const log = await fetch(`${daemon.url}/api/runs/${runId}/tasks/a/attempts/1/log?follow=1`, {
+      headers: read,
+    });
+    expect(log.status).toBe(200);
+    const logSse = sseReader(log);
+    const first = await logSse.nextEvent();
+    expect(first).toMatchObject({ event: "log" });
+    expect(JSON.parse(first?.data ?? "{}")).toMatchObject({ text: expect.stringContaining("hello") });
+
+    expect((await cancel(auth)).status).toBe(202);
+    const seen = await untilFinished(sse, runId);
+    expect(seen.at(-1)?.data).toMatchObject({ runId, status: "interrupted" });
+    await sse.cancel();
+    await logSse.cancel();
+    await daemon.manager.wait(runId);
+
+    const plain = await fetch(`${daemon.url}/api/runs/${runId}/tasks/a/attempts/1/log`, { headers: read });
+    expect(plain.status).toBe(200);
+    expect(await plain.text()).toContain("hello");
+    const run = await fetch(`${daemon.url}/api/runs/${runId}`, { headers: read });
+    expect(await run.json()).toMatchObject({ run: { id: runId, status: "interrupted" } });
+  });
+
   test("タスクファイルが正しくなければ 400 で、実行を作らない", async () => {
     const res = await submit({ config: "tasks: []\n" });
     expect(res.status).toBe(400);
