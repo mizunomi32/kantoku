@@ -2,7 +2,7 @@
 
 この文書は、実装を始める前に決めた方針と、実装してわかったことをまとめたものです。実装を進める中で変わった点は、この文書も合わせて更新します。
 
-**現在の状況**: フェーズ 0（MVP）と、フェーズ 1 の daemon・API・CLI からの利用（`daemon`、`run` の投入、`cancel`、`status --watch`、`logs -f`）を実装済み。`packages/core`・`packages/api`・`packages/daemon`・`packages/cli` があります。
+**現在の状況**: フェーズ 0（MVP）と、フェーズ 1 の daemon・API・CLI からの利用（`daemon`、`run` の投入、`cancel`、`status --watch`、`logs -f`）を実装済み。フェーズ 2 は Web UI の土台まで。`packages/core`・`packages/api`・`packages/daemon`・`packages/cli`・`packages/shared`・`packages/web` があります。
 
 ## 1. 目的
 
@@ -42,6 +42,7 @@ packages/
   api      … Hono。daemon の状態を返し、SSE / WebSocket で配信する。ビルドした web も配信する
   web      … TanStack Router + Query の SPA
   cli      … コマンドラインから実行・確認する
+  shared   … cli と web の両方で使う処理（SSE の読み取り）。Node にもブラウザにも依存しない
 ```
 
 ### 方針
@@ -493,7 +494,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 
 | モジュール       | 役割                                                                                   |
 | ---------------- | -------------------------------------------------------------------------------------- |
-| `client.ts`      | `.kantoku/daemon.json` を読んで daemon を探し、API を呼ぶ。SSE を 1 件ずつ読む         |
+| `client.ts`      | `.kantoku/daemon.json` を読んで daemon を探し、API を呼ぶ（SSE の読み取りは `shared`） |
 | `watch.ts`       | `status --watch`。daemon のイベントか、DB の読み直しで状態を追う                       |
 | `screen.ts`      | 表示先。端末なら画面の描き直し、端末でなければ変わった行の追記                         |
 | `logs.ts`        | `logs`。ログの場所を決めて出す。追従は daemon の SSE か、ファイルの読み直し            |
@@ -594,6 +595,36 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - `-j` は、daemon に任せるときも CLI の中で実行するときも、タスクファイルの `concurrency` と同じ 1〜32（core の `MAX_CONCURRENCY`）だけを受け付ける
 - `cancel` は、実行 ID を省略すると、記録が `running` の最新のものを選ぶ。それが daemon の動かしているものでなくても、別の実行を黙って選び直さない（選んだ ID と、止められない理由を伝える）
   - 応答を受け取れなかったときは、送り直さずに、届いたかどうか分からないことを伝える
+
+### Web UI の土台（フェーズ 2）
+
+`packages/web` は、Vite でビルドする React の SPA。ビルドすると `packages/web/dist` に、`index.html` と、名前にハッシュの入った `assets/` の下のファイルができる。
+
+| モジュール           | 役割                                                                            |
+| -------------------- | ------------------------------------------------------------------------------- |
+| `src/session.ts`     | トークンの持ち主。URL から受け取り、`sessionStorage` に置き、401 なら捨てる     |
+| `src/api/request.ts` | トークンを付けて要求を送る。失敗を `ApiFailure` と `ConnectionFailure` に分ける |
+| `src/api/client.ts`  | `hc<AppType>` の型付きのクライアント。応答は `call` で読む                      |
+| `src/api/stream.ts`  | SSE を受け取り続け、切れたら繋ぎ直す                                            |
+| `src/api/events.ts`  | `/api/events` を受け取る。状態を取り直す合図と、イベントに分ける                |
+| `src/router.tsx`     | 画面の URL                                                                      |
+| `src/components/`    | 共通の部品（枠、状態の表示、失敗・読み込み中・空の表示、トークンの入力）        |
+| `build-check.ts`     | ビルドした画面が、下の決まりに合っているかを確かめる                            |
+
+- トークンは `#token=...` で受け取る。`history.replaceState` で、履歴の項目を増やさずに URL から消す。ルーターが URL を読むより先に行う。開いたままのタブに新しい URL を貼り付けると、`#` より後ろしか違わないときは画面が読み直されないので、`popstate` と `hashchange` でも受け取る
+  - `sessionStorage` に置くので、タブを閉じると消える。トークンの形（Bearer に使える文字だけ）でないものは使わない
+  - ブラウザ自身の閲覧の記録に、開いた瞬間の URL が残るかどうかは、画面からは決められない
+- トークンを送るのは `authorizedFetch` だけ。`Authorization` ヘッダーに入れ、同じオリジンにしか送らず、転送には従わない。401 が返ったら、そのトークンを捨てて、理由と一緒に入力欄に戻す。その間に別のトークンに替わっていれば（遅れて届いた 401）、何もしない
+- トークンが替わるたびに `QueryClient` を作り直し、前のトークンで取った内容を残さない
+- `@kantoku/api` から import するのは型だけ。値を import すると Node のコードが入る。ビルドの最後に `build-check.ts` が、まとめたモジュールの一覧を見て、サーバー側のパッケージか Node のモジュールがあれば失敗させる
+- 配信のときに付ける CSP で動くよう、インラインのスクリプトとスタイルを `index.html` に置かず（これもビルドで確かめる）、小さなファイルも `data:` の URL にしない。`script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'` で動く。React の `style` 属性は CSSOM で設定されるので、`'unsafe-inline'` は要らない
+- SSE: 切れたら、最後に受け取った `id` を `Last-Event-ID` に入れて繋ぎ直す。1 秒から始めて、失敗が続けば倍々に 15 秒まで延ばす。45 秒のあいだ何も届かなければ、切れたものとして扱う
+  - タブが見えていない間は閉じる（ブラウザは 1 つの相手に 6 本ほどしか同時に繋がないため）。見えるようになったら、続きから繋ぎ直す
+  - `/api/events` の `end`（daemon の停止）では、止まったことを画面に伝えたうえで繋ぎ直しを続ける。daemon が起動し直していれば 401 になり、入力欄に戻る
+  - 401・409 など、送り直しても変わらない失敗では繋ぎ直さない。429（接続の上限）と 5xx は、待って繋ぎ直す
+- SSE の読み取り（`readSse`）は `packages/shared` に置き、CLI と共有する。`shared` は依存を持たず、Node の型を入れずにビルドする（Node にしかないものを使うと失敗する）
+- `packages/web` の依存は、すべて `devDependencies` に置く。ビルドした画面にまとめて入るので、配るときに入れる必要がない
+- テストは jsdom で動かす。型チェックは、ブラウザ向けの設定（`packages/web/tsconfig.json`）で別に行う
 
 ### 開発環境の決めごと
 

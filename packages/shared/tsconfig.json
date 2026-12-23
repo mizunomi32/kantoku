@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    // Node の型を入れない。ブラウザでも使うので、Node にしかないものを使うとビルドで失敗するようにする
+    "types": [],
+    "lib": ["ES2024", "DOM", "DOM.AsyncIterable"]
+  },
+  "include": ["src"]
+}

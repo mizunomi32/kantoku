@@ -1,0 +1,298 @@
+/* 明るい表示と暗い表示の色は、light-dark() で 1 か所に並べる。どちらも文字との比は 4.5 以上にする */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#fbfbfa, #16181a);
+  --surface: light-dark(#ffffff, #1e2124);
+  --text: light-dark(#1d2125, #e4e6e8);
+  --muted: light-dark(#59626b, #a0a8b0);
+  --line: light-dark(#dcdfe2, #363b40);
+  --control-line: light-dark(#7d868f, #7b848d);
+  --accent: light-dark(#1f5f8b, #7dbbe6);
+  --on-accent: light-dark(#ffffff, #10202c);
+  --ok: light-dark(#1f6b3f, #7ccb97);
+  --warn: light-dark(#7d5300, #e2b45c);
+  --bad: light-dark(#a92c22, #f29a90);
+  --bad-surface: light-dark(#fdf3f2, #2c1f1e);
+
+  font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif;
+  line-height: 1.7;
+  background: var(--bg);
+  color: var(--text);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+h1 {
+  margin: 0 0 1.25rem;
+  font-size: 1.375rem;
+  line-height: 1.4;
+}
+
+p {
+  margin: 0;
+}
+
+a {
+  color: var(--accent);
+}
+
+/* 長いパスや ID が、画面の幅からはみ出さないように折り返す */
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+main {
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 1.75rem 1.25rem 4rem;
+}
+
+/* 本文へ移動したときに、本文全体を囲む枠は出さない */
+main:focus {
+  outline: none;
+}
+
+button,
+input {
+  min-height: 2.75rem;
+  padding: 0.375rem 0.875rem;
+  border: 1px solid var(--control-line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--accent);
+}
+
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* 枠 */
+.header {
+  display: flex;
+  align-items: center;
+  gap: 0.875rem;
+  min-height: 3.25rem;
+  /* 本文の左端とそろえる */
+  padding: 0 max(1.25rem, calc((100% - 64rem) / 2 + 1.25rem));
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.brand {
+  color: inherit;
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.header-repo {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.header-scope {
+  flex: none;
+  margin-left: auto;
+  padding: 0 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.skip {
+  position: absolute;
+  top: 0.5rem;
+  left: 0.5rem;
+  padding: 0.25rem 0.75rem;
+  background: var(--surface);
+}
+
+.skip:not(:focus) {
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+/* 状態 */
+.status {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.375rem;
+}
+
+.status svg {
+  flex: none;
+  align-self: center;
+  width: 0.8125rem;
+  height: 0.8125rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.status-neutral {
+  color: var(--muted);
+}
+.status-active {
+  color: var(--accent);
+}
+.status-ok {
+  color: var(--ok);
+}
+.status-warn {
+  color: var(--warn);
+}
+.status-bad {
+  color: var(--bad);
+}
+
+/* お知らせ・読み込み中・空 */
+.notice {
+  margin-bottom: 1.5rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.notice button {
+  margin-top: 0.75rem;
+}
+
+.notice-bad {
+  border-color: var(--bad);
+  background: var(--bad-surface);
+}
+
+.notice-title {
+  color: var(--bad);
+  font-weight: 650;
+}
+
+.loading {
+  color: var(--muted);
+  animation: appear 0.2s 0.3s both;
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
+.empty {
+  padding: 2.5rem 1rem;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.empty-title {
+  color: var(--text);
+  font-weight: 650;
+}
+
+/* 項目名と値の並び */
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.625rem 2rem;
+  margin: 0;
+}
+
+.facts dt {
+  color: var(--muted);
+}
+
+.facts dd {
+  min-width: 0;
+  margin: 0;
+}
+
+@media (max-width: 30rem) {
+  main {
+    padding: 1.25rem 1rem 3rem;
+  }
+
+  .header {
+    padding: 0 1rem;
+  }
+
+  .facts {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+
+  .facts dd + dt {
+    margin-top: 0.875rem;
+  }
+}
+
+/* トークンの入力 */
+.token {
+  max-width: 32rem;
+  padding-top: 12vh;
+}
+
+.token form {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.token label {
+  font-weight: 650;
+}
+
+.token input {
+  width: 100%;
+}
+
+.token input[aria-invalid="true"] {
+  border-color: var(--bad);
+}
+
+.token .primary {
+  justify-self: start;
+  margin-top: 0.75rem;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.field-error {
+  color: var(--bad);
+}

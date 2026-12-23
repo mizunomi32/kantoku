@@ -1,0 +1,20 @@
+{
+  "name": "@kantoku/shared",
+  "version": "0.1.0",
+  "description": "CLI と Web UI の両方で使う処理。Node にもブラウザにも依存しない",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=26"
+  }
+}

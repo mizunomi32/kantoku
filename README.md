@@ -430,8 +430,29 @@ pnpm install
 | `pnpm lint` / `pnpm format` | lint と整形（Biome）                                                    |
 | `pnpm typecheck`            | 型チェック                                                              |
 | `pnpm build`                | `packages/*/dist` にビルド（画面は、daemon の `dist/web` にも写す）     |
+| `pnpm dev`                  | Web UI の開発サーバーを動かす（下の説明を参照）                         |
 
 テストは本物のエージェントを使わず、シェルコマンドのエージェント（`command`）で動かします。
+
+### Web UI の開発
+
+`packages/web` が Web UI です（まだ土台だけで、接続先の daemon の情報を表示します）。開発サーバーは、`/api` への要求を、動いている daemon に中継します。
+
+1. 試すリポジトリで、ポートを決めて daemon を起動します。
+
+   ```bash
+   kantoku daemon start --port 4310
+   ```
+
+2. kantoku のリポジトリで、開発サーバーを動かします。daemon が別のポートなら、`KANTOKU_DAEMON_URL=http://127.0.0.1:<ポート>` を付けます（トークンを暗号化せずに送るので、このマシンの中の daemon にしか中継しません）。
+
+   ```bash
+   pnpm dev
+   ```
+
+3. 表示された URL（`http://localhost:5173/`）を開き、試すリポジトリの `.kantoku/daemon.json` にある `token`（すべての操作）か `readToken`（参照のみ）を入力します。URL の後ろに `#token=<トークン>` を付けて開くこともできます。
+
+トークンは daemon を起動するたびに変わります。`token` を知っている人は任意のコマンドを実行できるので、`--host` を付けて開発サーバーを外に公開しないでください。
 
 ## 注意
 
