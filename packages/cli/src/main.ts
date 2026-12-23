@@ -36,11 +36,19 @@ let interrupts = 0;
 let viewOnly = false;
 // コマンドの処理が終わった (残っているのは、書きかけの出力だけ)
 let settled = false;
+// 頼まれたことは、もう終わった (Io.completed)。残っているのは、結果を伝えることだけ
+let completed = false;
+/** もう終わっていれば、シグナルでは何も中断しない。結果も書き終えているか、受け手が読まないだけなら、待たずに終わる */
+const ignoreIfCompleted = () => {
+  if (completed && settled) process.exit(exitCode());
+  return completed;
+};
 /** 見るだけのコマンドの処理が終わったあとに届いたシグナルは、すぐ終わらせる。受け手が読まなければ、待っても終わらない */
 const exitIfOnlyOutputRemains = () => {
   if (viewOnly && settled) process.exit(130);
 };
 const onSigint = () => {
+  if (ignoreIfCompleted()) return;
   exitIfOnlyOutputRemains();
   interrupts++;
   if (interrupts === 1) {
@@ -53,6 +61,7 @@ const onSigint = () => {
   }
 };
 const onSigterm = () => {
+  if (ignoreIfCompleted()) return;
   exitIfOnlyOutputRemains();
   controller.abort("SIGTERM");
 };
@@ -62,6 +71,7 @@ const onSigterm = () => {
  * 端末を元に戻してから、そのままこのシグナルで終わる
  */
 const onSighup = () => {
+  if (ignoreIfCompleted()) return;
   if (held.size > 0) {
     controller.abort("SIGHUP");
     return;
@@ -85,8 +95,14 @@ let released = false;
 // シグナルを受けるのは、別画面に切り替えている間だけ (run などは、既定の動作のまま)
 suspendOnSignal(process);
 
-// Ctrl-\ (SIGQUIT)。別画面のまま終わらないよう、端末を元に戻してから、同じシグナルで終わる
-restoreOnSignal(process, ["SIGQUIT"]);
+// Ctrl-\ (SIGQUIT)。すぐに終わらせる合図なので、止まるのを待たず、記録も閉じない。ただし、エージェントと起動しかけの daemon は
+// 別のプロセスグループで動いていて、何もせずに終わると残るので、SIGKILL を送ってから、同じシグナルで終わる
+// (設定されていればコアダンプも残る)。フォアグラウンドの daemon も、このシグナルは自分で受けないので、ここで扱う。
+// 別画面のまま終わらないよう、端末も元に戻す
+restoreOnSignal(process, ["SIGQUIT"], () => {
+  killHeld();
+  restoreTerminal();
+});
 
 /** 端末の前面で動いているか。Linux では /proc から読める。ほかでは分からない (undefined) */
 const foreground = (): boolean | undefined => {
@@ -137,7 +153,8 @@ const writer = (stream: NodeJS.WriteStream) => (s: string) => {
 
 let code = 1;
 /** 終了コード。成功していても、結果を出せなかったら 1 にする */
-const exitCode = () => (controller.signal.aborted ? 130 : code === 0 && stdoutFailed ? 1 : code);
+const exitCode = () =>
+  controller.signal.aborted && !completed ? 130 : code === 0 && stdoutFailed ? 1 : code;
 try {
   code = await run();
 } catch (e) {
@@ -150,6 +167,20 @@ process.exitCode = exitCode();
 // 中断された見るだけのコマンドは、それを待たずに終わる (run は、最後の報告を書き終えるまで待つ)
 settled = true;
 if (viewOnly && controller.signal.aborted) process.exit();
+// 自然に終わるのに任せると、Node が片付ける途中でシグナルの処理が外れ、そこに届いたシグナルで落ちたことになる。
+// 終わったコマンドは、出力を書き終えてから、自分で終わる。標準出力の失敗は標準エラー出力に伝えるので、標準出力が先
+if (completed) {
+  void flushed(process.stdout)
+    .then(() => flushed(process.stderr))
+    .then(() => process.exit(exitCode()));
+}
+
+/** ここまでの出力を書き終えるか、書けないと分かるまで待つ。書けなかったことの処理 (error イベント) は、write の返事のあとに動く */
+function flushed(stream: NodeJS.WriteStream): Promise<void> {
+  return new Promise((resolve) => {
+    stream.write("", () => setImmediate(resolve));
+  });
+}
 
 function run(): Promise<number> {
   return main(process.argv.slice(2), {
@@ -175,6 +206,9 @@ function run(): Promise<number> {
     holdProcesses: (kill) => {
       held.add(kill);
       return () => held.delete(kill);
+    },
+    completed: () => {
+      completed = true;
     },
     outputClosed: outputClosed.signal,
     // TERM=dumb の端末は ANSI のエスケープを解釈しないので、パイプと同じ追記にする

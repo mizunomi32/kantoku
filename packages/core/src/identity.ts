@@ -117,9 +117,13 @@ export function ownStartTime(
  * - "other": その daemon のプロセスは、ここにはもうない。その pid にはシグナルを送らない
  * - "unknown": 比べるものがない (前の版や、/proc のない環境が書いたもの)。pid の有無と応答で判断する
  *
- * connect: ネットワークの名前空間が違えば false。読む側から見える同じアドレスとポートは、daemon のものではない (ほかの利用者が
+ * connect: 起動 ID かネットワークの名前空間が違えば false。読む側から見える同じアドレスとポートは、daemon のものではない (ほかの利用者が
  * 待ち受けているかもしれない) ので、トークンを送らない。応答で確かめられないので、process は値がそろっているときだけ "same" / "other" になる。
- * "gone" も、確かめる相手がもういないので false
+ * 起動 ID が違えば、ネットワークの名前空間の番号が同じでも false。番号は 1 つのカーネルの中でしか意味を持たず、別のマシンや
+ * 再起動の前のものと、たまたま同じになる。起動 ID を別に見せるコンテナがホストのネットワークを使っているときも、別のマシンと
+ * 見分けられないので、つながない (受け入れている制限)。"gone" は、起動 ID が違うときだけなので、いつも false
+ *
+ * otherBoot: 起動 ID が、両方にあって違う。つながない理由を伝えるため
  *
  * here: 起動 ID と pid の名前空間が、どちらも両方にあって同じ。同じマシンの、同じ pid の名前空間で動いた daemon と言える。
  * 「違うとは言えない」(どちらかにない) より強い。応答で確かめずに "same" / "other" を信じてよいのは、これが true のときだけ
@@ -127,6 +131,7 @@ export function ownStartTime(
 export interface Sight {
   process: "gone" | "hidden" | "same" | "other" | "unknown";
   connect: boolean;
+  otherBoot: boolean;
   here: boolean;
 }
 
@@ -145,7 +150,8 @@ export function sight(
   const here = samePidNs && info.bootId !== undefined && info.bootId === self.bootId;
   const seen = (process: Sight["process"]): Sight => ({
     process,
-    connect: process !== "gone" && !netDiffers,
+    connect: !bootDiffers && !netDiffers,
+    otherBoot: bootDiffers,
     here,
   });
   if (bootDiffers) {
@@ -215,13 +221,21 @@ export interface ExecutorView {
   self: ProcessIdentity;
   procStat: (pid: number) => string | undefined;
   isAlive: (pid: number) => boolean;
+  /** 読む側のプロセス自身の pid */
+  pid?: number;
   /** 読む側がいまロックしている daemon.lock の ID (daemon だけ) */
   heldLock?: string;
 }
 
 export function ownView(extra: Partial<ExecutorView> = {}): ExecutorView {
   const self = extra.self ?? ownIdentity();
-  return { self, procStat: (pid) => readProcStat(self, pid), isAlive: processAlive, ...extra };
+  return {
+    self,
+    procStat: (pid) => readProcStat(self, pid),
+    isAlive: processAlive,
+    pid: process.pid,
+    ...extra,
+  };
 }
 
 /** 記録にある実行を動かしていたプロセスが、読む側からどう見えるか */
@@ -254,6 +268,11 @@ export interface ExecutorSight {
  *   daemon は動いている間ずっとロックを持つので、同じカーネル (起動 ID が同じ) の同じファイルのロックを取れたなら、その daemon は終わっている。
  *   ファイルの番号まで比べるのは、daemon.lock を消して作り直すと、別々のロックになるため (開いているファイルの番号は使い回されない)。
  *   PID 1 に限るのは、そうでない daemon が落ちても、エージェントはその名前空間に残っているかもしれないため
+ * - 起動 ID だけが違い、pid も pid の名前空間も daemon.lock も、いまロックしているこの daemon 自身と同じなら dead。daemon が PID 1 で
+ *   動く仮想マシンを再起動したとき、開始時刻 (起動からの時間) まで同じになり、sight では動いているものと見分けられない。
+ *   名前空間の番号は同じカーネルの中で重ならないので、同じ番号の名前空間の同じ pid で前に動いていたものは、もういない。
+ *   ロックも比べるのは、このプロセスの中で daemon とは別に動いている実行 (runTasks など) と、同じ番号を持つ別のマシンのものを
+ *   除くため。記録の開始時刻が同じなので、別のプロセスだったとまでは言えず、残ったエージェントは別に確かめる
  *
  * pid 1 以下には、確認 (シグナル 0) も含めてシグナルを送らない
  */
@@ -283,8 +302,10 @@ export function sightExecutor(
       const lockTaken = daemonLock !== undefined && daemonLock === view.heldLock;
       const sameBoot = bootId !== undefined && bootId === view.self.bootId;
       if (pid === 1 && sameBoot && lockTaken) return seen("dead", true);
+      const sameNs = executor.pidNs !== undefined && executor.pidNs === view.self.pidNs;
+      if (see.otherBoot && sameNs && pid === view.pid && lockTaken) return seen("dead");
       // 同じ名前空間なのに、/proc や起動 ID で確かめられないだけなら、下で pid の有無を見る
-      if (executor.pidNs === undefined || executor.pidNs !== view.self.pidNs) return unsure("hidden");
+      if (!sameNs) return unsure("hidden");
       break;
     }
     case "other":

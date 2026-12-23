@@ -843,7 +843,7 @@ class TaskRunner {
       // 何が残ったかを失敗に含めて返す。残したのは、消すと失うものがあるかもしれないからなので、ブランチごと消すコマンドは勧めない
       const reason = messageOf(e);
       const err = new Error(
-        `${reason} (作った ${left.join(" と ")} を残しました。post-checkout フックなどのコミットや変更があるかもしれないので、先に中を確かめてください。確かめたあと、worktree は kantoku clean ${runId} で片付けられます。ブランチは残ります)`,
+        `${reason} (作った ${left.join(" と ")} を残しました。post-checkout フックなどのコミットや変更があるかもしれないので、先に中を確かめてください。確かめたあと、worktree は kantoku clean ${runId} で片付けられます (片付けられないときは、理由を表示します)。ブランチは残ります)`,
         {
           cause: e,
         },
