@@ -754,11 +754,11 @@ describe("Store", () => {
     expect(attempt()?.unstopped).toBe("止められません");
   });
 
-  test("版 7 の DB を開くと off_branch を足し、前からあるタスクは「分からない」に読む", async () => {
+  test("版 9 の DB を開くと off_branch を足し、前からあるタスクは「分からない」に読む", async () => {
     const file = path.join(await tempDir("store"), "kantoku.db");
     const raw = new DatabaseSync(file);
-    for (const sql of MIGRATIONS.slice(0, 7)) raw.exec(sql);
-    raw.exec("PRAGMA user_version = 7");
+    for (const sql of MIGRATIONS.slice(0, 9)) raw.exec(sql);
+    raw.exec("PRAGMA user_version = 9");
     raw.exec(`
       INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at)
       VALUES ('old', '/repo', 'main', 'abc', 'k.yaml', 1, 'completed', '2026-12-20T09:00:00.000Z');
@@ -971,5 +971,146 @@ describe("Store", () => {
     const store = Store.forRepo(dir);
     stores.push(store);
     expect(store.file).toBe(path.join(dir, ".kantoku", "kantoku.db"));
+  });
+});
+
+describe("動かしているプロセスの記録", () => {
+  const endedAt = "2026-12-20T12:00:00.000Z";
+  const startedAt = "2026-12-20T10:00:00.000Z";
+  const self = { startTime: "900", pidNs: "pid:[1]", bootId: "boot", timeNs: "time:[1]", procTrusted: true };
+  const executor = { startTime: "100", pidNs: "pid:[1]", bootId: "boot", timeNs: "time:[1]" };
+  const statOf = (pid: number, startTime: string) =>
+    `${pid} (node) S ${Array(18).fill("0").join(" ")} ${startTime} 0`;
+
+  function seedWith(store: Store, id: string, pid: number, mark: object = executor, group?: number) {
+    seed(store, id, startedAt, pid);
+    const run = store.getRun(id);
+    if (!run) throw new Error("no run");
+    store.db.prepare("DELETE FROM runs WHERE id = ?").run(id);
+    store.createRun({ ...run, executor: mark });
+    if (group !== undefined) {
+      store.startAttempt(id, "a-task", 1, startedAt);
+      store.db.prepare("UPDATE attempts SET pid = ? WHERE run_id = ?").run(group, id);
+    }
+  }
+  const recover = (store: Store, view: object = {}) =>
+    store.recoverInterrupted(
+      endedAt,
+      () => true,
+      () => true,
+      // どの pid にも、開始時刻 900 のプロセスがいる
+      { self, procStat: (pid: number) => statOf(pid, "900"), ...view },
+    );
+
+  test("登録した値を、そのまま返す", () => {
+    const store = open();
+    seedWith(store, "run-1", 1, { ...executor, daemonLock: "8:42" });
+    expect(store.getRun("run-1")?.executor).toEqual({ ...executor, daemonLock: "8:42" });
+  });
+
+  test("同じ pid (再起動したコンテナの PID 1) と使い回された pid の、前の代の実行を片付ける", () => {
+    const store = open();
+    seedWith(store, "first", 1, executor, 30);
+    seedWith(store, "reused", 50);
+    // 親は終わっていても、同じ名前空間にエージェントのグループが残っている
+    seedWith(store, "child", 50, executor, 60);
+    seedWith(store, "mine", 70, { ...executor, startTime: "900" });
+    expect(recover(store).sort()).toEqual(["first", "reused"]);
+    expect(store.getRun("reused")).toMatchObject({ status: "interrupted", recoveredAt: endedAt });
+    // コンテナごと終わっているので、残ったプロセスを疑う印は入れない
+    expect(store.getRun("first")).toMatchObject({ status: "interrupted", endedAt });
+    expect(store.getRun("first")?.recoveredAt).toBeUndefined();
+  });
+
+  test("別のコンテナで動いているかもしれない実行は、pid がここになくても片付けない", () => {
+    const store = open();
+    const elsewhere = { ...executor, pidNs: "pid:[2]" };
+    seedWith(store, "other", 50, elsewhere);
+    seedWith(store, "other-1", 1, { ...elsewhere, daemonLock: "8:42" });
+    const none = { procStat: () => undefined, isAlive: () => false };
+    expect(recover(store, none)).toEqual([]);
+    expect(recover(store, { ...none, heldLock: "8:43" })).toEqual([]);
+    // その daemon が持っていたロックを取れたなら、その daemon のコンテナは終わっている
+    expect(recover(store, { ...none, heldLock: "8:42" })).toEqual(["other-1"]);
+  });
+
+  test("調べてから閉じるまでに登録し直された実行は、同じ ID でも片付けない", () => {
+    const store = open();
+    seed(store, "run-1", startedAt, 50);
+    const isAlive = () => {
+      store.db.prepare("DELETE FROM runs WHERE id = 'run-1'").run();
+      seed(store, "run-1", "2026-12-20T11:00:00.000Z", 51);
+      return false;
+    };
+    expect(store.recoverInterrupted(endedAt, isAlive, () => false)).toEqual([]);
+    expect(store.getRun("run-1")).toMatchObject({ status: "running", pid: 51 });
+  });
+
+  test("前の版の DB を開くと、値のない実行はそのまま残り、pid の有無だけで片付ける", async () => {
+    const file = path.join(await tempDir("db"), "kantoku.db");
+    const raw = new DatabaseSync(file);
+    for (const sql of MIGRATIONS.slice(0, 7)) raw.exec(sql);
+    raw.exec("PRAGMA user_version = 7");
+    raw.exec(`INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at, pid)
+              VALUES ('old', '/repo', 'main', 'abc', 'k.yaml', 1, 'running', '${startedAt}', 50)`);
+    raw.close();
+    const store = open(file);
+    expect(store.getRun("old")).toMatchObject({ pid: 50 });
+    expect(store.getRun("old")?.executor).toBeUndefined();
+    expect(recover(store)).toEqual([]);
+    expect(recover(store, { isAlive: () => false })).toEqual(["old"]);
+  });
+});
+
+describe("closeRun の照合", () => {
+  const at = "2026-12-20T12:00:00.000Z";
+  const startedAt = "2026-12-20T10:00:00.000Z";
+  const expected = { startedAt, pid: 50, claimed: true };
+
+  test.each([
+    ["登録した時刻", { ...expected, startedAt: "2026-12-20T09:00:00.000Z" }],
+    ["pid", { ...expected, pid: 51 }],
+    ["動かし始められたか", { ...expected, claimed: false }],
+  ])("%s が違えば閉じない", (_, expect_) => {
+    const store = open();
+    seed(store, "run-1", startedAt, 50);
+    store.claimRun("run-1", at);
+    expect(store.closeRun("run-1", at, { expect: expect_ })).toBe(false);
+    expect(store.getRun("run-1")?.status).toBe("running");
+    expect(store.closeRun("run-1", at, { expect: expected })).toBe(true);
+  });
+
+  test("止まったことを確かめていない説明は、起動した (しかけた) 終わっていない試行だけに入れ、前の説明を残す", () => {
+    const store = open();
+    seed(store, "run-1", startedAt, 50);
+    for (const attempt of [1, 2, 3, 4]) store.startAttempt("run-1", "a-task", attempt, startedAt);
+    store.db.exec(`
+      UPDATE attempts SET pid = 60, ended_at = '${at}' WHERE attempt = 1;
+      UPDATE attempts SET pid = 61 WHERE attempt = 2;
+      UPDATE attempts SET pid = ${PID_SPAWNING}, unstopped = '前から' WHERE attempt = 3;
+    `);
+    store.closeRun("run-1", at, { recovered: true, unstopped: "未確認" });
+    const run = store.getRun("run-1");
+    expect(run?.recoveredAt).toBe(at);
+    expect(run?.tasks.find((t) => t.id === "a-task")?.attempts.map((a) => a.unstopped)).toEqual([
+      undefined,
+      "未確認",
+      "前から",
+      undefined,
+    ]);
+  });
+
+  test("待たない指定なら、ほかの接続がロックしていてもすぐに失敗し、そのあとの書き込みは待つ設定に戻る", async () => {
+    const file = path.join(await tempDir("db"), "kantoku.db");
+    const store = open(file);
+    seed(store, "run-1", startedAt, 50);
+    const other = open(file);
+    other.db.exec("BEGIN IMMEDIATE");
+    const exec = vi.spyOn(store.db, "exec");
+    expect(() => store.closeRun("run-1", at, { wait: false })).toThrow(/locked/);
+    expect(exec.mock.calls[0]).toEqual(["PRAGMA busy_timeout = 0"]);
+    expect(store.db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+    other.db.exec("ROLLBACK");
+    expect(store.closeRun("run-1", at, { wait: false })).toBe(true);
   });
 });

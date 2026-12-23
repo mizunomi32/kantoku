@@ -1,18 +1,11 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type AgentAdapter, adapters as defaultAdapters } from "./agents.ts";
 import { type SavedWork, TaskBranch } from "./branch.ts";
 import type { AgentKind, RunConfig, TaskSpec } from "./config.ts";
-import {
-  addWorktree,
-  type DiffStat,
-  deleteBranch,
-  ensureExcluded,
-  removeWorktree,
-  repoRoot,
-  resolveCommit,
-} from "./git.ts";
+import { addWorktree, type DiffStat, ensureExcluded, repoRoot, resolveCommit } from "./git.ts";
+import { type ExecutorMark, ownExecutorMark } from "./identity.ts";
 import {
   appendLog,
   cutLogReason,
@@ -31,6 +24,7 @@ import {
   type Submission,
   type TaskStatus,
 } from "./store.ts";
+import { discardNewBranch, discardNewWorktree, placeTaken } from "./worktree.ts";
 
 /** イベントの中身。送るときに runId と時刻を付ける */
 export type OrchestratorEventData =
@@ -126,6 +120,8 @@ export interface PrepareOptions {
   baseCommit?: string;
   /** 投入ごとの印。同じ key の実行がもうあれば、登録せずに SubmissionExistsError を投げる */
   submission?: Submission;
+  /** 実行の記録に入れる、このプロセスを見分ける値。省略すると、いまのプロセスから読む (daemon は daemon.lock の ID も入れる) */
+  executor?: ExecutorMark;
 }
 
 export interface ExecuteOptions {
@@ -163,6 +159,8 @@ export interface PreparedRun {
   readonly repo: string;
   readonly baseCommit: string;
   readonly config: RunConfig;
+  /** 登録した時刻。同じ実行 ID の後継と取り違えずに記録を閉じるために、照らし合わせる */
+  readonly startedAt: string;
 }
 
 /**
@@ -373,6 +371,7 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
   // 登録した内容と動かす内容がずれないよう、呼び出し側の設定から切り離して凍結した写しを使う
   const snapshot = deepFreeze(structuredClone(config));
   await ensureExcluded(repo, ".kantoku/");
+  const executor = opts.executor ?? ownExecutorMark();
   const run = {
     id: runId,
     repo,
@@ -383,6 +382,7 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
     status: "running" as const,
     startedAt: now(),
     pid: process.pid,
+    executor,
     tasks: snapshot.tasks.map((t) => ({
       id: t.id,
       agent: t.agent,
@@ -392,7 +392,13 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
     })),
   };
   opts.store.createRun(run, opts.submission);
-  const prepared: PreparedRun = Object.freeze({ runId, repo, baseCommit, config: snapshot });
+  const prepared: PreparedRun = Object.freeze({
+    runId,
+    repo,
+    baseCommit,
+    config: snapshot,
+    startedAt: run.startedAt,
+  });
   issuedRuns.add(prepared);
   return prepared;
 }
@@ -708,21 +714,36 @@ class TaskRunner {
     await mkdir(taskDir, { recursive: true }).catch(() => {});
     const openTaskLog = opts.openLog ?? openLogFileInNewDir;
     const branch = branchName(runId, task.id);
-    await addWorktree(repo, worktree, branch, baseCommit);
+    // 作り始めることを、先に印と一緒に記録する。created を記録する前に落ちても、clean が、同じ印の付いたブランチを見つけて
+    // 片付けられる。印だけでは kantoku のものとはみなさないので、衝突した既存のものが clean の対象になることはない
+    const creationMark = randomUUID();
+    const taken = await placeTaken(repo, worktree);
+    const made = { repo, worktree, branch, mark: creationMark, commit: baseCommit, taken };
+    store.updateTask(runId, task.id, { creationMark });
+    try {
+      await addWorktree(repo, worktree, branch, baseCommit, creationMark);
+    } catch (e) {
+      // 作れなかった。ブランチだけができていれば消す。フックの失敗などで worktree やコミットが残ったときは、印を残して clean に任せる
+      try {
+        if (await discardNewBranch(made)) store.updateTask(runId, task.id, { creationMark: null });
+      } catch {
+        // 伝えるのは、作れなかった理由。印が残っても、clean が確かめ直す
+      }
+      throw e;
+    }
     // 既存のブランチや worktree と衝突して作れなかったものは、clean で消さない
     try {
-      store.updateTask(runId, task.id, { created: true });
+      store.updateTask(runId, task.id, { created: true, creationMark: null });
     } catch (e) {
-      // 作ったことを記録できなければ clean で消せないので、いま作ったものをここで消してから失敗を返す
-      // (作る前に記録すると、衝突した既存のものまで clean の対象になる)
+      // 作ったことを記録できなければ、いま作ったものをここで消してから失敗を返す (フックのコミットや変更があれば残す)
       const left: string[] = [];
-      await removeWorktree(repo, worktree, { force: true }).catch(() => left.push(`worktree ${worktree}`));
-      await deleteBranch(repo, branch).catch(() => left.push(`ブランチ ${branch}`));
+      if (!(await discardNewWorktree(made))) left.push(`worktree ${worktree}`);
+      if (!(await discardNewBranch(made))) left.push(`ブランチ ${branch}`);
       if (left.length === 0) throw e;
-      // 消せなかったものは clean でも見つからないので、何が残ったかを失敗に含めて返す
+      // 何が残ったかを失敗に含めて返す。残したのは、消すと失うものがあるかもしれないからなので、ブランチごと消すコマンドは勧めない
       const reason = messageOf(e);
       const err = new Error(
-        `${reason} (作った ${left.join(" と ")} を消せませんでした。手で消してください)`,
+        `${reason} (作った ${left.join(" と ")} を残しました。post-checkout フックなどのコミットや変更があるかもしれないので、先に中を確かめてください。確かめたあと、worktree は kantoku clean ${runId} で片付けられます。ブランチは残ります)`,
         {
           cause: e,
         },

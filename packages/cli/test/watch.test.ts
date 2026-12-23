@@ -183,7 +183,7 @@ describe("status --watch（daemon なし）", () => {
     expect(res.code).toBe(1);
     expect(res.stdout).toContain("20261221-100000-dead（実行中）");
     expect(res.stderr).toBe(
-      `実行 20261221-100000-dead を動かしていたプロセス（pid ${pid}）はもう動いていません。記録は実行中のままです\n`,
+      `実行 20261221-100000-dead を動かしていたプロセス（pid ${pid}）はもう動いていません。記録は実行中のままです（kantoku close 20261221-100000-dead で閉じられます）\n`,
     );
   });
 

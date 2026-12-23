@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync, readlinkSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { type Daemon, startDaemon } from "../src/daemon.ts";
 import {
@@ -11,6 +12,7 @@ import {
   daemonFilePath,
   writeDaemonFile,
 } from "../src/daemon-file.ts";
+import { daemonLockPath, tryDaemonLock } from "../src/ownership.ts";
 import { deadPid, initRepo } from "./helpers.ts";
 
 /** daemon.json の unlink に割り込む。ふだんは一瞬の、「消すと決めてから消すまで」の間を広げたり、消せなくしたりする */
@@ -187,4 +189,28 @@ describe("停止", () => {
     await expect(d.stop()).rejects.toThrow("stuck");
     expect(logs.join("\n")).toContain("daemon.json を消せません (EROFS)");
   });
+});
+
+test("ロックしている間に daemon.lock を差し替えられたら、別のファイルの ID を自分のものとして返さない", () => {
+  const file = daemonLockPath(repo);
+  const normal = tryDaemonLock(repo);
+  expect(normal?.id).toMatch(/^\d+:\d+$/);
+  normal?.release();
+
+  const exec = DatabaseSync.prototype.exec;
+  const spy = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (this: DatabaseSync, sql) {
+    exec.call(this, sql);
+    if (sql !== "BEGIN IMMEDIATE") return;
+    renameSync(file, `${file}.old`);
+    writeFileSync(file, "");
+  });
+  const lock = tryDaemonLock(repo);
+  spy.mockRestore();
+  try {
+    expect(existsSync(`${file}.old`)).toBe(true);
+    expect(lock).toBeDefined();
+    expect(lock?.id).toBeUndefined();
+  } finally {
+    lock?.release();
+  }
 });

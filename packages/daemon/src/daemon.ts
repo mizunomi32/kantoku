@@ -8,14 +8,17 @@ import {
   type AgentKind,
   ensureExcluded,
   killAllProcesses,
+  ownExecutorMark,
+  ownView,
   repoRoot,
   Store,
+  sightExecutor,
   VERSION,
 } from "@kantoku/core";
 import { type DaemonInfo, ownIdentity, removeDaemonFile, writeDaemonFile } from "./daemon-file.ts";
 import { DEFAULT_EVENT_BUFFER, EventHub } from "./events.ts";
 import { DEFAULT_MAX_AGENTS, RunManager } from "./manager.ts";
-import { acquireDaemonLock, claimDaemonFile } from "./ownership.ts";
+import { acquireDaemonLock, claimDaemonFile, type DaemonLock } from "./ownership.ts";
 
 export const DEFAULT_HOST = "127.0.0.1";
 
@@ -36,6 +39,22 @@ export interface DaemonOptions {
   killGraceMs?: number;
 }
 
+/**
+ * daemon は止めたが、記録を閉じられなかった実行がある (DB がロックされたまま、ディスクの不足など)。
+ * プロセスは止め終えていて、残ったのは「実行中」の記録だけ。次に起動した daemon が閉じる (もう動いていないと確かめられれば) か、kantoku close で閉じる
+ */
+export class RunsNotClosedError extends Error {
+  readonly runIds: readonly string[];
+  constructor(runIds: readonly string[]) {
+    super(
+      `次の実行の記録を閉じられませんでした（「実行中」のまま残っています）: ${runIds.join(", ")}\n` +
+        "  次に起動した daemon が、もう動いていないと確かめられれば片付けます。残ったときは、kantoku close <runId> で閉じてください",
+    );
+    this.name = "RunsNotClosedError";
+    this.runIds = runIds;
+  }
+}
+
 export interface Daemon {
   readonly info: DaemonInfo;
   readonly url: string;
@@ -45,6 +64,7 @@ export interface Daemon {
   readonly manager: RunManager;
   /**
    * 新しい実行を断り、動いている実行を止めて interrupted にし、daemon.json を消す。何度呼んでもよい。
+   * 記録を閉じられなかった実行があれば、ほかをすべて止めたうえで RunsNotClosedError。
    * daemon.json を消せなければ、ほかをすべて止めたうえで DaemonFileRemoveError
    */
   stop(): Promise<void>;
@@ -104,17 +124,17 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   try {
     // ロックを知らない前の版の daemon が動いていないことを確かめ、残ったファイルを片付ける
     await claimDaemonFile(repo);
-    return await startOwned({ ...opts, repo, host, maxAgents, log }, () => lock.release());
+    return await startOwned({ ...opts, repo, host, maxAgents, log }, lock);
   } catch (e) {
     lock.release();
     throw e;
   }
 }
 
-/** ロックを取った daemon の起動。起動に成功したら、止め終わったときに release を呼ぶ (失敗したときは呼び出し側が外す) */
+/** ロックを取った daemon の起動。起動に成功したら、止め終わったときにロックを外す (失敗したときは呼び出し側が外す) */
 async function startOwned(
   opts: DaemonOptions & Required<Pick<DaemonOptions, "host" | "maxAgents" | "log">>,
-  release: () => void,
+  lock: DaemonLock,
 ): Promise<Daemon> {
   const { repo, host, maxAgents, log } = opts;
   if (!LOOPBACK.has(host)) {
@@ -140,6 +160,7 @@ async function startOwned(
       repo,
       store,
       maxAgents,
+      executor: ownExecutorMark(lock.id),
       onEvent: (e) => hub.publish(e),
       onError: (runId, e) => log(`実行 ${runId} がエラーで終わりました: ${(e as Error)?.message ?? e}`),
       ...(opts.adapters ? { adapters: opts.adapters } : {}),
@@ -186,12 +207,22 @@ async function startOwned(
 
     // 前の daemon の実行を片付けるのは、待ち受けと daemon.json の公開に成功してから。
     // 起動に失敗した daemon は、履歴を書き換えない
-    const recovered = store.recoverInterrupted(new Date().toISOString());
+    const view = ownView(lock.id !== undefined ? { heldLock: lock.id } : {});
+    const recovered = store.recoverInterrupted(new Date().toISOString(), undefined, undefined, view);
     if (recovered.length) {
       log(
         `前の daemon が止まったままだった実行を interrupted にしました: ${recovered.join(", ")}\n` +
           "  エージェントのプロセスが残っていることがあります。必要なら確かめて止めてください" +
           "（kantoku clean は、worktree を使っているプロセスが見つかるか、いないことを確かめられないときは、--force なしでは消しません）",
+      );
+    }
+
+    const doubtful = store.runningRuns().filter((run) => sightExecutor(run, view).state !== "alive");
+    if (doubtful.length) {
+      log(
+        `「実行中」と記録されていて、もう動いていないとは確かめられない実行が残っています: ${doubtful.map((r) => r.id).join(", ")}\n` +
+          "  エージェントのプロセスが残っているか、別のコンテナなど、ここからは見えない場所で動いているかもしれないので、そのままにしました。\n" +
+          "  動いていなければ、kantoku close <runId> で閉じられます（確かめられなかったことを表示します）",
       );
     }
 
@@ -205,7 +236,7 @@ async function startOwned(
           try {
             await removeDaemonFile(repo, info);
           } finally {
-            release();
+            lock.release();
           }
         };
         // 実行の停止に失敗しても、サーバー・DB・daemon.json の後片付けは必ず行う
@@ -218,8 +249,10 @@ async function startOwned(
             await closeServer(httpServer, opts.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS);
             store.close();
           }
+          const left = manager.unclosed();
+          if (left.length) throw new RunsNotClosedError(left);
         } catch (e) {
-          // 伝えるのは実行の停止の失敗。daemon.json も消せなければ、それはログに残す
+          // 伝えるのは実行の停止の失敗 (記録を閉じられなかったことを含む)。daemon.json も消せなければ、それはログに残す
           await withdraw().catch((failed: Error) => log(failed.message));
           throw e;
         }

@@ -179,14 +179,46 @@ export async function branchExists(repo: string, branch: string): Promise<boolea
   return (await git(repo, ["for-each-ref", "--format=%(refname)", ref])).split("\n").includes(ref);
 }
 
+/** ブランチを作ったときに、reflog に残す印の文 */
+const creationMessage = (mark: string) => `kantoku: create ${mark}`;
+
 /**
- * 新しいブランチの worktree を作る。
+ * ブランチを、reflog に印を残して作る。同じ名前のブランチがあれば、何も変えずに失敗する
+ * (古い値に空文字を渡すと、参照がないことの確認と作成を、Git が 1 つのロックの中で行う)
+ */
+async function createBranch(repo: string, branch: string, commit: string, mark: string): Promise<void> {
+  const message = creationMessage(mark);
+  const ref = `refs/heads/${branch}`;
+  // core.logAllRefUpdates を切った設定でも reflog を作る
+  await git(repo, ["update-ref", "--create-reflog", "-m", message, ref, commit, ""]);
+}
+
+/**
+ * ブランチが、この印で作ったものか。印は作る側しか知らない乱数で、ブランチを作り直すと reflog も新しくなるので、
+ * あれば、このブランチを作ったのは印を付けた側と言える。reflog は古くなると Git が消すので、ないことは証拠にならない
+ */
+export async function branchHasMark(repo: string, branch: string, mark: string): Promise<boolean> {
+  if (!(await branchExists(repo, branch))) return false;
+  const entries = await git(repo, ["reflog", "show", "--format=%gs", `refs/heads/${branch}`, "--"]);
+  return entries.split("\n").includes(creationMessage(mark));
+}
+
+/**
+ * 新しいブランチの worktree を作る。mark を渡すと、ブランチの reflog に印を残す (branchHasMark)。
  * いくつものタスクが同時に呼ぶ。1 つずつ作るようにはしない (時間のかかるチェックアウトや post-checkout フックが
  * ほかのタスクまで待たせるうえ、別のプロセスとの重なりは防げないため)
  */
-export async function addWorktree(repo: string, dir: string, branch: string, commit: string): Promise<void> {
+export async function addWorktree(
+  repo: string,
+  dir: string,
+  branch: string,
+  commit: string,
+  mark?: string,
+): Promise<void> {
   await mkdir(path.dirname(dir), { recursive: true });
   const existed = await branchExists(repo, branch);
+  // もうあれば、下の git worktree add が、そのことを理由に失敗する
+  if (mark !== undefined && !existed) await createBranch(repo, branch, commit, mark);
   await readingWorktrees(async () => {
     // 作りかけの登録での失敗は、Git が worktree を作り始める前に起きる。ブランチだけは、先に作っていることがある
     const made = !existed && (await branchExists(repo, branch));
