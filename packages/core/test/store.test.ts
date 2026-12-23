@@ -3,7 +3,7 @@ import { once } from "node:events";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
-import { MIGRATIONS, PID_SPAWNING, Store } from "../src/store.ts";
+import { MAX_LOG_REASON_CHARS, MIGRATIONS, normalizeLogReason, PID_SPAWNING, Store } from "../src/store.ts";
 import { tempDir } from "./helpers.ts";
 
 const stores: Store[] = [];
@@ -480,7 +480,7 @@ describe("Store", () => {
       });
     });
 
-    test("悪い方の状態を残す。incomplete は上書きせず、complete で cut や incomplete を消さない", () => {
+    test("悪い方の状態を残す (complete < incomplete < cut)。cut は incomplete で隠さず、complete で失敗を消さない", () => {
       const store = open();
       seed(store);
       store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
@@ -489,13 +489,53 @@ describe("Store", () => {
         return attempt(store)?.agentLog;
       };
       expect(set({ state: "complete" })).toEqual({ state: "complete" });
-      expect(set({ state: "cut", reason: "子が残った" })).toEqual({ state: "cut", reason: "子が残った" });
-      expect(set({ state: "complete" })).toEqual({ state: "cut", reason: "子が残った" });
       expect(set({ state: "incomplete", reason: "EIO" })).toEqual({ state: "incomplete", reason: "EIO" });
-      expect(set({ state: "cut", reason: "後から" })).toEqual({ state: "incomplete", reason: "EIO" });
       expect(set({ state: "complete" })).toEqual({ state: "incomplete", reason: "EIO" });
+      // incomplete のあとの cut は、cut に上がる
+      expect(set({ state: "cut", reason: "子が残った" })).toEqual({ state: "cut", reason: "子が残った" });
+      // cut のあとの incomplete や complete では、cut のままにする
+      expect(set({ state: "incomplete", reason: "ENOSPC" })).toEqual({ state: "cut", reason: "子が残った" });
+      expect(set({ state: "complete" })).toEqual({ state: "cut", reason: "子が残った" });
+      // 同じ cut なら、新しい理由 (重なった原因をそろえたもの) に替える
+      expect(set({ state: "cut", reason: "子が残った（ログの書き込みにも失敗しました: ENOSPC）" })).toEqual({
+        state: "cut",
+        reason: "子が残った（ログの書き込みにも失敗しました: ENOSPC）",
+      });
       // 検証のログには及ばない
       expect(attempt(store)).not.toHaveProperty("verifyLog");
+    });
+
+    test("理由の NUL は替えて記録し、NUL のところで切れない", () => {
+      const store = open();
+      seed(store);
+      store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("run-1", "a-task", 1, { agentLog: { state: "incomplete", reason: "前\0後" } });
+      expect(attempt(store)?.agentLog).toEqual({ state: "incomplete", reason: "前\uFFFD後" });
+    });
+
+    test("長すぎる理由は上限で切り、切ったことが分かる印を付ける", () => {
+      const store = open();
+      seed(store);
+      store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("run-1", "a-task", 1, {
+        agentLog: { state: "incomplete", reason: "あ".repeat(MAX_LOG_REASON_CHARS + 1) },
+        verifyLog: { state: "cut", reason: "い".repeat(MAX_LOG_REASON_CHARS) },
+      });
+      expect(attempt(store)?.agentLog?.reason).toBe(`${"あ".repeat(MAX_LOG_REASON_CHARS)}…（以下略）`);
+      // ちょうど上限なら切らない
+      expect(attempt(store)?.verifyLog?.reason).toBe("い".repeat(MAX_LOG_REASON_CHARS));
+      // サロゲートペアの途中では切らない
+      const cut = normalizeLogReason("🙂".repeat(MAX_LOG_REASON_CHARS + 1)) as string;
+      expect(cut).toBe(`${"🙂".repeat(MAX_LOG_REASON_CHARS)}…（以下略）`);
+    });
+
+    test("空の理由は記録せず、理由なしにする", () => {
+      const store = open();
+      seed(store);
+      store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("run-1", "a-task", 1, { agentLog: { state: "incomplete", reason: "" } });
+      expect(attempt(store)?.agentLog).toEqual({ state: "incomplete" });
+      expect(store.db.prepare("SELECT agent_log_reason AS r FROM attempts").get()).toEqual({ r: null });
     });
 
     test("版 3 の DB を移行しても行は残り、前からある試行のログの状態は「分からない」のままにする", async () => {

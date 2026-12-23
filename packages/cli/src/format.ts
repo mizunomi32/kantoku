@@ -58,10 +58,30 @@ function taskCost(t: TaskRecord): number {
 }
 
 const LOG_KIND_LABEL = { agent: "エージェント", verify: "検証" } as const;
+/** ログの状態と、それが試行の結果にどう関わるか */
 const LOG_STATE_LABEL = {
-  incomplete: "書き込みに失敗し、欠けているかもしれません",
-  cut: "途中までです（出力を読むのを打ち切りました）",
+  incomplete: "書き込みに失敗し、欠けているかもしれません（試行の結果には影響しません）",
+  cut: "途中までです（出力を読むのを打ち切ったため、この試行はエラーにしています）",
 } as const;
+
+/**
+ * 端末の表示を乱す文字を、見える形 (\u{...}) に替える。C0・C1 の制御文字 (改行やエスケープを含む) と、
+ * 文字の向きを変える制御文字が対象。ログの理由は OS やライブラリのエラー文から作るので、中身を信じない
+ */
+export function visible(text: string): string {
+  const unsafe = (cp: number) =>
+    cp <= 0x1f ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    cp === 0x061c ||
+    cp === 0x200e ||
+    cp === 0x200f ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2066 && cp <= 0x2069);
+  return Array.from(text, (c) => {
+    const cp = c.codePointAt(0) as number;
+    return unsafe(cp) ? `\\u{${cp.toString(16).padStart(4, "0")}}` : c;
+  }).join("");
+}
 
 function formatDiff(t: TaskRecord): string {
   if (!t.diff || t.diff.files === 0) return "-";
@@ -98,20 +118,21 @@ export function formatRun(run: RunRecord): string {
     for (const t of problems) lines.push(`  ${t.id}: ${t.error}`);
   }
 
-  // ログが欠けていても、タスクの結果は変わらない。黙って成功に見せないよう、ここで示す
+  // 書き込みに失敗しただけならタスクの結果は変わらないので、黙って成功に見せないよう、ここで示す。
+  // 試行の結果にどう関わるかは状態によって違うので、行ごとに書く
   const logs = run.tasks.flatMap((t) =>
     t.attempts.flatMap((a) =>
       (["agent", "verify"] as const).flatMap((kind) => {
         const log = kind === "agent" ? a.agentLog : a.verifyLog;
         if (!log || log.state === "complete") return [];
-        const reason = log.reason ? `: ${log.reason}` : "";
+        const reason = log.reason ? `: ${visible(log.reason)}` : "";
         return [
           `  ${t.id} 試行 ${a.attempt} の${LOG_KIND_LABEL[kind]}のログは${LOG_STATE_LABEL[log.state]}${reason}`,
         ];
       }),
     ),
   );
-  if (logs.length) lines.push("", "ログ（タスクの結果には影響しません）:", ...logs);
+  if (logs.length) lines.push("", "ログ:", ...logs);
 
   const passed = run.tasks.find((t) => t.status === "passed");
   if (passed) {
@@ -153,7 +174,10 @@ export function formatEvent(e: OrchestratorEvent): string | undefined {
     case "task.retry":
       return `[${e.taskId}] ${e.reason}。再試行します`;
     case "task.log":
-      return `[${e.taskId}] 試行 ${e.attempt} の${LOG_KIND_LABEL[e.kind]}のログは${LOG_STATE_LABEL[e.state]}: ${e.reason}`;
+      return (
+        `[${e.taskId}] 試行 ${e.attempt} の${LOG_KIND_LABEL[e.kind]}のログは${LOG_STATE_LABEL[e.state]}: ${visible(e.reason)}` +
+        (e.recordError ? `。このことを記録できないため、プロセスを止めます: ${visible(e.recordError)}` : "")
+      );
     case "task.finished": {
       const diff =
         e.diff && e.diff.files > 0

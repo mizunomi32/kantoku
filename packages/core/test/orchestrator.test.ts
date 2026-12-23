@@ -1343,37 +1343,126 @@ describe("ログの欠け", () => {
     expect(logEvents(events)).toMatchObject([{ taskId: "late", kind: "verify", state: "incomplete" }]);
   });
 
-  test("ログが欠けたことを記録できなくても、実行は止めず、理由をイベントに入れて、試行の結果と一緒に書き直す", async () => {
+  test("ログが欠けたことを記録できなければ、エージェントを止めて、両方の理由で試行を error にする", async () => {
+    const late = path.join(shared, "late");
     // 分かった時点の記録 (ログの状態だけの更新) を失敗させる
     class NoMarkerStore extends Store {
       failed = 0;
       override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
         if (args[3].agentLog && !("agentExitCode" in args[3])) {
           this.failed++;
-          throw new Error("database is locked");
+          throw new Error("database or disk is full");
         }
         super.updateAttempt(...args);
       }
     }
     const store = new NoMarkerStore(path.join(repo, ".kantoku", "kantoku.db"));
     try {
+      const started = Date.now();
+      // 止めなければ、エージェントは 30 秒後に late を作って終わる
       const { record, events } = await run(
-        config([task("a", "echo a > a.txt; echo out", { verify: "true" })]),
+        config([task("a", `echo out; echo a > a.txt; sleep 30; touch ${q(late)}`, { verify: "true" })]),
+        { store, openLog: faultyLog({ writeAfter: 0, only: isAgentLog }) },
+      );
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(existsSync(late)).toBe(false);
+      expect(store.failed).toBe(1);
+      expect(logEvents(events)).toMatchObject([
+        { kind: "agent", state: "incomplete", recordError: "database or disk is full" },
+      ]);
+      // 記録が使えるようになっていれば、実行は閉じて、試行とタスクに両方の理由を残す
+      expect(record.status).toBe("completed");
+      const t = record.tasks[0];
+      expect(t?.status).toBe("error");
+      expect(t?.error).toMatch(/ログを書き込めません: .*ENOSPC/);
+      expect(t?.error).toContain(
+        "記録することもできないため、プロセスを止めました: database or disk is full",
+      );
+      const a = t?.attempts[0];
+      expect(a?.error).toBe(t?.error);
+      expect(a).not.toHaveProperty("verifyExitCode");
+      expect(a?.agentLog).toEqual({ state: "incomplete", reason: expect.stringMatching(/ENOSPC/) });
+      // 止めるまでの変更は残す
+      expect(await showFile("kantoku/run-1/a", "a.txt")).toBe("a");
+    } finally {
+      store.close();
+    }
+  });
+
+  test.skipIf(!hasSetsid)(
+    "ログを書けなくなったあとで出力の読み取りも打ち切ったら、cut として残し、エラーには打ち切った原因を書く",
+    async () => {
+      const pidFile = path.join(repo, "..", `escaped-full-${path.basename(repo)}.pid`);
+      // 分かった時点の記録は捨てる (失敗にはしない)。試行の結果と一緒に書く状態だけで、cut になることを確かめる
+      class LateStore extends Store {
+        override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+          if (args[3].agentLog && !("agentExitCode" in args[3])) return;
+          super.updateAttempt(...args);
+        }
+      }
+      const store = new LateStore(path.join(repo, ".kantoku", "kantoku.db"));
+      try {
+        const { record, events } = await run(
+          config([task("a", `echo out; echo a > a.txt; ${escapedChild(pidFile)}`)]),
+          { store, openLog: faultyLog({ writeAfter: 0 }) },
+        );
+        const t = record.tasks[0];
+        const child = "別のプロセスグループに移った子が出力を開いたまま残っています";
+        expect(t?.status).toBe("error");
+        // エラーの原因は残った子で、その前のログの書き込みの失敗ではない
+        expect(t?.error).toBe(`出力を最後まで読めません: ${child}`);
+        expect(t?.error).not.toContain("ENOSPC");
+        const log = t?.attempts[0]?.agentLog;
+        expect(log?.state).toBe("cut");
+        // 理由には、打ち切った原因と、書き込みの失敗の両方を残す
+        expect(log?.reason).toMatch(new RegExp(`^${child}（ログの書き込みにも失敗しました: .*ENOSPC.*）$`));
+        expect(logEvents(events).map((e) => (e.type === "task.log" ? e.state : ""))).toEqual([
+          "incomplete",
+          "cut",
+        ]);
+      } finally {
+        store.close();
+        try {
+          process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+        } catch {
+          // すでに終わっている
+        }
+      }
+    },
+  );
+
+  test("検証を起動しなかった理由をログに書けず、そのことも記録できないときは、両方の理由で error にする", async () => {
+    const slow = {
+      ...adapters,
+      command: {
+        ...adapters.command,
+        outcome: async (...args: Parameters<typeof adapters.command.outcome>) => {
+          await new Promise((r) => setTimeout(r, 800));
+          return adapters.command.outcome(...args);
+        },
+      },
+    };
+    class NoMarkerStore extends Store {
+      override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+        if (args[3].verifyLog && !("verifyExitCode" in args[3])) throw new Error("database or disk is full");
+        super.updateAttempt(...args);
+      }
+    }
+    const store = new NoMarkerStore(path.join(repo, ".kantoku", "kantoku.db"));
+    try {
+      const record = await runTasks(
+        config([task("late", "echo x > x.txt", { verify: "true", timeoutMinutes: 0.01 })]),
         {
+          taskFile: "kantoku.yaml",
+          runId: "run-1",
+          adapters: slow,
           store,
-          openLog: faultyLog({ writeAfter: 0, only: isAgentLog }),
+          openLog: faultyLog({ open: true, only: isVerifyLog }),
         },
       );
-      expect(store.failed).toBe(1);
-      expect(record.status).toBe("completed");
-      expect(record.tasks[0]?.status).toBe("passed");
-      expect(logEvents(events)).toMatchObject([
-        { kind: "agent", state: "incomplete", recordError: "database is locked" },
-      ]);
-      expect(record.tasks[0]?.attempts[0]?.agentLog).toEqual({
-        state: "incomplete",
-        reason: expect.stringMatching(/ENOSPC/),
-      });
+      expect(record.tasks[0]?.status).toBe("error");
+      expect(record.tasks[0]?.error).toMatch(/ログを書き込めません: .*EACCES.*database or disk is full/);
+      expect(record.tasks[0]?.attempts[0]?.verifyLog?.state).toBe("incomplete");
     } finally {
       store.close();
     }

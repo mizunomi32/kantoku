@@ -18,7 +18,8 @@ export const openLogFile: OpenLog = (file) => createWriteStream(file, { flags: "
 /**
  * ログが最後までそろっていないと分かったときの知らせ。
  * - incomplete: 書き込みに失敗した (開けない、書けない、閉じられない、書き込みが進まない)。失敗した後の出力はログにない
- * - cut: 出力を読むのを途中でやめた (outputCut)。読んだ分は書けているが、その先の出力はログにない
+ * - cut: 出力を読むのを途中でやめた (outputCut)。その先の出力はログにない。書き込みの失敗と重なったときも cut で知らせる
+ *   (cut のログは欠けてもいる。cut は加えて、出力そのものを読み切れていないことを表す)
  */
 export interface LogIssue {
   state: "incomplete" | "cut";
@@ -27,6 +28,14 @@ export interface LogIssue {
 
 /** 出力を開いたまま残った子がいて、読むのをやめたときの理由 */
 export const OUTPUT_CUT_REASON = "別のプロセスグループに移った子が出力を開いたまま残っています";
+
+/**
+ * 読むのをやめたログ (cut) の理由。読むのをやめた原因を先に書き、ログの書き込みにも失敗していれば、それを続けて書く。
+ * 書き込みが進まないことが読むのをやめた原因のとき (2 つが同じ文) は、繰り返さない
+ */
+export function cutLogReason(cause: string, logError?: string): string {
+  return logError && logError !== cause ? `${cause}（ログの書き込みにも失敗しました: ${logError}）` : cause;
+}
 
 /** 例外の理由。読めなければ決まった文を使う */
 function reasonOf(e: unknown, fallback: string): string {
@@ -103,7 +112,8 @@ export interface RunProcessOptions {
   /**
    * ログが最後までそろっていないと分かった時点で呼ばれる (結果を返すより前)。
    * 書き込みの失敗 (incomplete) は 1 回だけ、読むのをやめたこと (cut) も 1 回だけ知らせる。
-   * 知らせは記録のためのもので、ここで例外が出てもプロセスは止めず、例外は捨てる
+   * ここで例外が出たら、知らせを記録できなかったものとして扱う。ログも記録も書けないまま動かし続けないよう、
+   * プロセスグループを止め (時間切れと同じ止め方)、理由を logRecordError に入れて返す
    */
   onLogIssue?: (issue: LogIssue) => void;
   /** ログの書き出し先を開く。省略するとファイルを追記で開く (テストで書き込みの失敗を起こすのに使う) */
@@ -128,11 +138,18 @@ export interface ProcessResult {
   /** onSpawn が失敗したときのエラー。記録のないプロセスを残さないよう、このときもプロセスは止めている */
   recordError?: string;
   /**
+   * onLogIssue が失敗したとき (ログが欠けたことを記録できなかったとき) のエラー。
+   * まだ動いていれば、プロセスは止めている
+   */
+  logRecordError?: string;
+  /**
    * 先頭のプロセスが終わったあと closeGraceMs 待っても出力が閉じず、読むのをやめたとき true。
    * ログの書き込みが進まず、読むのを止めたまま打ち切ったときも true (このときは logError も付く)。
    * 出力の残りは失われているので、events や tail は最後までそろっていない。ログにもその先はない
    */
   outputCut?: boolean;
+  /** outputCut のとき、読むのをやめた原因 (残った子が出力を開いている、ログの書き込みが進まない) */
+  outputCutReason?: string;
   /**
    * 先頭のプロセスが終わった時点で、同じプロセスグループにまだ子が残っていて、止めたとき true。
    * 子に任せた処理は最後まで行われていないかもしれない。
@@ -346,6 +363,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let killTimer: NodeJS.Timeout | undefined;
     let closeTimer: NodeJS.Timeout | undefined;
     let outputCut = false;
+    let outputCutReason: string | undefined;
+    let logRecordError: string | undefined;
     let strayKilled = false;
     // 先頭が終わってグループを止めたあとは、もうシグナルを送らない。
     // グループが空になると番号が再利用され、別のプロセスグループに届くおそれがある
@@ -358,8 +377,11 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     const report = (issue: LogIssue) => {
       try {
         opts.onLogIssue?.(issue);
-      } catch {
-        // 知らせ先の失敗でプロセスを止めない。記録できなかったことは、知らせ先が自分で扱う
+      } catch (e) {
+        // ログが欠けたことを記録できない。記録も壊れているなら、結果も残せないので、動かし続けずに止める
+        // (先頭がもう終わっていれば、止めるものはない)
+        logRecordError ??= reasonOf(e, "ログの状態を記録できませんでした");
+        stop();
       }
     };
     /** ログの書き込みに失敗した。最初の 1 回だけ覚えて知らせる */
@@ -368,7 +390,12 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       logError = reason;
       report({ state: "incomplete", reason });
     };
-    if (openError) lost(openError);
+    /** 出力を読むのをやめた。原因を覚え、ログの書き込みの失敗と重なっていれば、両方を理由に入れて知らせる */
+    const cut = (cause: string) => {
+      outputCut = true;
+      outputCutReason = cause;
+      report({ state: "cut", reason: cutLogReason(cause, logError) });
+    };
 
     const appendTail = (s: string) => {
       tail = (tail + s).slice(-tailChars);
@@ -418,6 +445,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         recordError = (typeof message === "string" && message) || "プロセスの ID を書き込めませんでした";
       }
     }
+    // 開けなかったことは、止める手段 (stop) ができてから知らせる。記録できなければ、ここで止める
+    if (openError) lost(openError);
     // onSpawn の書き込みがロック待ちで止まっていた間も、時間上限に含める
     const onTimeout = () => {
       timedOut = true;
@@ -470,7 +499,9 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         ...(exit.spawnError ? { spawnError: exit.spawnError } : {}),
         ...(logError ? { logError } : {}),
         ...(recordError ? { recordError } : {}),
+        ...(logRecordError ? { logRecordError } : {}),
         ...(outputCut ? { outputCut } : {}),
+        ...(outputCutReason ? { outputCutReason } : {}),
         ...(strayKilled ? { strayKilled } : {}),
         timedOut,
         aborted,
@@ -493,6 +524,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     });
 
     const stalledLog = () => `ログの書き込みが ${closeGraceMs} ミリ秒のあいだ進みません`;
+    const stalledCut = () =>
+      `ログの書き込みが ${closeGraceMs} ミリ秒のあいだ進まないため、出力を読むのを打ち切りました`;
     const finish = (r: Pick<ProcessResult, "exitCode" | "signal" | "spawnError">) => {
       if (exit) return;
       exit = r;
@@ -573,17 +606,17 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
           }
           // 書き込みが closeGraceMs の間まったく進まないなら (ファイルシステムが止まったなど)、
           // 待ち続けると実行の枠を返せないので、ログを書けなかったものとして打ち切る
-          // 読むのを止めたまま打ち切るので、読んでいない出力が残っているかもしれない。結果も信じられない
-          lost(stalledLog());
-          outputCut = true;
+          // 読むのを止めたまま打ち切るので、読んでいない出力が残っているかもしれない。結果も信じられないので、
+          // 書き込みの失敗 (incomplete) ではなく、読むのをやめたこと (cut) として知らせる
+          logError ??= stalledCut();
+          cut(stalledCut());
           draining = false;
           log.destroy();
           for (const s of streams) s.destroy();
           finish({ exitCode: code, signal });
           return;
         }
-        outputCut = true;
-        report({ state: "cut", reason: OUTPUT_CUT_REASON });
+        cut(OUTPUT_CUT_REASON);
         for (const s of streams) s.destroy();
         finish({ exitCode: code, signal });
       };

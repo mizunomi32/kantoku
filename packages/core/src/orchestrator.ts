@@ -16,6 +16,7 @@ import {
 } from "./git.ts";
 import {
   appendLog,
+  cutLogReason,
   type LogIssue,
   type OpenLog,
   OUTPUT_CUT_REASON,
@@ -31,8 +32,9 @@ export type OrchestratorEventData =
   | { type: "task.verifying"; taskId: string; attempt: number }
   | { type: "task.retry"; taskId: string; attempt: number; reason: string }
   /**
-   * 試行のログが最後までそろっていないと分かった (分かった時点で送る)。タスクの結果は変えない。
-   * recordError は、このことを試行の記録に書けなかったときの理由 (試行の結果を記録するときに書き直す)
+   * 試行のログが最後までそろっていないと分かった (分かった時点で送る)。
+   * incomplete (書き込みの失敗) はタスクの結果を変えない。cut (出力を読むのをやめた) の試行は error になる。
+   * recordError は、このことを試行の記録に書けなかったときの理由。このときはプロセスを止め、試行を error にする
    */
   | {
       type: "task.log";
@@ -297,7 +299,8 @@ const now = () => new Date().toISOString();
 
 /**
  * 締切を過ぎていて検証を起動しなかったときの結果。ログにも理由を残す。
- * ログに書けなくても結果は変えず、ログが欠けたことを logError と onLogIssue で伝える
+ * ログに書けなくても結果は変えず、ログが欠けたことを logError と onLogIssue で伝える。
+ * onLogIssue が失敗したら (記録もできない)、runProcess と同じく logRecordError に入れる
  */
 async function skippedVerify(
   logFile: string,
@@ -306,7 +309,14 @@ async function skippedVerify(
 ): Promise<ProcessResult> {
   const message = "kantoku: 試行の時間上限を過ぎたため、検証コマンドを実行しませんでした\n";
   const logError = await appendLog(logFile, message, openLog);
-  if (logError) onLogIssue({ state: "incomplete", reason: logError });
+  let logRecordError: string | undefined;
+  if (logError) {
+    try {
+      onLogIssue({ state: "incomplete", reason: logError });
+    } catch (e) {
+      logRecordError = messageOf(e);
+    }
+  }
   return {
     exitCode: null,
     signal: null,
@@ -314,6 +324,7 @@ async function skippedVerify(
     aborted: false,
     tail: message,
     ...(logError ? { logError } : {}),
+    ...(logRecordError ? { logRecordError } : {}),
     events: [],
     headEvents: [],
     durationMs: 0,
@@ -368,23 +379,35 @@ const STRAY_VERIFY =
   "検証コマンドが終わったあとも子プロセスが残っていたため止めました。検証が最後まで行われていません";
 
 /**
- * プロセスの結果をそのまま信じられないときのエラー。プロセスの記録に失敗して止めたときと、出力を最後まで読めなかったとき。
- * ログの書き込みに失敗しただけ (logError) なら、出力は読めているので結果はそのまま使い、ここには含めない
+ * プロセスの結果をそのまま信じられないときのエラー。プロセスの記録に失敗して止めたとき、
+ * ログが欠けたことを記録できずに止めたとき、出力を最後まで読めなかったとき。
+ * ログの書き込みに失敗しただけ (logError) で、そのことを記録できていれば、出力は読めているので結果はそのまま使い、
+ * ここには含めない
  */
 function ioFailure(res: ProcessResult): string | undefined {
   if (res.recordError) return `プロセスを記録できません: ${res.recordError}`;
-  if (res.outputCut) {
-    return res.logError
-      ? `出力を最後まで読めません: ${res.logError}`
-      : `出力を最後まで読めません: ${OUTPUT_CUT_REASON}`;
+  if (res.logRecordError) {
+    // ログと記録の両方に失敗している。どちらの理由も残す
+    const log = res.outputCut
+      ? `出力を最後まで読めません: ${res.outputCutReason ?? OUTPUT_CUT_REASON}`
+      : `ログを書き込めません: ${res.logError ?? "理由の分からない失敗"}`;
+    return `${log}。そのことを記録することもできないため、プロセスを止めました: ${res.logRecordError}`;
   }
+  // 読むのをやめた原因 (残った子、書き込みが進まない) を書く。その前のログの書き込みの失敗は原因ではない
+  if (res.outputCut) return `出力を最後まで読めません: ${res.outputCutReason ?? OUTPUT_CUT_REASON}`;
   return undefined;
 }
 
-/** プロセスが終わった時点のログの状態。書き込みの失敗 (incomplete) を、読むのをやめたこと (cut) より優先する */
+/**
+ * プロセスが終わった時点のログの状態。読むのをやめたこと (cut) を、書き込みの失敗 (incomplete) より優先する。
+ * cut のログは欠けてもいて、加えて試行を error にする理由でもあるので、書き込みの失敗で隠さない。
+ * 両方が起きていれば、理由に両方を入れる
+ */
 function logStatusOf(res: ProcessResult): LogStatus {
+  if (res.outputCut) {
+    return { state: "cut", reason: cutLogReason(res.outputCutReason ?? OUTPUT_CUT_REASON, res.logError) };
+  }
   if (res.logError) return { state: "incomplete", reason: res.logError };
-  if (res.outputCut) return { state: "cut", reason: OUTPUT_CUT_REASON };
   return { state: "complete" };
 }
 
@@ -662,9 +685,11 @@ class TaskRunner {
     let deadline = 0;
     /**
      * ログが最後までそろっていないと分かった時点で、試行に記録してイベントで知らせる。
-     * 記録できなくても例外にしない (ログの失敗の知らせで実行を止めない)。記録できなかった理由はイベントに入れ、
-     * 試行の結果を記録するときに、プロセスの結果から同じ状態を書き直す。
-     * それも失敗したときは、ほかの記録の失敗と同じに扱う (実行を閉じて返す)。状態は空のままで、complete にはならない
+     * 記録できなかったら、理由をイベントに入れて送ったうえで例外を投げ、runProcess にプロセスを止めさせる。
+     * ログも記録も書けないなら、エージェントを最後まで動かしても、結果を記録することもコミットすることもできない。
+     * 試行は、ログの失敗と記録の失敗の両方を理由にした error にする (ioFailure)。
+     * 試行の結果を記録するときに、プロセスの結果から同じ状態を書き直す。それも失敗したときは、ほかの記録の失敗と
+     * 同じに扱う (実行を閉じて返す)。状態は空のままで、complete にはならない
      */
     const logIssue = (attempt: number, kind: LogKind) => (issue: LogIssue) => {
       let recordError: string | undefined;
@@ -684,6 +709,7 @@ class TaskRunner {
         reason: issue.reason,
         ...(recordError ? { recordError } : {}),
       });
+      if (recordError) throw new Error(recordError);
     };
     /** runProcess に渡す設定。起動する直前に呼び、試行に「起動しようとしている」印を付ける */
     const procOpts = (attempt: number, kind: LogKind) => {

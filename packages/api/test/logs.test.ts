@@ -248,13 +248,14 @@ describe("ログの状態", () => {
     // 種類ごとに別々に返す
     expect(await state("?kind=verify")).toBe("unknown");
 
+    store.updateAttempt("run-1", "a", 1, { verifyLog: { state: "incomplete", reason: "EIO" } });
+    expect(await state("?kind=verify")).toBe("incomplete");
+    // 書き込みの失敗のあとで読むのも打ち切ったら、cut に上がる
     store.updateAttempt("run-1", "a", 1, {
       verifyLog: { state: "cut", reason: "子が残った" },
       endedAt: ended,
     });
     expect(await state("?kind=verify")).toBe("cut");
-    store.updateAttempt("run-1", "a", 1, { verifyLog: { state: "incomplete", reason: "EIO" } });
-    expect(await state("?kind=verify")).toBe("incomplete");
     expect(await state()).toBe("complete");
   });
 

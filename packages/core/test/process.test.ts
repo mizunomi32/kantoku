@@ -233,10 +233,15 @@ describe("runProcess", () => {
           opts({ logFile: fifo, timeoutMs: 1500, closeGraceMs: 300, onLogIssue: (i) => issues.push(i) }),
         );
         expect(res.timedOut).toBe(true);
-        expect(res.logError).toContain("進みません");
+        expect(res.logError).toContain("進まない");
         // 残った子の出力は読んでいないので、ログが欠けただけの結果 (logError だけ) とは区別する
         expect(res.outputCut).toBe(true);
-        expect(issues).toEqual([{ state: "incomplete", reason: res.logError }]);
+        // 読むのをやめた原因は、残った子ではなく、ログの書き込みが進まないこと
+        expect(res.outputCutReason).toMatch(
+          /ログの書き込みが 300 ミリ秒のあいだ進まないため、出力を読むのを打ち切りました/,
+        );
+        // 書き込みの失敗 (incomplete) ではなく、読むのをやめたこと (cut) として 1 回だけ知らせる
+        expect(issues).toEqual([{ state: "cut", reason: res.outputCutReason }]);
       } finally {
         closeSync(openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK));
         try {
@@ -283,6 +288,7 @@ describe("runProcess", () => {
         expect(res.outputCut).toBe(true);
         // 読むのをやめたことは、書き込みの失敗 (incomplete) とは別の状態で知らせる
         expect(issues).toEqual([{ state: "cut", reason: OUTPUT_CUT_REASON }]);
+        expect(res.outputCutReason).toBe(OUTPUT_CUT_REASON);
         expect(res.logError).toBeUndefined();
       } finally {
         try {
@@ -419,13 +425,21 @@ describe("runProcess", () => {
   test.skipIf(!hasSetsid)("書き込み待ちの間にログを書けなくなっても、出力を待ち続けずに返す", async () => {
     const pidFile = path.join(dir, "full.pid");
     // 出力を持ったまま残る子を作ってから、大きな出力でログの書き込み待ちにし、/dev/full への書き込みで失敗させる
+    const issues: LogIssue[] = [];
     const res = await runProcess(sh(`${escapedChild(pidFile)}; head -c 1000000 /dev/zero; exit 0`), {
-      ...opts({ closeGraceMs: 300 }),
+      ...opts({ closeGraceMs: 300, onLogIssue: (i) => issues.push(i) }),
       logFile: "/dev/full",
     });
     try {
       // 待ち続けた場合は、子が残る 30 秒の間返らず、テストの時間上限で失敗する
-      expect(res.logError).toBeDefined();
+      expect(res.logError).toMatch(/ENOSPC/);
+      // 書けなくなったあとで、残った子のために読むのもやめた。あとから起きた cut を、先の書き込みの失敗で隠さない
+      expect(res.outputCut).toBe(true);
+      expect(res.outputCutReason).toBe(OUTPUT_CUT_REASON);
+      expect(issues).toEqual([
+        { state: "incomplete", reason: res.logError },
+        { state: "cut", reason: `${OUTPUT_CUT_REASON}（ログの書き込みにも失敗しました: ${res.logError}）` },
+      ]);
     } finally {
       try {
         process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
@@ -594,9 +608,11 @@ describe("runProcess", () => {
       expect(issues).toEqual([]);
     });
 
-    test("知らせ先が例外を投げても、プロセスは止めずに結果を返す", async () => {
+    test("知らせ先が例外を投げたら (記録できない)、プロセスを止めて logRecordError を返す", async () => {
+      const pidFile = path.join(dir, "child.pid");
       const res = await runProcess(
-        sh("echo first; sleep 0.2; echo second"),
+        // 孫も含めて止まることを確かめる
+        sh(`echo first; sleep 30 & echo $! > ${pidFile}; wait; echo second`),
         opts({
           openLog: faultyLog({ writeAfter: 0 }),
           onLogIssue: () => {
@@ -604,8 +620,41 @@ describe("runProcess", () => {
           },
         }),
       );
-      expect(res).toMatchObject({ exitCode: 0, tail: "first\nsecond\n" });
+      // 止めなければ、sleep の 30 秒の間返らず、時間上限 (10 秒) で timedOut になる
+      expect(res).toMatchObject({ exitCode: null, signal: "SIGTERM", timedOut: false, aborted: false });
+      expect(res.durationMs).toBeLessThan(5000);
       expect(res.logError).toMatch(/ENOSPC/);
+      expect(res.logRecordError).toBe("記録できません");
+      expect(res.tail).toBe("first\n");
+      await new Promise((r) => setTimeout(r, 100));
+      expect(isAlive(Number(await readFile(pidFile, "utf8")))).toBe(false);
+    });
+
+    test("ログを開けず、そのことも記録できないときも、プロセスを止める", async () => {
+      const res = await runProcess(
+        sh("sleep 30; echo late"),
+        opts({
+          logFile: path.join(dir, "no-such-dir", "out.log"),
+          onLogIssue: () => {
+            throw new Error("記録できません");
+          },
+        }),
+      );
+      expect(res.signal).toBe("SIGTERM");
+      expect(res.durationMs).toBeLessThan(5000);
+      expect(res).toMatchObject({
+        logError: expect.stringMatching(/ENOENT/),
+        logRecordError: "記録できません",
+      });
+    });
+
+    test("知らせを記録できていれば logRecordError は付かない", async () => {
+      const res = await runProcess(
+        sh("echo out"),
+        opts({ openLog: faultyLog({ writeAfter: 0 }), onLogIssue: () => {} }),
+      );
+      expect(res.logError).toMatch(/ENOSPC/);
+      expect(res.logRecordError).toBeUndefined();
     });
   });
 

@@ -1,6 +1,6 @@
 import type { RunRecord } from "@kantoku/core";
 import { describe, expect, test } from "vitest";
-import { displayWidth, formatEvent, formatRun, formatTable } from "../src/format.ts";
+import { displayWidth, formatEvent, formatRun, formatTable, visible } from "../src/format.ts";
 
 describe("formatTable", () => {
   test("全角文字を幅 2 として桁をそろえる", () => {
@@ -83,14 +83,35 @@ describe("formatRun", () => {
         },
       ],
     });
-    expect(text).toContain("ログ（タスクの結果には影響しません）:");
+    // 見出しでは結果との関わりを言わず、行ごとに書く (cut の試行はエラーになるので、まとめて「影響しない」とは言えない)
+    expect(text).toContain("\nログ:\n");
+    expect(text).not.toContain("ログ（タスクの結果には影響しません）");
     expect(text).toContain(
-      "  ok 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません: ENOSPC",
+      "  ok 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません（試行の結果には影響しません）: ENOSPC",
     );
-    expect(text).toContain("  ok 試行 2 の検証のログは途中までです（出力を読むのを打ち切りました）");
+    expect(text).toContain(
+      "  ok 試行 2 の検証のログは途中までです（出力を読むのを打ち切ったため、この試行はエラーにしています）",
+    );
     expect(text).not.toContain("試行 1 の検証");
     // 欠けたログがなければ、見出しも出さない
-    expect(formatRun(run)).not.toContain("ログ（");
+    expect(formatRun(run)).not.toContain("ログ:");
+  });
+
+  test("ログの理由に入った制御文字は、見える形にして表示する", () => {
+    const ok = run.tasks[0] as RunRecord["tasks"][number];
+    const text = formatRun({
+      ...run,
+      tasks: [
+        {
+          ...ok,
+          attempts: [
+            { attempt: 1, startedAt: "x", agentLog: { state: "incomplete", reason: "a\x1b[2J\nb\u202ec" } },
+          ],
+        },
+      ],
+    });
+    expect(text).toContain(": a\\u{001b}[2J\\u{000a}b\\u{202e}c");
+    expect(text).not.toContain("\x1b");
   });
 
   test("成功したタスクがなければマージの手順は出さない", () => {
@@ -134,7 +155,9 @@ describe("formatEvent", () => {
         state: "incomplete",
         reason: "ENOSPC",
       }),
-    ).toBe("[a] 試行 2 の検証のログは書き込みに失敗し、欠けているかもしれません: ENOSPC");
+    ).toBe(
+      "[a] 試行 2 の検証のログは書き込みに失敗し、欠けているかもしれません（試行の結果には影響しません）: ENOSPC",
+    );
     expect(
       formatEvent({
         ...meta,
@@ -145,6 +168,33 @@ describe("formatEvent", () => {
         state: "cut",
         reason: "子が残っています",
       }),
-    ).toBe("[a] 試行 1 のエージェントのログは途中までです（出力を読むのを打ち切りました）: 子が残っています");
+    ).toBe(
+      "[a] 試行 1 のエージェントのログは途中までです（出力を読むのを打ち切ったため、この試行はエラーにしています）: 子が残っています",
+    );
+  });
+
+  test("ログが欠けたことを記録できなかったときは、その理由と、プロセスを止めることも表す", () => {
+    const line = formatEvent({
+      ...meta,
+      type: "task.log",
+      taskId: "a",
+      attempt: 1,
+      kind: "agent",
+      state: "incomplete",
+      reason: "ENOSPC\x07",
+      recordError: "database or disk is full\r\x1b[31m",
+    });
+    expect(line).toBe(
+      "[a] 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません（試行の結果には影響しません）: ENOSPC\\u{0007}" +
+        "。このことを記録できないため、プロセスを止めます: database or disk is full\\u{000d}\\u{001b}[31m",
+    );
+  });
+
+  test("visible は C0・C1 の制御文字と向きを変える制御文字だけを替える", () => {
+    expect(visible("ふつうの文 ok 🙂")).toBe("ふつうの文 ok 🙂");
+    expect(visible("\0\t\x7f\x85\x9b")).toBe("\\u{0000}\\u{0009}\\u{007f}\\u{0085}\\u{009b}");
+    expect(visible("\u061c\u200e\u200f\u202a\u202e\u2066\u2069")).toBe(
+      "\\u{061c}\\u{200e}\\u{200f}\\u{202a}\\u{202e}\\u{2066}\\u{2069}",
+    );
   });
 });

@@ -40,7 +40,7 @@ export type LogState = "complete" | "incomplete" | "cut";
 
 export interface LogStatus {
   state: LogState;
-  /** complete でないときの理由 */
+  /** incomplete と cut のときの理由。記録するときに normalizeLogReason でそろえる */
   reason?: string;
 }
 
@@ -208,6 +208,24 @@ type Row = Record<string, SQLInputValue>;
 const str = (v: SQLInputValue | undefined): string | undefined => (typeof v === "string" ? v : undefined);
 const num = (v: SQLInputValue | undefined): number | undefined =>
   typeof v === "number" ? v : typeof v === "bigint" ? Number(v) : undefined;
+
+/** 記録するログの理由の長さの上限 (文字数)。超えた分は切って、切ったことが分かる印を付ける */
+export const MAX_LOG_REASON_CHARS = 500;
+const LOG_REASON_CUT_MARK = "…（以下略）";
+
+/**
+ * ログの理由を、記録できる形にそろえる。理由は OS やライブラリのエラー文から作るので、中身を信じない。
+ * - NUL は U+FFFD に替える (SQLite は NUL のところで文字列を切って返すことがある)
+ * - 長すぎるものは MAX_LOG_REASON_CHARS 文字で切る (サロゲートペアの途中では切らない)
+ * - 空なら、理由なし (undefined) にする
+ */
+export function normalizeLogReason(reason: string | undefined): string | undefined {
+  if (!reason) return undefined;
+  const clean = reason.replaceAll("\0", "\uFFFD");
+  const chars = Array.from(clean);
+  if (chars.length <= MAX_LOG_REASON_CHARS) return clean;
+  return chars.slice(0, MAX_LOG_REASON_CHARS).join("") + LOG_REASON_CUT_MARK;
+}
 
 /** 記録にあるログの状態。記録がない (NULL) か、知らない値なら undefined (分からない) */
 function logStatus(
@@ -482,8 +500,9 @@ export class Store {
     }
     // 検証が終了コードなしで終わった (null) ことと、検証しなかったことを区別する
     if ("verifyExitCode" in patch && patch.verifyExitCode !== undefined) sets.push("verify_ran = 1");
-    // ログの状態は、悪い方を残す。incomplete は上書きせず、complete で cut や incomplete を消さない
-    // (書き込みの失敗を先に記録したあと、終わりの記録で complete に戻ってしまわないように)。
+    // ログの状態は、悪い方を残す (complete < incomplete < cut)。cut は incomplete で上書きせず、
+    // complete で cut や incomplete を消さない (先に記録した失敗が、後の記録で消えてしまわないように)。
+    // 同じ状態どうしは新しい方にする (試行の結果と一緒に書く理由には、重なった原因がそろっている)。
     // SET の右辺はどれも更新前の値を読むので、状態と理由は同じ判断で入れ替わる
     for (const [kind, status] of [
       ["agent", agentLog],
@@ -491,11 +510,11 @@ export class Store {
     ] as const) {
       if (status === undefined) continue;
       const state = `${kind}_log_state`;
-      const keep = `(${state} = 'incomplete' OR (${state} IS NOT NULL AND :${kind}LogState = 'complete'))`;
+      const keep = `((${state} = 'cut' AND :${kind}LogState <> 'cut') OR (${state} IS NOT NULL AND :${kind}LogState = 'complete'))`;
       sets.push(`${kind}_log_reason = CASE WHEN ${keep} THEN ${kind}_log_reason ELSE :${kind}LogReason END`);
       sets.push(`${state} = CASE WHEN ${keep} THEN ${state} ELSE :${kind}LogState END`);
       params[`${kind}LogState`] = status.state;
-      params[`${kind}LogReason`] = status.reason ?? null;
+      params[`${kind}LogReason`] = normalizeLogReason(status.reason) ?? null;
     }
     if (!sets.length) return;
     this.db
