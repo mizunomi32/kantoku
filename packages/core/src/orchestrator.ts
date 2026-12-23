@@ -337,23 +337,25 @@ async function skippedVerify(
 /**
  * 試行をエラーにする理由 (error) がもう決まっているときに、それまでの変更をコミットして結果を作る。
  * ここで git が失敗しても、先に起きたこと (止められないプロセスの pid など) を隠さないよう、理由に続けて書く。
- * diff は、これより前に数えた差分。数え直せなければ、これをそのまま使う
+ * previous は、これより前 (前の試行を含む) に数えた差分。エージェントが自分でコミットしていることもあるので、
+ * 新しくコミットしなくても必ず数え直し、数え直せなかったときだけ previous を使う
  */
 async function saveAfterFailure(
   error: string,
   worktree: string,
   baseCommit: string,
   message: string,
-  diff?: DiffStat,
+  previous?: DiffStat,
 ): Promise<TaskResult> {
-  let latest = diff;
+  let diff = previous;
   let reason = error;
   try {
-    if ((await commitAll(worktree, message)) || !latest) latest = await diffStat(worktree, baseCommit);
+    await commitAll(worktree, message);
+    diff = await diffStat(worktree, baseCommit);
   } catch (e) {
     reason = `${error}。変更のコミットか差分の集計に失敗しました: ${messageOf(e)}`;
   }
-  return { status: "error", ...(latest ? { diff: latest } : {}), error: reason };
+  return { status: "error", ...(diff ? { diff } : {}), error: reason };
 }
 
 /** worktree の HEAD。worktree がなければ undefined */
@@ -815,18 +817,15 @@ class TaskRunner {
         agentLog: logStatusOf(agentRes),
       });
 
-      if (agentRes.spawnError) {
-        store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        return {
-          status: "error",
-          error: joinReasons(`エージェントを起動できません: ${agentRes.spawnError}`, agentIoError),
-        };
-      }
-
       // 時間切れや中断のときも、途中までの変更は残しておく
       const agentCommit = `kantoku: ${task.id} (attempt ${attempt})`;
-      if (agentIoError) {
-        const result = await saveAfterFailure(agentIoError, worktree, baseCommit, agentCommit);
+      const agentFailure = joinReasons(
+        agentRes.spawnError ? `エージェントを起動できません: ${agentRes.spawnError}` : undefined,
+        agentIoError,
+      );
+      if (agentFailure) {
+        // 再試行なら、git が失敗しても、前の試行で数えた差分を残す
+        const result = await saveAfterFailure(agentFailure, worktree, baseCommit, agentCommit, last.diff);
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
         return result;
       }
