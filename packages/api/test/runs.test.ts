@@ -1,0 +1,314 @@
+import { type OrchestratorEvent, type RunConfig, Store } from "@kantoku/core";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { EventHub } from "../../daemon/src/events.ts";
+import { createApp } from "../src/app.ts";
+import { MAX_PENDING_EVENTS, MAX_SUBMIT_BYTES, type RunControl } from "../src/runs.ts";
+import { sseReader } from "./helpers.ts";
+
+const TOKEN = "test-token_0123456789";
+const auth = { Authorization: `Bearer ${TOKEN}` };
+const json = { ...auth, "Content-Type": "application/json" };
+const info = { version: "0.1.0", repo: "/repo", pid: 1234 };
+const YAML =
+  "tasks:\n  - id: a\n    prompt: やって\n    agent: command\nagents:\n  command:\n    run: echo a\n";
+
+let store: Store;
+let hub: EventHub;
+let submitted: { config: RunConfig; taskFile: string }[];
+let runs: RunControl;
+const active = new Set<string>();
+
+function addRun(id: string, status: "running" | "completed" = "running") {
+  store.createRun({
+    id,
+    repo: "/repo",
+    baseRef: "main",
+    baseCommit: "abc123",
+    taskFile: "/repo/kantoku.yaml",
+    concurrency: 2,
+    status: "running",
+    startedAt: "2026-12-20T10:00:00.000Z",
+    tasks: [{ id: "a", agent: "command", status: "pending", branch: `kantoku/${id}/a`, worktree: "/wt/a" }],
+  });
+  if (status !== "running") store.closeRun(id, "2026-12-20T10:01:00.000Z");
+}
+
+beforeEach(() => {
+  store = new Store(":memory:");
+  hub = new EventHub(5);
+  submitted = [];
+  active.clear();
+  runs = {
+    submit: async (config, opts) => {
+      submitted.push({ config, taskFile: opts.taskFile });
+      return { runId: "run-new" };
+    },
+    cancel: (runId) => active.delete(runId),
+  };
+});
+afterEach(() => store.close());
+
+const app = (extra: { keepAliveMs?: number; logError?: (e: unknown) => void } = {}) =>
+  createApp({ token: TOKEN, store, info, runs, events: hub, ...extra });
+
+const post = (body: unknown, headers: Record<string, string> = json) =>
+  app().request("/api/runs", {
+    method: "POST",
+    headers,
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+
+const event = (runId: string, n = 0): OrchestratorEvent => ({
+  type: "task.attempt",
+  runId,
+  at: "2026-12-20T10:00:00.000Z",
+  taskId: "a",
+  attempt: n,
+  agent: "command",
+});
+
+describe("POST /api/runs", () => {
+  test("YAML を検証して投入し、202 と実行 ID を返す", async () => {
+    const res = await post({ config: YAML });
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ runId: "run-new" });
+    expect(submitted).toHaveLength(1);
+    // 相対パスは担当リポジトリを基準に解決する
+    expect(submitted[0]?.config).toMatchObject({ repo: "/repo", base: "HEAD", concurrency: 3 });
+    expect(submitted[0]?.config.tasks.map((t) => t.id)).toEqual(["a"]);
+    expect(submitted[0]?.taskFile).toBe("/repo/(api)");
+  });
+
+  test("taskFile は担当リポジトリを基準にし、concurrency は上書きする", async () => {
+    const res = await post({ config: YAML, taskFile: "plans/k.yaml", concurrency: 7 });
+    expect(res.status).toBe(202);
+    expect(submitted[0]?.taskFile).toBe("/repo/plans/k.yaml");
+    expect(submitted[0]?.config.concurrency).toBe(7);
+  });
+
+  test("トークンがなければ 401 で、投入しない", async () => {
+    const res = await post({ config: YAML }, { "Content-Type": "application/json" });
+    expect(res.status).toBe(401);
+    expect(submitted).toHaveLength(0);
+  });
+
+  test.each([
+    ["JSON でない", "{not json"],
+    ["config がない", {}],
+    ["config が文字列でない", { config: 1 }],
+    ["知らないキーがある", { config: YAML, extra: true }],
+    ["concurrency が範囲外", { config: YAML, concurrency: 0 }],
+    ["本文が配列", [YAML]],
+  ])("本文が正しくなければ 400 invalid_request (%s)", async (_name, body) => {
+    const res = await post(body);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: "invalid_request" } });
+    expect(submitted).toHaveLength(0);
+  });
+
+  test("タスクファイルの検証エラーは 400 で、ConfigError の文言をそのまま返す", async () => {
+    const res = await post({ config: "tasks: []\n" });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("invalid_config");
+    expect(body.error.message).toContain("タスクファイルの内容が正しくありません");
+    expect(body.error.message).toContain("tasks に 1 件以上のタスクを指定してください");
+    expect(submitted).toHaveLength(0);
+  });
+
+  test("YAML として読めなければ 400 invalid_config", async () => {
+    const res = await post({ config: "tasks: [\n" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: "invalid_config" } });
+  });
+
+  test("本文が大きすぎれば 413", async () => {
+    const res = await post({ config: "x".repeat(MAX_SUBMIT_BYTES) });
+    expect(res.status).toBe(413);
+    expect(await res.json()).toMatchObject({ error: { code: "payload_too_large" } });
+    expect(submitted).toHaveLength(0);
+  });
+
+  test.each([
+    ["DaemonClosedError", 503, "daemon_stopping"],
+    ["RepoMismatchError", 400, "repo_mismatch"],
+    ["GitError", 400, "invalid_config"],
+  ])("submit の %s は %i %s で理由を返す", async (name, status, code) => {
+    runs.submit = async () => {
+      throw Object.assign(new Error("理由"), { name });
+    };
+    const res = await post({ config: YAML });
+    expect(res.status).toBe(status);
+    expect(await res.json()).toEqual({ error: { code, message: "理由" } });
+  });
+
+  test("submit の想定外のエラーは 500 で、中身を返さずに記録する", async () => {
+    const logError = vi.fn();
+    runs.submit = async () => {
+      throw new Error("secret detail");
+    };
+    const res = await app({ logError }).request("/api/runs", {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ config: YAML }),
+    });
+    expect(res.status).toBe(500);
+    expect(JSON.stringify(await res.json())).not.toContain("secret");
+    expect(logError).toHaveBeenCalledOnce();
+  });
+});
+
+describe("POST /api/runs/:runId/cancel", () => {
+  const cancel = (runId: string) =>
+    app().request(`/api/runs/${runId}/cancel`, { method: "POST", headers: auth });
+
+  test("動いている実行は止めて 202", async () => {
+    addRun("run-1");
+    active.add("run-1");
+    const res = await cancel("run-1");
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ runId: "run-1" });
+    expect(active.has("run-1")).toBe(false);
+  });
+
+  test("終わっている実行は 409 run_not_running", async () => {
+    addRun("run-1", "completed");
+    const res = await cancel("run-1");
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: { code: "run_not_running" } });
+  });
+
+  test("記録は running でも、この daemon が動かしていなければ 409 run_not_managed", async () => {
+    addRun("run-1");
+    const res = await cancel("run-1");
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: { code: "run_not_managed" } });
+  });
+
+  test("なければ 404", async () => {
+    const res = await cancel("nothing");
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error: { code: "run_not_found" } });
+  });
+});
+
+describe("GET /api/events", () => {
+  const open = async (q = "", headers: Record<string, string> = {}, extra: { keepAliveMs?: number } = {}) => {
+    const res = await app(extra).request(`/api/events${q}`, { headers: { ...auth, ...headers } });
+    return { res, sse: sseReader(res) };
+  };
+
+  test("ready のあと、イベントを id=seq / event=種類 / data=JSON で流す", async () => {
+    hub.publish(event("run-1"));
+    const { res, sse } = await open();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toMatch(/^text\/event-stream/);
+    // これまでの分は送らない。ready の seq より後のイベントだけが届く
+    expect(await sse.nextEvent()).toEqual({ event: "ready", id: "1", data: JSON.stringify({ seq: 1 }) });
+    const sent = hub.publish(event("run-1", 2));
+    const message = await sse.nextEvent();
+    expect(message).toMatchObject({ event: "task.attempt", id: "2" });
+    expect(JSON.parse(message?.data ?? "")).toEqual(sent);
+    await sse.cancel();
+  });
+
+  test("runId を指定すると、その実行のイベントだけを流す", async () => {
+    addRun("run-1");
+    const { sse } = await open("?runId=run-1");
+    await sse.nextEvent();
+    hub.publish(event("run-2"));
+    hub.publish(event("run-1"));
+    expect(await sse.nextEvent()).toMatchObject({ id: "2" });
+    await sse.cancel();
+  });
+
+  test("runId の形式が正しくなければ 400、なければ 404", async () => {
+    const bad = await app().request("/api/events?runId=a..b", { headers: auth });
+    expect(bad.status).toBe(400);
+    const missing = await app().request("/api/events?runId=nothing", { headers: auth });
+    expect(missing.status).toBe(404);
+    expect(hub.subscriberCount).toBe(0);
+  });
+
+  test("Last-Event-ID があれば、その続きから送る", async () => {
+    for (let i = 1; i <= 3; i++) hub.publish(event("run-1", i));
+    const { sse } = await open("", { "Last-Event-ID": "1" });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "2" });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "3" });
+    hub.publish(event("run-1", 4));
+    expect(await sse.nextEvent()).toMatchObject({ id: "4" });
+    await sse.cancel();
+  });
+
+  test("Last-Event-ID: 0 なら、残っている最初から送る", async () => {
+    hub.publish(event("run-1", 1));
+    const { sse } = await open("", { "Last-Event-ID": "0" });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "1" });
+    await sse.cancel();
+  });
+
+  test("続きを runId で絞っても、連番は進める", async () => {
+    addRun("run-1");
+    hub.publish(event("run-1", 1));
+    hub.publish(event("run-2", 2));
+    hub.publish(event("run-1", 3));
+    const { sse } = await open("?runId=run-1", { "Last-Event-ID": "1" });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "3" });
+    await sse.cancel();
+  });
+
+  test.each([
+    ["バッファから消えている", "1"],
+    ["daemon の連番より大きい", "999"],
+    ["数字でない", "abc"],
+  ])("続きを送れなければ reset を送り、以後のイベントを流す (%s)", async (_name, lastEventId) => {
+    // 残すのは 5 件。7 件流すと 1 と 2 が消える
+    for (let i = 1; i <= 7; i++) hub.publish(event("run-1", i));
+    const { sse } = await open("", { "Last-Event-ID": lastEventId });
+    expect(await sse.nextEvent()).toEqual({ event: "reset", id: "7", data: JSON.stringify({ seq: 7 }) });
+    hub.publish(event("run-1", 8));
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: "8" });
+    await sse.cancel();
+  });
+
+  test("一定時間ごとにコメント行を送る", async () => {
+    const { sse } = await open("", {}, { keepAliveMs: 20 });
+    await sse.nextEvent();
+    expect(await sse.next()).toEqual({ comment: "keep-alive" });
+    expect(await sse.next()).toEqual({ comment: "keep-alive" });
+    await sse.cancel();
+  });
+
+  test("切断されたら購読を外す", async () => {
+    const { sse } = await open();
+    await sse.nextEvent();
+    expect(hub.subscriberCount).toBe(1);
+    await sse.cancel();
+    await vi.waitFor(() => expect(hub.subscriberCount).toBe(0));
+  });
+
+  test("読むのが追いつかない接続には、ためずに reset を送る", async () => {
+    const { sse } = await open();
+    await sse.nextEvent();
+    // 読まないまま、上限を超える数を流す
+    const total = MAX_PENDING_EVENTS + 500;
+    for (let i = 1; i <= total; i++) hub.publish(event("run-1", i));
+    const seen: string[] = [];
+    let reset: { seq: number } | undefined;
+    for (;;) {
+      const message = await sse.nextEvent();
+      if (!message) throw new Error("閉じられました");
+      if (message.event === "reset") {
+        reset = JSON.parse(message.data ?? "") as { seq: number };
+        break;
+      }
+      seen.push(message.id ?? "");
+    }
+    expect(seen.length).toBeLessThanOrEqual(MAX_PENDING_EVENTS);
+    expect(reset).toEqual({ seq: total });
+    // reset のあとは、その続きが届く
+    hub.publish(event("run-1", 0));
+    expect(await sse.nextEvent()).toMatchObject({ id: String(total + 1) });
+    await sse.cancel();
+  });
+});

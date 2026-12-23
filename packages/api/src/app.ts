@@ -1,7 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { RunRecord, RunSummary } from "@kantoku/core";
-import { Hono } from "hono";
+import path from "node:path";
+import { parseConfig, type RunConfig, type RunRecord, type RunSummary } from "@kantoku/core";
+import { Hono, type MiddlewareHandler } from "hono";
 import { bearerAuth } from "hono/bearer-auth";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import { streamSSE } from "hono/streaming";
 import { apiError } from "./errors.ts";
@@ -17,6 +19,18 @@ import {
   readLogChunk,
   waitForChange,
 } from "./logs.ts";
+import {
+  DEFAULT_KEEP_ALIVE_MS,
+  type EventFeed,
+  type FeedEvent,
+  MAX_PENDING_EVENTS,
+  MAX_SUBMIT_BYTES,
+  parseLastEventId,
+  parseSubmitBody,
+  type RunControl,
+  type SubmitBody,
+  submitRejection,
+} from "./runs.ts";
 
 /** 実行の記録のうち、API が読むもの。daemon は core の Store をそのまま渡す */
 export interface RunReader {
@@ -29,12 +43,45 @@ export interface ApiDeps {
   /** Bearer トークン。daemon の起動ごとに作る */
   token: string;
   store: RunReader;
+  /** 実行の投入と取り消し */
+  runs: RunControl;
+  /** 実行のイベントの配信元 */
+  events: EventFeed;
   /** /api/health で返す daemon の情報 */
   info: { version: string; repo: string; pid: number };
   /** 想定外のエラーを記録する。省略すると console.error */
   logError?: (error: unknown) => void;
   /** ログの追従で、ファイルを読み直す間隔 (ミリ秒)。読み直しの最短の間隔 (100ms) より短くすると、そちらもこの値になる (テスト用) */
   logPollMs?: number;
+  /** イベントの SSE で、接続を保つコメント行を送る間隔 (ミリ秒)。既定は 15 秒 */
+  keepAliveMs?: number;
+}
+
+type AppEnv = { Variables: { authenticated: true } };
+
+/**
+ * POST /api/runs の本文を読んで検証する。hono の validator は JSON として読めない本文で HTTPException を
+ * 投げるので使わず、ここで 400 にする。型は validator と同じ形で付け、hc から型付きで呼べるようにする
+ */
+const submitBody: MiddlewareHandler<
+  AppEnv,
+  string,
+  { in: { json: SubmitBody }; out: { json: SubmitBody } }
+> = async (c, next) => {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await c.req.text());
+  } catch {
+    return c.json(apiError("invalid_request", "本文を JSON として読めません"), 400);
+  }
+  const parsed = parseSubmitBody(raw);
+  if ("error" in parsed) return c.json(apiError("invalid_request", parsed.error), 400);
+  c.req.addValidatedData("json", parsed.data);
+  return next();
+};
+
+function toSSE(e: FeedEvent): { event: string; id: string; data: string } {
+  return { event: e.type, id: String(e.seq), data: JSON.stringify(e) };
 }
 
 export const DEFAULT_RUN_LIMIT = 20;
@@ -60,7 +107,7 @@ export function createApp(deps: ApiDeps) {
   const logError = deps.logError ?? ((e: unknown) => console.error(e));
 
   // authenticated: 認証を通った要求の印。これより後で投げられた HTTPException は、そのまま返さない
-  const app = new Hono<{ Variables: { authenticated: true } }>()
+  const app = new Hono<AppEnv>()
     .basePath("/api")
     // /api/health も含め、すべて認証する。同じマシンの別のユーザーやブラウザからの要求を防ぐため
     .use(
@@ -96,6 +143,151 @@ export function createApp(deps: ApiDeps) {
       const run = deps.store.getRun(runId);
       if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
       return c.json({ run }, 200);
+    })
+    // 実行を投入する。記録を作った時点で実行 ID を返し、実行は裏で進む
+    .post(
+      "/runs",
+      bodyLimit({
+        maxSize: MAX_SUBMIT_BYTES,
+        onError: (c) =>
+          c.json(apiError("payload_too_large", `本文は ${MAX_SUBMIT_BYTES} バイト以内にしてください`), 413),
+      }),
+      submitBody,
+      async (c) => {
+        const body = c.req.valid("json");
+        const repo = deps.info.repo;
+        let config: RunConfig;
+        try {
+          // タスクファイルの中の相対パス (repo) は、担当リポジトリを基準に解決する
+          config = parseConfig(body.config, repo);
+        } catch (e) {
+          const rejection = submitRejection(e);
+          if (!rejection) throw e;
+          return c.json(apiError(rejection.code, rejection.message), rejection.status);
+        }
+        if (body.concurrency !== undefined) config = { ...config, concurrency: body.concurrency };
+        const taskFile = path.resolve(repo, body.taskFile ?? "(api)");
+        try {
+          const { runId } = await deps.runs.submit(config, { taskFile });
+          return c.json({ runId }, 202);
+        } catch (e) {
+          const rejection = submitRejection(e);
+          if (!rejection) throw e;
+          return c.json(apiError(rejection.code, rejection.message), rejection.status);
+        }
+      },
+    )
+    // 実行を取り消す。止まるのを待たずに返す。進み具合は /api/events か /api/runs/:runId で見る
+    .post("/runs/:runId/cancel", (c) => {
+      const runId = c.req.param("runId");
+      const run = deps.store.getRun(runId);
+      if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
+      if (deps.runs.cancel(runId)) return c.json({ runId }, 202);
+      if (run.status !== "running") {
+        return c.json(
+          apiError("run_not_running", `実行 ${runId} はすでに終わっています (${run.status})`),
+          409,
+        );
+      }
+      // 記録は running だが、この daemon は動かしていない (kantoku run --local など、別のプロセスの実行)
+      return c.json(
+        apiError(
+          "run_not_managed",
+          `実行 ${runId} はこの daemon が動かしているものではないので、止められません`,
+        ),
+        409,
+      );
+    })
+    // 実行のイベントを SSE で流す。id は連番 (seq)、event はイベントの種類、data はイベントの JSON
+    .get("/events", (c) => {
+      const runId = c.req.query("runId");
+      if (runId !== undefined) {
+        if (!isSafeId(runId)) {
+          return c.json(apiError("invalid_request", "実行 ID の形式が正しくありません"), 400);
+        }
+        if (!deps.store.getRun(runId)) {
+          return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
+        }
+      }
+      const lastEventId = parseLastEventId(c.req.header("Last-Event-ID"));
+      const keepAliveMs = deps.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
+      return streamSSE(c, async (stream) => {
+        const wanted = (e: FeedEvent) => runId === undefined || e.runId === runId;
+        // 先に購読してから、これまでの分を読む。間に起きたイベントを落とさないため
+        let pending: FeedEvent[] = [];
+        let overflow = false;
+        let wake: (() => void) | undefined;
+        const unsubscribe = deps.events.subscribe((e) => {
+          if (!wanted(e)) return;
+          if (pending.length >= MAX_PENDING_EVENTS) {
+            // 送るのが追いつかない。ためずに捨て、状態を取り直させる
+            pending = [];
+            overflow = true;
+          } else if (!overflow) {
+            pending.push(e);
+          }
+          wake?.();
+        });
+        const ac = new AbortController();
+        stream.onAbort(() => {
+          ac.abort();
+          wake?.();
+        });
+        try {
+          // ここまでに送った (または、送らないと決めた) 連番。これ以下のイベントは送らない
+          let sent = deps.events.lastSeq;
+          const reset = async () => {
+            sent = deps.events.lastSeq;
+            pending = pending.filter((e) => e.seq > sent);
+            await stream.writeSSE({ event: "reset", id: String(sent), data: JSON.stringify({ seq: sent }) });
+          };
+          if (lastEventId === undefined) {
+            // 新しい接続。購読が始まったことを伝える。これより後に状態を取れば、以後のイベントと食い違わない
+            await stream.writeSSE({ event: "ready", id: String(sent), data: JSON.stringify({ seq: sent }) });
+          } else {
+            const replay = lastEventId === null ? undefined : deps.events.since(lastEventId);
+            if (lastEventId !== null && replay?.complete) {
+              sent = lastEventId;
+              for (const e of replay.events) {
+                if (ac.signal.aborted) return;
+                sent = e.seq;
+                if (wanted(e)) await stream.writeSSE(toSSE(e));
+              }
+            } else {
+              // 続きがもう残っていない (または Last-Event-ID を読めない)。状態を取り直させる
+              await reset();
+            }
+          }
+          while (!ac.signal.aborted) {
+            if (overflow) {
+              overflow = false;
+              await reset();
+              continue;
+            }
+            const batch = pending;
+            pending = [];
+            for (const e of batch) {
+              if (ac.signal.aborted || overflow) break;
+              if (e.seq <= sent) continue;
+              sent = e.seq;
+              await stream.writeSSE(toSSE(e));
+            }
+            if (ac.signal.aborted || overflow || pending.length) continue;
+            // 次のイベントか、接続を保つ時間になるまで待つ
+            const timedOut = await new Promise<boolean>((resolve) => {
+              const timer = setTimeout(() => resolve(true), keepAliveMs);
+              wake = () => {
+                clearTimeout(timer);
+                resolve(false);
+              };
+            });
+            wake = undefined;
+            if (timedOut && !ac.signal.aborted) await stream.write(": keep-alive\n\n");
+          }
+        } finally {
+          unsubscribe();
+        }
+      });
     })
     // 試行の生ログ。follow=1 なら SSE で追記分を流し、試行が終わったら event: end を送って閉じる
     .get("/runs/:runId/tasks/:taskId/attempts/:attempt/log", async (c) => {

@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import { testClient } from "hono/testing";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { createApp, MAX_RUN_LIMIT, tokenMatches } from "../src/app.ts";
+import { idle } from "./helpers.ts";
 
 const TOKEN = "test-token_0123456789";
 const auth = { Authorization: `Bearer ${TOKEN}` };
@@ -32,7 +33,13 @@ beforeEach(() => {
 afterEach(() => store.close());
 
 const app = (logError?: (e: unknown) => void) =>
-  createApp({ token: TOKEN, store, info, ...(logError ? { logError } : {}) });
+  createApp({
+    ...idle,
+    token: TOKEN,
+    store,
+    info,
+    ...(logError ? { logError } : {}),
+  });
 
 describe("認証", () => {
   test.each(["/api/health", "/api/runs", "/api/runs/run-1", "/api/nothing"])(
@@ -64,7 +71,14 @@ describe("認証", () => {
   });
 
   test("空のトークンでは作れない", () => {
-    expect(() => createApp({ token: "", store, info })).toThrow();
+    expect(() =>
+      createApp({
+        ...idle,
+        token: "",
+        store,
+        info,
+      }),
+    ).toThrow();
   });
 });
 
@@ -120,6 +134,7 @@ describe("ルート", () => {
   test("想定外のエラーは 500 にし、記録する", async () => {
     const errors: unknown[] = [];
     const broken = createApp({
+      ...idle,
       token: TOKEN,
       info,
       store: {
@@ -139,6 +154,7 @@ describe("ルート", () => {
   test("記録の読み取りが応答付きの HTTPException を投げても、決まった形の 500 を返す", async () => {
     const errors: unknown[] = [];
     const broken = createApp({
+      ...idle,
       token: TOKEN,
       info,
       store: {
@@ -163,6 +179,7 @@ describe("ルート", () => {
       },
     };
     const broken = createApp({
+      ...idle,
       token: TOKEN,
       info,
       store: { listRuns: () => [], getRun: () => run as never },
@@ -177,6 +194,7 @@ describe("ルート", () => {
   test("記録の読み取りが応答なしの HTTPException を投げても、そのメッセージを返さず 500 にする", async () => {
     const errors: unknown[] = [];
     const broken = createApp({
+      ...idle,
       token: TOKEN,
       info,
       store: {
@@ -209,6 +227,7 @@ describe("ルート", () => {
 
   test("エラーの記録が失敗しても 500 の JSON を返す", async () => {
     const broken = createApp({
+      ...idle,
       token: TOKEN,
       info,
       store: {

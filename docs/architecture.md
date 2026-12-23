@@ -181,12 +181,29 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 
 ### API（フェーズ 1）
 
-`packages/api` の `createApp(deps)` が Hono のアプリを返す。サーバーの起動は daemon が行い、api は daemon の実装ではなく `ApiDeps`（トークン、実行の記録を読む `store`、daemon の情報）だけに依存する。
+`packages/api` の `createApp(deps)` が Hono のアプリを返す。サーバーの起動は daemon が行い、api は daemon の実装ではなく `ApiDeps`（トークン、実行の記録を読む `store`、実行を投入・取り消しする `runs`、イベントの配信元の `events`、daemon の情報）だけに依存する。daemon は `runs` に RunManager を、`events` に EventHub をそのまま渡す。
 
 - 認証: `/api/health` を含め、すべての `/api/*` で `Authorization: Bearer <token>` を確かめる。トークンはハッシュをとってから `timingSafeEqual` で比べる。`/api/health` も認証するのは、リポジトリのパスや pid を他のユーザーに見せないため。CLI は `.kantoku/daemon.json` からトークンを読めるので困らない
-- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）
+- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入と取り消しでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`payload_too_large`（413）、`daemon_stopping`（503）を返す
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
+- 実行の投入: `POST /api/runs`
+  - 本文は JSON の `{ config, taskFile?, concurrency? }`。`config` はタスクファイルの YAML、`taskFile` は履歴に残す表示用のパス（省略すると `(api)`）、`concurrency` はタスクファイルの値の上書き（1〜32）。知らないキーは断る。本文は 1 MiB まで（超えたら 413）
+  - タスクファイルの中の `repo` と `taskFile` の相対パスは、daemon の担当リポジトリを基準に解決する。daemon はファイルを読まない（クライアントが YAML の中身を送る）
+  - 記録を作った時点で 202 と `{ runId }` を返し、実行は裏で進む
+  - 本文の形が正しくなければ `invalid_request`。タスクファイルの検証エラーは `invalid_config` で、`ConfigError` の文言をそのまま返す。ベースのコミットなどを git が解決できないとき（`GitError`）も `invalid_config` で、git のメッセージを返す。担当と違うリポジトリは `repo_mismatch`、停止を始めた daemon は `daemon_stopping`（503）
+  - 入力の検証は zod の `safeParse` を自前で呼ぶ（`@hono/zod-validator` は使わない）。エラーの形を API のほかのエラーとそろえ、メッセージを日本語にするため。本文の型は hono の validator と同じ形で付けているので、`hc` からは型付きで呼べる
+- 実行の取り消し: `POST /api/runs/:runId/cancel`
+  - この daemon が動かしている実行なら、止め始めて 202 と `{ runId }` を返す（止まるのは待たない。終わりは `run.finished` のイベントか `GET /api/runs/:runId` で確かめる）
+  - 終わっている実行は 409 `run_not_running`、記録がなければ 404 `run_not_found`
+  - 記録は `running` でも、この daemon が動かしていない実行（`kantoku run` を別のプロセスで動かしているものなど）は 409 `run_not_managed`
+- イベント: `GET /api/events?runId=` は SSE を返す
+  - `id` に連番（`seq`）、`event` にイベントの種類（`run.started` など）、`data` にイベントの JSON（`seq` を含む）を入れる。`runId` を指定すると、その実行のイベントだけを流す（連番は全実行で共通なので、飛ぶことがある）。記録にない `runId` は 404
+  - 新しい接続には、まず `event: ready`（`data: { seq }`）を送る。購読はこの時点で始まっているので、`ready` を受け取ってから `GET /api/runs/:runId` などで状態を取れば、以後のイベントと合わせて取りこぼしがない。接続より前のイベントは送らない
+  - `Last-Event-ID` があれば、リングバッファ（既定 1000 件）からその続きを送り、そのまま以後のイベントを流す。`Last-Event-ID: 0` なら残っている最初から送る
+  - 続きがバッファから消えていたとき、連番が daemon の持つものより大きいとき（daemon が再起動した）、`Last-Event-ID` を連番として読めないときは、`event: reset`（`data: { seq }`、`id` も同じ）を送る。クライアントは状態を取り直す。`reset` のあとは、その `seq` より後のイベントが届く
+  - クライアントが読むのが追いつかず、送っていないイベントが 1000 件たまったときも、ためずに捨てて `reset` を送る
+  - 15 秒ごとにコメント行（`: keep-alive`）を送って接続を保つ。切断されたら購読を外す。実行が終わっても接続は閉じない（クライアントが `run.finished` を見て閉じる）
 - ログ: `GET /api/runs/:runId/tasks/:taskId/attempts/:attempt/log?kind=agent|verify&offset=`
   - `offset` バイト目から最大 1 MiB を `text/plain` で返す。次に読む位置を `X-Log-Offset`、ファイルの大きさを `X-Log-Size` で返す
   - 文字の途中では切らないので、`offset` は常に UTF-8 の文字の境目になる。ただし試行が終わっていて、ファイルの最後が文字の途中で終わっている（エージェントが書き込みの途中で止められた）ときは、最後まで返す（切れた文字は U+FFFD になる）。読み終わりは `X-Log-Offset` が `X-Log-Size` に届いたことで分かる

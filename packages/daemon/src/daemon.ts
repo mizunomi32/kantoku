@@ -118,6 +118,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     const app = createApp({
       token,
       store,
+      runs: manager,
+      events: hub,
       info: { version: VERSION, repo, pid: process.pid },
       logError: (e) => log(`API でエラーが起きました: ${(e as Error)?.stack ?? e}`),
     });
