@@ -172,8 +172,9 @@ describe("daemon の API", () => {
   test("読まれずに書き込みが止まった接続は、猶予のあとで切って止まる", async () => {
     const res = await fetch(`${daemon.url}/api/events`, { headers: auth });
     expect(res.status).toBe(200);
-    // 本文を読まないまま、ソケットのバッファーに収まらない量を流す
-    const reason = "x".repeat(20_000);
+    // 本文を読まないまま、ソケットのバッファーに収まらない量 (約 90 MB) を流す。
+    // 送る側は同じ文字列を指すイベントをためるだけなので、メモリーは使わない
+    const reason = "x".repeat(100_000);
     for (let i = 0; i < 900; i++) {
       daemon.hub.publish({
         type: "task.retry",

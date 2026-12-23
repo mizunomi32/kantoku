@@ -74,7 +74,8 @@ const CLOSE_IDLE_INTERVAL_MS = 10;
 /**
  * サーバーを閉じる。応答の途中の接続 (SSE など) は graceMs だけ待ち、それでも残っていれば切る。
  * 使っていない接続はすぐ閉じる。応答を終えた接続は keep-alive で残るので、待つ間も繰り返し閉じる
- * (閉じないと、SSE を最後まで送り終えていても graceMs いっぱい待つことになる)
+ * (閉じないと、SSE を最後まで送り終えていても graceMs いっぱい待つことになる)。
+ * 応答を終えたかどうかは、書き終えたかで決まる。相手が受け取り終えたことまでは待たない
  */
 function closeServer(server: Server, graceMs = 0): Promise<void> {
   return new Promise((resolve) => {
