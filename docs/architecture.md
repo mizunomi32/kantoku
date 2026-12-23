@@ -200,10 +200,18 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 
 ### API（フェーズ 1）
 
-`packages/api` の `createApp(deps)` が Hono のアプリを返す。サーバーの起動は daemon が行い、api は daemon の実装ではなく `ApiDeps`（トークン、実行の記録を読む `store`、実行を投入・取り消しする `runs`、イベントの配信元の `events`、daemon の情報）だけに依存する。daemon は `runs` に RunManager を、`events` に EventHub をそのまま渡す。
+`packages/api` の `createApp(deps)` が Hono のアプリを返す。サーバーの起動は daemon が行い、api は daemon の実装ではなく `ApiDeps`（2 種類のトークン、実行の記録を読む `store`、実行を投入・取り消しする `runs`、イベントの配信元の `events`、daemon の情報）だけに依存する。daemon は `runs` に RunManager を、`events` に EventHub をそのまま渡す。
 
-- 認証: `/api/health` を含め、すべての `/api/*` で `Authorization: Bearer <token>` を確かめる。トークンはハッシュをとってから `timingSafeEqual` で比べる。`/api/health` も認証するのは、リポジトリのパスや pid を他のユーザーに見せないため。CLI は `.kantoku/daemon.json` からトークンを読めるので困らない
-- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）を返す
+- 認証: `/api/health` を含め、すべての `/api/*` で `Authorization: Bearer <token>` を確かめる。`/api/health` も認証するのは、リポジトリのパスや pid を他のユーザーに見せないため。CLI は `.kantoku/daemon.json` からトークンを読めるので困らない
+- トークンは 2 種類ある
+  - すべてを許すトークン（`ApiDeps.token`、`daemon.json` の `token`）: すべてのルートを呼べる。実行を投入できるので、知っている人は daemon を動かしているユーザーの権限で任意のコマンドを実行できる（タスクファイルの `agent` や `verify` はシェルのコマンド）
+  - 参照用のトークン（`ApiDeps.readToken`、`daemon.json` の `readToken`）: `GET`（と `HEAD`）だけを呼べる。いまのルートでは `/api/health`、実行の一覧と詳細、試行のログ（`?follow=1` を含む）、`/api/events`。ほかのメソッドは 403 `forbidden` で、実行の投入も取り消しもできない
+  - 参照用のトークンで見えるのは、すべての実行の記録（プロンプト、ブランチ、worktree のパス、エラーなど）と、すべてのログ。ログにはエージェントや検証が出力した秘密（API キーや環境変数など）が入ることがある。「実行できない」トークンであって、「公開してよい」トークンではない。渡す相手は、ログを見せてよい人に限る
+  - 参照用のトークンの制限は、認証のすぐあとのミドルウェア 1 か所で、メソッドだけを見て決める（`GET` と `HEAD` 以外は断る）。ルートごとには決めないので、あとから足した `POST` などのルートは何もしなくても断られる。そのかわり、`GET` のルートでは状態を変えない。`/api` の下では、ルートのないパスでも、`GET` と `HEAD` 以外は 404 ではなく 403 になる（`/api` の外は、トークンに関係なく 404）。SSE の同時接続数には上限がないので、参照用のトークンを持つ人は、接続を大量に開いて daemon の資源を使い切ることができる（#38）
+  - 照合: 示されたトークンと 2 つのトークンは、それぞれハッシュをとってから `timingSafeEqual` で比べる。片方が合っても、参照用のトークンがなくても、必ず両方と比べるので、どちらに近かったかは時間から分からない。どちらとも合わなければ、種類を区別せず 401 `unauthorized`
+  - `ApiDeps.readToken` は省略できる。省略するか空文字なら、参照用のトークンは使えない（空のトークンを示されても合わない）。`token` と同じ値にすると `createApp` が例外を投げる
+  - `GET /api/health` は `{ ok, scope, version, repo, pid }` を返す。`scope` は示したトークンの種類で、`"full"` か `"read"`。参照用のトークンにも `repo` と `pid` を返す（`repo` は実行の記録からも分かり、`pid` だけでは何もできないので、隠しても守れるものがない）
+- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`forbidden`（403、参照用のトークンで `GET` と `HEAD` 以外を呼んだ）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）を返す
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
 - 実行の投入: `POST /api/runs`
@@ -260,11 +268,13 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 連番は起動のたびに 1 から振り直すので、起動ごとに変わる印（`epoch`）を持つ。API はこれを SSE の `id` に付け、前の起動で振った `id` と区別する
   - `close()` は、もうイベントが来ないことを購読者に伝える（`subscribe` の 2 つ目の引数 `onClose` を 1 度呼ぶ）。購読は、購読者が解除するまで残す。閉じたあとの購読では `onClose` を呼ばないので、購読者は `closed` を見る
 - **接続情報**
-  - `.kantoku/daemon.json`（`{ pid, host, port, token, startedAt, version }`）を 0600 で作る
+  - `.kantoku/daemon.json`（`{ pid, host, port, token, readToken, startedAt, version }`）を 0600 で作る
   - 作るときは排他的に作る（`wx`）。動いている daemon のファイルがあれば起動しない。プロセスがもういないファイルは置き換える
-  - トークンは起動ごとに `randomBytes(32)` から作る
+  - `token`（すべてを許す）と `readToken`（参照用）は、起動ごとに、それぞれ別の `randomBytes(32)` から作る。片方からもう片方は導けない。daemon を起動し直すと、どちらも変わる
+  - `readToken` は、これを入れる前の版が書いた `daemon.json` にはない。読む側は、なくても読める（`DaemonInfo.readToken` は省略できる）
+  - 参照用のトークンを人に渡すときは、`daemon.json` から `readToken` の値だけを取り出して渡す（例: `jq -r .readToken .kantoku/daemon.json`）。`daemon.json` そのものには `token` も入っているので、ファイルは渡さない
 - **起動**
-  - 待ち受けるのは既定で `127.0.0.1` の空いているポート。ループバック以外の host では警告を出す（通信は暗号化しないので、SSH のトンネルなど保護された経路で使う）。トークンは 1 種類で、知っている人は実行の投入もできる。つまり、daemon を動かしているユーザーの権限で任意のコマンドを実行できる。参照だけを許すトークンはない（#35）ので、状態を見せるだけのつもりで人に渡さない
+  - 待ち受けるのは既定で `127.0.0.1` の空いているポート。ループバック以外の host では警告を出す（通信は暗号化しないので、SSH のトンネルなど保護された経路で使う）。`token` を知っている人は実行の投入もできる。つまり、daemon を動かしているユーザーの権限で任意のコマンドを実行できる。状態やログを見せるだけの相手には、`token` ではなく `readToken` の値を渡す（#35）。警告でもそう伝える
   - 起動時に `Store.recoverInterrupted` で前の daemon の実行を片付ける。エージェントのプロセスが残っている可能性があることも警告する（プロセスを止めるところまではしない。pid が再利用されて別のプロセスを止める危険があるため）
 - **停止**: `stop()`（`stopOnSignals` で SIGTERM / SIGINT に結びつける）は次の順で止める
   1. 新しい実行を断る

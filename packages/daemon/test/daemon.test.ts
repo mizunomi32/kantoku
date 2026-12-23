@@ -1,10 +1,12 @@
-import { stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { Store } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { type Daemon, startDaemon, stopOnSignals } from "../src/daemon.ts";
 import {
   DaemonAlreadyRunningError,
   daemonFilePath,
+  findRunningDaemon,
   readDaemonFile,
   writeDaemonFile,
 } from "../src/daemon-file.ts";
@@ -40,8 +42,57 @@ describe("startDaemon", () => {
 
     const auth = { Authorization: `Bearer ${d.info.token}` };
     const health = await fetch(`${d.url}/api/health`, { headers: auth });
-    expect(await health.json()).toEqual({ ok: true, version: d.info.version, repo, pid: process.pid });
+    expect(await health.json()).toEqual({
+      ok: true,
+      scope: "full",
+      version: d.info.version,
+      repo,
+      pid: process.pid,
+    });
     expect((await fetch(`${d.url}/api/health`)).status).toBe(401);
+  });
+
+  test("接続情報には、別々に作った 2 つのトークンが入る", async () => {
+    const d = await start();
+    const written = JSON.parse(await readFile(daemonFilePath(repo), "utf8")) as Record<string, unknown>;
+    expect(written.token).toBe(d.info.token);
+    expect(written.readToken).toBe(d.info.readToken);
+    expect(d.info.readToken?.length).toBeGreaterThanOrEqual(40);
+    expect(d.info.readToken).not.toBe(d.info.token);
+    // 片方がもう片方を含む形 (前や後ろに文字を足しただけなど) でもない
+    expect(d.info.readToken).not.toContain(d.info.token);
+    expect(d.info.token).not.toContain(d.info.readToken);
+
+    const health = await fetch(`${d.url}/api/health`, {
+      headers: { Authorization: `Bearer ${d.info.readToken}` },
+    });
+    expect(await health.json()).toMatchObject({ ok: true, scope: "read" });
+  });
+
+  test("起動のたびに、どちらのトークンも変わる", async () => {
+    const first = await start();
+    const before = { ...first.info };
+    await first.stop();
+    const second = await start();
+    expect(second.info.token).not.toBe(before.token);
+    expect(second.info.readToken).not.toBe(before.readToken);
+  });
+
+  test("readToken のない前の版の daemon.json も読める", async () => {
+    const old = { pid: process.pid, host: "127.0.0.1", port: 1, token: "x", startedAt: "", version: "0" };
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await writeFile(daemonFilePath(repo), JSON.stringify(old));
+    expect(await readDaemonFile(repo)).toEqual(old);
+    expect((await readDaemonFile(repo))?.readToken).toBeUndefined();
+    // 前の版の daemon が動いていれば、二重起動として断る (壊れたファイルとして置き換えない)
+    expect(await findRunningDaemon(repo, () => true)).toEqual(old);
+  });
+
+  test("readToken が文字列でない daemon.json は、壊れたものとして扱う", async () => {
+    const broken = { pid: 1, host: "h", port: 1, token: "x", readToken: 5, startedAt: "", version: "0" };
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await writeFile(daemonFilePath(repo), JSON.stringify(broken));
+    expect(await readDaemonFile(repo)).toBeUndefined();
   });
 
   test("投入した実行を API から読める", async () => {

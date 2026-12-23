@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { parseConfig, type RunConfig, type RunRecord, type RunSummary } from "@kantoku/core";
-import { Hono, type MiddlewareHandler } from "hono";
+import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { bearerAuth } from "hono/bearer-auth";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
@@ -42,8 +42,13 @@ export interface RunReader {
 
 /** daemon が API に渡すもの。api は daemon の実装には依存しない */
 export interface ApiDeps {
-  /** Bearer トークン。daemon の起動ごとに作る */
+  /** Bearer トークン。すべての操作を許す。daemon の起動ごとに作る */
   token: string;
+  /**
+   * 参照だけを許す Bearer トークン。GET (と HEAD) のルートだけを通し、ほかは 403 にする。
+   * 省略するか空文字なら、参照用のトークンは使えない。token と同じ値にはできない
+   */
+  readToken?: string;
   store: RunReader;
   /** 実行の投入と取り消し */
   runs: RunControl;
@@ -59,7 +64,16 @@ export interface ApiDeps {
   keepAliveMs?: number;
 }
 
-type AppEnv = { Variables: { authenticated: true } };
+/** トークンで許される範囲。read は参照だけ、full はすべて */
+export type TokenScope = "read" | "full";
+
+type AppEnv = { Variables: { authenticated: true; scope: TokenScope } };
+
+/**
+ * 参照用のトークンでも呼べるメソッド。ここにないメソッドは、ルートがあってもなくても 403 にする。
+ * そのため、GET のルートでは状態を変えない (変える操作は POST などにする)
+ */
+const READ_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD"]);
 
 /**
  * POST /api/runs の本文を読んで検証する。hono の validator は JSON として読めない本文で HTTPException を
@@ -95,6 +109,29 @@ export function tokenMatches(expected: string, actual: string): boolean {
   return timingSafeEqual(sha256(expected), sha256(actual));
 }
 
+/**
+ * 示されたトークンで許される範囲を返す関数を作る。どちらのトークンとも合わなければ undefined。
+ * どちらに近かったかを時間から漏らさないよう、片方が合っても、参照用のトークンがなくても、必ず両方と比べる。
+ * 参照用のトークンがない (空文字を含む) ときは、比べた結果を使わないので、空のトークンを示されても合わない
+ */
+export function tokenScopeResolver(
+  token: string,
+  readToken?: string,
+): (presented: string) => TokenScope | undefined {
+  if (!token) throw new Error("API のトークンが空です");
+  if (readToken === token) throw new Error("参照用のトークンを、すべてを許すトークンと同じ値にはできません");
+  const hasRead = readToken !== undefined && readToken !== "";
+  const fullHash = sha256(token);
+  const readHash = sha256(hasRead ? readToken : "");
+  return (presented) => {
+    const hash = sha256(presented);
+    const full = timingSafeEqual(fullHash, hash);
+    const read = timingSafeEqual(readHash, hash);
+    if (full) return "full";
+    return read && hasRead ? "read" : undefined;
+  };
+}
+
 function parseLimit(raw: string | undefined): number | undefined {
   if (raw === undefined) return DEFAULT_RUN_LIMIT;
   if (!/^\d+$/.test(raw)) return undefined;
@@ -104,7 +141,7 @@ function parseLimit(raw: string | undefined): number | undefined {
 
 /** API の Hono アプリを作る。サーバーの起動は daemon が行う */
 export function createApp(deps: ApiDeps) {
-  if (!deps.token) throw new Error("API のトークンが空です");
+  const scopeOf = tokenScopeResolver(deps.token, deps.readToken);
   const logError = deps.logError ?? ((e: unknown) => console.error(e));
 
   // authenticated: 認証を通った要求の印。これより後で投げられた HTTPException は、そのまま返さない
@@ -114,7 +151,13 @@ export function createApp(deps: ApiDeps) {
     .use(
       "*",
       bearerAuth({
-        verifyToken: (token) => tokenMatches(deps.token, token),
+        verifyToken: (token, c) => {
+          const scope = scopeOf(token);
+          if (scope === undefined) return false;
+          // bearerAuth は、渡す Context にこのアプリの変数の型を付けない
+          (c as Context<AppEnv>).set("scope", scope);
+          return true;
+        },
         noAuthenticationHeader: {
           message: apiError("unauthorized", "Authorization: Bearer <token> を付けてください"),
         },
@@ -128,7 +171,23 @@ export function createApp(deps: ApiDeps) {
       c.set("authenticated", true);
       await next();
     })
-    .get("/health", (c) => c.json({ ok: true as const, ...deps.info }))
+    // 参照用のトークンで呼べるのは、読むだけのメソッドに限る。ルートごとではなくここで決めるので、
+    // あとから足した POST などのルートも、何もしなくても断られる
+    .use("*", async (c, next) => {
+      if (c.get("scope") !== "full" && !READ_METHODS.has(c.req.method)) {
+        return c.json(
+          apiError(
+            "forbidden",
+            "このトークンは参照専用です。実行の投入や取り消しなど、状態を変える操作はできません",
+          ),
+          403,
+        );
+      }
+      await next();
+    })
+    // scope は、示されたトークンで許される範囲。参照用のトークンにも repo と pid を返す
+    // (実行の記録から repo は分かり、pid だけでは何もできないので、隠しても守れるものがない)
+    .get("/health", (c) => c.json({ ok: true as const, scope: c.get("scope"), ...deps.info }))
     .get("/runs", (c) => {
       const limit = parseLimit(c.req.query("limit"));
       if (limit === undefined) {
