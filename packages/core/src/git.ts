@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { appendFile, lstat, mkdir, readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { appendFile, copyFile, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -354,59 +355,115 @@ export interface CommitOptions {
   check?: () => Promise<unknown>;
 }
 
-/** Git が競合の始まりと終わりに書く行 (長さは、設定や入れ子の merge で延びる。後ろに、どちらの版かが付く) */
-const CONFLICT_MARKER = /^(?:<{7,}|>{7,}) .*$/gm;
-
-function markerLines(text: string): Map<string, number> {
-  const lines = new Map<string, number>();
-  for (const [line] of text.replaceAll("\r\n", "\n").matchAll(CONFLICT_MARKER)) {
-    lines.set(line, (lines.get(line) ?? 0) + 1);
+/** 競合の印が残ったファイルがあるので、コミットしなかった。索引とファイルは、そのまま */
+export class UnresolvedConflictError extends Error {
+  override name = "UnresolvedConflictError";
+  constructor(paths: string[]) {
+    const more = paths.length > 1 ? ` など ${paths.length} 件` : "";
+    super(
+      `解決していない競合の印 (<<<<<<< など) が残っているファイル (${paths[0]}${more}) があるため、コミットしていません (印に見える行が必要な中身なら、git add で解決済みにしてください)`,
+    );
   }
-  return lines;
 }
 
-/** これ以上の大きさのファイルは、Git がバイナリとして扱い、競合の印を書かない (core.bigFileThreshold の既定) */
-const BIG_FILE = 512 * 1024 * 1024;
+/** Git が競合の始まりと終わりに書く行 (長さは、設定や入れ子の merge で延びる。後ろに、どちらの版かが付く) */
+const CONFLICT_MARKER = "^(<{7,}|>{7,}) ";
+
+type RunGit = (args: string[], env?: NodeJS.ProcessEnv) => Promise<string>;
+
+/** 索引か、コミットのツリーの、ファイルの中身 (blob) */
+const BLOB = /^100\d{3} (?:blob )?([0-9a-f]+)(?: (\d))?\t(.*)$/s;
+
+/** blob ごとの、競合の印の形をした行と、その数。Git に探させるので、大きなファイルも読み込まない */
+async function markerLines(run: RunGit, blobs: Iterable<string>): Promise<Map<string, Map<string, number>>> {
+  const found = new Map<string, Map<string, number>>();
+  const objects = [...new Set(blobs)];
+  const plain = ["--no-color", "--no-line-number", "--no-column"];
+  while (objects.length) {
+    // 文字コードによらず、バイトで比べる
+    const args = ["grep", "-a", "-E", ...plain, "-e", CONFLICT_MARKER, ...objects.splice(0, 500)];
+    const out = await run(args, { LC_ALL: "C" }).catch((e) => {
+      if (e instanceof GitError && e.exitCode === 1 && !e.stderr) return "";
+      throw e;
+    });
+    for (const line of out.split("\n")) {
+      const [, object, text] = /^([0-9a-f]+):(.*?)\r?$/s.exec(line) ?? [];
+      if (object === undefined || text === undefined) continue;
+      const lines = found.get(object) ?? new Map<string, number>();
+      lines.set(text, (lines.get(text) ?? 0) + 1);
+      found.set(object, lines);
+    }
+  }
+  return found;
+}
+
+/** 競合する前からある版の blob。HEAD と、ぶつかった相手のコミットに入っているもの */
+async function blobsBefore(run: RunGit): Promise<Set<string>> {
+  const blobs = new Set<string>();
+  const picked = ["CHERRY_PICK_HEAD", "REVERT_HEAD"].flatMap((name) => [name, `${name}^`]);
+  for (const commit of ["HEAD", "MERGE_HEAD", ...picked, "refs/stash"]) {
+    // ないもの (途中の操作でない、最初のコミットなど) は飛ばす。減ると断るほうに倒れる
+    const tree = await run(["ls-tree", "-r", "-z", commit]).catch(() => "");
+    for (const line of tree.split("\0")) {
+      const object = BLOB.exec(line)?.[1];
+      if (object) blobs.add(object);
+    }
+  }
+  return blobs;
+}
 
 /**
  * 競合したままと記録されているパス (git add していないもの) のうち、ファイルに競合の印が残っているもの。
- * git add を忘れただけなら、印は残っていない。競合する前のどれかの版に同じ行が同じ数だけあれば、
- * もとからファイルの中身だった行 (Git の説明やテストのデータなど) なので、印とはみなさない
+ * git add を忘れただけなら、印は残っていない。競合する前の版に同じ行が同じ数だけあれば、
+ * もとからファイルの中身だった行 (Git の説明やテストのデータなど) なので、印とはみなさない。
+ * ファイルは、索引の写しに git add して、リポジトリに入る形で比べる (フィルターや文字コード、改行の変換の影響を受けない)
  */
-async function unresolvedPaths(
-  worktree: string,
-  run: (...args: string[]) => Promise<string>,
-): Promise<string[]> {
-  const versions = new Map<string, string[]>();
-  for (const line of (await run("ls-files", "-u", "-z")).split("\0")) {
-    const [, mode, object, name] = /^(\d+) ([0-9a-f]+) \d\t(.*)$/s.exec(line) ?? [];
-    if (object === undefined || name === undefined) continue;
-    const objects = versions.get(name) ?? [];
-    // submodule の版はコミットで、中身を読めない
-    if (mode !== "160000") objects.push(object);
-    versions.set(name, objects);
-  }
-  const unresolved: string[] = [];
-  for (const [name, objects] of versions) {
-    const file = path.join(worktree, name);
-    const st = await lstat(file).catch((e: NodeJS.ErrnoException) => {
-      if (e.code === "ENOENT" || e.code === "ENOTDIR") return undefined;
-      throw e;
+async function unresolvedPaths(gitDir: string, run: RunGit): Promise<string[]> {
+  const list = async (args: string[], env?: NodeJS.ProcessEnv) =>
+    (await run(["ls-files", "-z", ...args], env)).split("\0").flatMap((line) => {
+      const [, object = "", stage, name = ""] = BLOB.exec(line) ?? [];
+      return stage === undefined ? [] : [{ object, name }];
     });
-    if (!st?.isFile() || st.size >= BIG_FILE) continue;
-    const left = markerLines(await readFile(file, "utf8"));
-    if (!left.size) continue;
-    const before = await Promise.all(objects.map(async (o) => markerLines(await run("cat-file", "blob", o))));
-    if ([...left].some(([line, n]) => before.every((b) => n > (b.get(line) ?? 0)))) unresolved.push(name);
+  // submodule とリンクだけの競合には、印は書かれない
+  const versions = Map.groupBy(await list(["-u"]), (e) => e.name);
+  if (!versions.size) return [];
+  const copy = path.join(gitDir, `kantoku-index-${randomUUID()}`);
+  let files: { object: string; name: string }[];
+  try {
+    await copyFile(path.join(gitDir, "index"), copy);
+    await run(["add", "-A"], { GIT_INDEX_FILE: copy });
+    files = (await list(["-s"], { GIT_INDEX_FILE: copy })).filter((e) => versions.has(e.name));
+  } finally {
+    await rm(copy, { force: true });
   }
-  return unresolved;
+  const left = await markerLines(
+    run,
+    files.map((e) => e.object),
+  );
+  const marked = files.filter((e) => left.has(e.object));
+  if (!marked.length) return [];
+  // 名前の変更どうしがぶつかると、Git は、印の入った merge の結果を、索引の「競合する前の版」に入れる
+  const real = await blobsBefore(run);
+  const stages = (name: string) =>
+    (versions.get(name) ?? []).map((e) => e.object).filter((object) => real.has(object));
+  const before = await markerLines(
+    run,
+    marked.flatMap((e) => stages(e.name)),
+  );
+  return marked
+    .filter(({ object, name }) =>
+      [...(left.get(object) ?? [])].some(([line, n]) =>
+        stages(name).every((stage) => n > (before.get(stage)?.get(line) ?? 0)),
+      ),
+    )
+    .map((e) => e.name);
 }
 
 /**
  * 未コミットの変更をすべてコミットする。コミットしたら true。merge の途中なら、変更がなくてもコミットして終える。
  * git commit は、その時点の HEAD の指すブランチを動かす。確かめたあとでほかのプロセスが HEAD を移すと、
  * 別のブランチにコミットしてしまうので、コミットを先に作り、決めた ref だけを、parent と比べて動かす。
- * 競合の印が残ったファイルがあれば、索引も変えずに失敗する (git add -A は、それも解決済みにしてしまう)
+ * 競合の印が残ったファイルがあれば、索引も変えずに UnresolvedConflictError で失敗する (git add -A は、それも解決済みにしてしまう)
  */
 export async function commitAll(
   worktree: string,
@@ -421,13 +478,10 @@ export async function commitAll(
   if (!(await status()) && !merging.length) return false;
   const parent = opts.parent ?? (await run("rev-parse", "--verify", "HEAD^{commit}"));
   const ref = opts.ref ?? (await run("symbolic-ref", "-q", "HEAD").catch(() => "HEAD"));
-  const [unresolved, ...others] = await unresolvedPaths(worktree, run);
-  if (unresolved !== undefined) {
-    const more = others.length ? ` など ${others.length + 1} 件` : "";
-    throw new Error(
-      `解決していない競合の印 (<<<<<<< など) が残っているファイル (${unresolved}${more}) があるため、コミットしていません。変更は worktree ${worktree} に残っています`,
-    );
-  }
+  const unresolved = await unresolvedPaths(gitDir, (args, env) =>
+    git(worktree, [...KANTOKU_CONFIG, ...args], { ...worktreeEnv(worktree, gitDir), ...env }),
+  );
+  if (unresolved.length) throw new UnresolvedConflictError(unresolved);
   await run("add", "-A");
   const [tree, before, sign] = await Promise.all([
     run("write-tree"),

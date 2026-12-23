@@ -349,7 +349,7 @@ kantoku cancel # 実行中の最新のものを止める
 | `concurrency`             | `3`      | 同時に動かすエージェントの数（1〜32。`kantoku run -j` も同じ範囲）                                         |
 | `defaults.agent`          | `claude` | `claude` / `codex` / `command`                                                                             |
 | `defaults.verify`         | なし     | 作業後に worktree で実行する検証コマンド                                                                   |
-| `defaults.retries`        | `1`      | 検証に失敗したときの再試行回数                                                                             |
+| `defaults.retries`        | `1`      | 検証に失敗したとき、または競合を解決しないまま終わったとき（検証がなくても）の再試行回数                   |
 | `defaults.timeoutMinutes` | `30`     | 1 回の試行（エージェントと検証の合計）の時間上限。最大 10080（1 週間）                                     |
 | `agents.claude`           |          | `model`、`permissionMode`（既定 `acceptEdits`）、`allowedTools`、`maxBudgetUsd`、`extraArgs`               |
 | `agents.codex`            |          | `model`、`sandbox`（既定 `workspace-write`）、`extraArgs`                                                  |

@@ -93,6 +93,12 @@ describe("buildPrompt", () => {
     });
     expect(prompt).toContain("不合格にした理由: 子プロセスが残っていました");
   });
+
+  test("競合が残っていてコミットできなかったときは、そのことを添える", () => {
+    const prompt = buildPrompt(t, { conflict: "競合の印が残っています" });
+    expect(prompt).toContain("コミットできませんでした。競合の印が残っています");
+    expect(prompt).not.toContain("検証コマンド");
+  });
 });
 
 test("newRunId は日時と乱数からなる", () => {
