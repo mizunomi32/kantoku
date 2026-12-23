@@ -106,6 +106,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   if (!LOOPBACK.has(host)) {
     log(
       `警告: ${host} で待ち受けます。トークンを知っている人は、ネットワークからこの daemon を操作できます。` +
+        "状態やログを見せるだけの相手には、daemon.json の readToken (参照用のトークン) の値だけを渡してください。" +
         "通信は暗号化しないので、トークンと応答は経路上で読まれ得ます。SSH のトンネルなど、保護された経路を使ってください",
     );
   }
@@ -126,9 +127,12 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
     });
 
+    // 2 つのトークンは別々の乱数から作る。参照用のトークンから、すべてを許すトークンは導けない
     const token = randomBytes(32).toString("base64url");
+    const readToken = randomBytes(32).toString("base64url");
     const app = createApp({
       token,
+      readToken,
       store,
       runs: manager,
       events: hub,
@@ -144,6 +148,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       host,
       port: address.port,
       token,
+      readToken,
       startedAt: new Date().toISOString(),
       version: VERSION,
     };
