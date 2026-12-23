@@ -1,7 +1,8 @@
+import { existsSync } from "node:fs";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   addWorktree,
   commitAll,
@@ -164,5 +165,57 @@ describe("git", () => {
     expect(await git(path.join(dir, "a"), ["branch", "--show-current"])).toBe("kantoku/r/a");
     // ほかの理由の失敗は、やり直さずに返す
     await expect(addWorktree(repo, path.join(dir, "b"), "kantoku/r/a", base)).rejects.toThrow(GitError);
+  });
+
+  /** 本物の git の前に body の sh を挟み、呼び出しを記録する。使い終わったら restore を呼ぶ */
+  async function wrapGit(body: string) {
+    const dir = await tempDir("bin");
+    const real = (process.env.PATH ?? "")
+      .split(path.delimiter)
+      .map((d) => path.join(d, "git"))
+      .find((p) => existsSync(p));
+    const log = path.join(dir, "log");
+    await writeFile(
+      path.join(dir, "git"),
+      `#!/bin/sh\necho "$*" >> "${log}"\n${body}\nexec "${real}" "$@"\n`,
+      {
+        mode: 0o755,
+      },
+    );
+    vi.stubEnv("PATH", `${dir}${path.delimiter}${process.env.PATH}`);
+    return async (pattern: string) =>
+      (await readFile(log, "utf8")).split("\n").filter((l) => l.includes(pattern));
+  }
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  test.each([
+    ["failed to read .git/worktrees/other/commondir: Success"],
+    ["Invalid path '/x/.git/worktrees/other': No such file or directory"],
+  ])("ほかの登録を読めない一時的な失敗 (%s) なら、作るのも消すのもやり直す", async (message) => {
+    const base = await resolveCommit(repo, "HEAD");
+    const wt = path.join(await tempDir("wt"), "w");
+    const once = path.join(await tempDir("once"), "failed");
+    const calls = await wrapGit(`case "$*" in *"worktree add"*|*"worktree remove"*|"branch -D"*)
+  if [ ! -e "${once}-$1-$2-$3" ]; then : > "${once}-$1-$2-$3"; echo "fatal: ${message}" >&2; exit 128; fi;; esac`);
+    await addWorktree(repo, wt, "kantoku/r/a", base);
+    expect(await exists(wt)).toBe(true);
+    await removeWorktree(repo, wt);
+    expect(await exists(wt)).toBe(false);
+    await deleteBranch(repo, "kantoku/r/a");
+    expect(await git(repo, ["branch", "--list", "kantoku/*"])).toBe("");
+    expect(await calls("worktree remove")).toHaveLength(2);
+    expect(await calls("branch -D")).toHaveLength(2);
+  });
+
+  test("commondir という名前のタスクでも、やり直しても直らない失敗はすぐに返す", async () => {
+    const base = await resolveCommit(repo, "HEAD");
+    const wt = path.join(repo, ".kantoku", "worktrees", "r", "commondir");
+    await mkdir(wt, { recursive: true });
+    await writeFile(path.join(wt, "mine.txt"), "mine");
+    const calls = await wrapGit("");
+    await expect(addWorktree(repo, wt, "kantoku/r/commondir", base)).rejects.toThrow("already exists");
+    expect(await calls("worktree add")).toHaveLength(1);
   });
 });
