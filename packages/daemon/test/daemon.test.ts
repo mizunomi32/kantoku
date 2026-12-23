@@ -269,6 +269,26 @@ describe("startDaemon", () => {
     expect(logs.join("\n")).toContain("orphan");
   });
 
+  test("実行の ID やエラーの文の改行で、daemon の案内の行を装えない", async () => {
+    const fake = "\n  動いていなければ、偽の案内";
+    seedOrphan(`gone${fake}`);
+    seedOrphan(`doubtful${fake}`, 1);
+    const d = await start();
+    const { reportError } = d.manager as unknown as { reportError: (id: string, e: unknown) => void };
+    reportError.call(d.manager, `failed${fake}`, new Error(`だめ${fake}`));
+    vi.spyOn(d.store, "listRuns").mockImplementation(() => {
+      throw new Error(`壊れた${fake}`);
+    });
+    const res = await fetch(`${d.url}/api/runs`, { headers: { Authorization: `Bearer ${d.info.token}` } });
+    expect(res.status).toBe(500);
+    const text = [...logs, new RunsNotClosedError([`left${fake}`]).message].join("\n");
+    for (const word of ["gone", "doubtful", "failed", "だめ", "left"]) {
+      expect(text).toContain(`${word}\\n  動いていなければ、偽の案内`);
+    }
+    expect(text).toContain("壊れた\n        動いていなければ、偽の案内");
+    expect(text).not.toMatch(/^ {0,3}動いていなければ、偽の案内/m);
+  });
+
   test("起動時の片付けは、この daemon のプロセスが動かしている実行には触れない", async () => {
     // 同じプロセスで runTasks などを使っていれば、起動の前から動いている実行がありうる
     seedOrphan("mine", process.pid);
