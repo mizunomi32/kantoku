@@ -46,6 +46,11 @@ export interface Io {
    * (受け手が読まずに詰まっている分) を待たずに、プロセスを終えてよいことを伝える
    */
   abandonOutput?: () => void;
+  /**
+   * ディレクトリごとの、それを使っているプロセスの pid。確かめられない環境では undefined。
+   * 省略すると core の processesUsingDirs (テストで差し替える)
+   */
+  processesUsingDirs?: (dirs: string[]) => Map<string, number[]> | undefined;
   /** stdout が端末か。端末なら status --watch は画面を描き直す。既定は false (追記する) */
   isTTY?: boolean;
   /** 端末の大きさ。描き直すときに、はみ出す分を切り詰める */

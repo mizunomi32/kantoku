@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -41,6 +41,11 @@ export async function initRepo(): Promise<string> {
 /** CLI を呼び出して、終了コードと出力を返す */
 export async function cli(cwd: string, ...argv: string[]) {
   return await startCli(cwd, argv).done;
+}
+
+/** Io の一部を差し替えて CLI を呼び出す */
+export async function cliWith(extra: Partial<Io>, cwd: string, ...argv: string[]) {
+  return await startCli(cwd, argv, extra).done;
 }
 
 /**
@@ -224,4 +229,10 @@ export function hasControl(text: string): boolean {
     if ((c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) return true;
   }
   return false;
+}
+
+/** もう動いていないプロセスの ID */
+export function deadPid(): number {
+  const child = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"]);
+  return Number(child.stdout.toString());
 }
