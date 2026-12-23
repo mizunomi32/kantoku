@@ -115,7 +115,7 @@ export function tryDaemonLock(repo: string): DaemonLock | undefined {
  * | 起動 ID が違い、pid の名前空間が同じ                         | "gone"    | 送らない | (確かめずに片付ける)     |
  * | 起動 ID が違う (pid の名前空間は違う、または分からない)      | "hidden"  | 送らない | 残す                     |
  * | pid の名前空間が違う (daemon.json にあり、読む側と違う)      | "hidden"  | 送らない | 残す                     |
- * | ネットワークの名前空間が違う                                 | "hidden"  | 送らない | 残す                     |
+ * | ネットワークの名前空間が違い、here でないか、開始時刻がない  | "hidden"  | 送らない | 残す                     |
  * | daemon.json に開始時刻がない                                 | "unknown" | pid で送る | 片付ける (PID 1 は残す) |
  * | /proc が読む側の名前空間のものではない                       | "hidden"  | 送らない | 残す                     |
  * | 時刻の名前空間が違う                                         | "hidden"  | 送らない | 残す                     |
@@ -132,7 +132,7 @@ export function tryDaemonLock(repo: string): DaemonLock | undefined {
  * - "unknown": 比べるものがない (前の版や、/proc のない環境が書いたもの)。pid の有無と応答で判断する
  *
  * connect: ネットワークの名前空間が違えば false。読む側から見える同じアドレスとポートは、daemon のものではない (ほかの利用者が
- * 待ち受けているかもしれない) ので、トークンを送らない。
+ * 待ち受けているかもしれない) ので、トークンを送らない。応答で確かめられないので、process は値がそろっているときだけ "same" / "other" になる。
  * "gone" も、確かめる相手がもういないので false
  *
  * here: 起動 ID と pid の名前空間が、どちらも両方にあって同じ。同じマシンの、同じ pid の名前空間で動いた daemon と言える。
@@ -163,7 +163,7 @@ export function sight(
   });
   if (bootDiffers) return seen(samePidNs ? "gone" : "hidden");
   if (info.pidNs !== undefined && !samePidNs) return seen("hidden");
-  if (netDiffers) return seen("hidden");
+  if (netDiffers && !(here && info.startTime !== undefined)) return seen("hidden");
   if (info.startTime === undefined) return seen("unknown");
   if (!self.procTrusted) return seen("hidden");
   if (differs(info.timeNs, self.timeNs)) return seen("hidden");

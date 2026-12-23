@@ -146,8 +146,9 @@ interface Target {
   /**
    * 接続してはいけない理由。url の先にいるのは daemon ではない (トークンを別の相手に送ってしまう)。
    * - "net": daemon は別のネットワークの名前空間で待ち受けている
+   * - "address": 待ち受けているアドレスが、いまはこのマシンにない
    */
-  noConnect?: "net";
+  noConnect?: "net" | "address";
 }
 
 /** つなぐ先のホスト */
@@ -466,10 +467,10 @@ const signalable = (see: Sight) => see.process === "same" || see.process === "un
 
 /**
  * 動いているかどうかを言えない理由。
- * - "net": 別のネットワークの名前空間の daemon 。接続しない
+ * - "net": 別のネットワークの名前空間の daemon で、プロセスも確かめられない。接続しない
  * - "hidden": ここから見えない daemon が、応答しない
  * - "init": 名前空間の記録がない PID 1 の daemon が、応答しない
- * - "init-here": このコンテナの PID 1 として動いている daemon (開始時刻も同じ) が、応答しない。プロセスはある
+ * - "init-here": このコンテナの PID 1 として動いている daemon (開始時刻も同じ) が、応答しないか、接続できない。プロセスはある
  * - "unknown": 応答が、いるともいないとも言えなかった
  */
 type Unsure = "net" | "hidden" | "init" | "init-here" | "unknown";
@@ -502,6 +503,7 @@ type Located =
  * daemon.json を読み、その daemon が動いているかを調べる。動いていないと分かったファイルは片付ける。
  * pid のプロセスを daemon のものと確かめられないとき (pid が 1、開始時刻が違う、プロセスがない) は、シグナルは確認も含めて送らず、
  * /api/health の応答で判断する。応答すればファイルは残す (別の pid の名前空間で動いている)。
+ * 接続してはいけない相手 (アドレスがこのマシンにない、ネットワークの名前空間が違う) でも、プロセスを確かめられるなら、それだけで判断する
  */
 async function locate(repo: string, io: DaemonIo): Promise<Located> {
   const info = await readInfo(repo);
@@ -516,18 +518,28 @@ async function locate(repo: string, io: DaemonIo): Promise<Located> {
   });
   const host = checkHost(info.host, io);
   const see = sight(io, info);
-  if (host.kind !== "local") return { kind: "remote", info, reason: host.kind };
-  const target: Target = {
-    ...targetOf(info, host.connect),
-    ...(see.connect ? {} : { noConnect: "net" }),
-  };
+  // アドレスがこのマシンのものでなくても、このマシンで動かした daemon のことがある (VPN や DHCP のアドレスがなくなった)。
+  // 起動 ID と pid の名前空間がどちらも記録されていて同じなら、プロセスは確かめられる。接続はしない。
+  // "gone" では決めない (ホストの pid の名前空間の番号はどのマシンでも同じなので、ほかのマシンのファイルでも成り立つ)
+  const ours = see.here && (see.process === "same" || see.process === "other");
+  if (host.kind !== "local" && !(host.kind === "other" && ours)) {
+    return { kind: "remote", info, reason: host.kind };
+  }
+  const target: Target =
+    host.kind !== "local"
+      ? { info, url: urlOf(info.host, info.port), noConnect: "address" }
+      : { ...targetOf(info, host.connect), ...(see.connect ? {} : { noConnect: "net" }) };
   // マシンが起動し直している。確かめるまでもなく、そのプロセスはもうない
   if (see.process === "gone") return await stale();
   if (info.pid !== 1 && signalable(see) && alive(io, info.pid)) {
     return { kind: "alive", info, target, confirmed: see.process === "same" };
   }
-  // 別のネットワークの名前空間の daemon には、接続しない (同じポートで待ち受ける別の相手に、トークンを送らないため)
-  if (target.noConnect) return { kind: "unsure", info, target, why: "net" };
+  if (target.noConnect) {
+    // 応答では確かめられない。プロセスが見える場所で動いた daemon なら、見えないことが、もういない証拠になる
+    if (see.process === "same" && info.pid === 1) return { kind: "unsure", info, target, why: "init-here" };
+    if (ours) return await stale();
+    return { kind: "unsure", info, target, why: "net" };
+  }
   const answer = await probe(target, io);
   if (io.signal?.aborted) return { kind: "aborted" };
   if (typeof answer === "object") return { kind: "unseen", info, target, url: answer.url };
@@ -560,6 +572,11 @@ const remoteNote = (info: DaemonInfo, reason: RemoteReason) =>
   `${REMOTE_REASON[reason](info)}、接続もシグナルの送信もしません。\n` +
   "  その daemon がもう動いていなければ、.kantoku/daemon.json を消してからやり直してください\n";
 
+const NO_CONNECT: Record<NonNullable<Target["noConnect"]>, (info: DaemonInfo) => string> = {
+  net: () => "別のネットワークの名前空間で待ち受けている",
+  address: (info) => `待ち受けているアドレス (${shownHostPort(info)}) が、いまはこのマシンにない`,
+};
+
 const initSilentNote = (target: Target) =>
   `.kantoku/daemon.json は PID 1 の daemon（コンテナの最初のプロセスとして動かしたもの）を指していますが、${target.url} が応答しません。\n` +
   "  PID 1 のプロセスは確かめないので、動いているかどうかは分かりません。ファイルは残しています。\n" +
@@ -572,13 +589,13 @@ const unsureNote = (found: Extract<Located, { kind: "unsure" }>) => {
       return initSilentNote(target);
     case "init-here":
       return (
-        `daemon は、このコンテナの最初のプロセス (PID 1) として動いています（開始時刻が daemon.json と同じです）が、${target.url} が応答しません。\n` +
-        `  起動の途中か、止まりかけています。PID 1 には決してシグナルを送らないので、CLI からは止められません。\n` +
+        `daemon は、このコンテナの最初のプロセス (PID 1) として動いています（開始時刻が daemon.json と同じです）が、${target.noConnect ? `${NO_CONNECT[target.noConnect](info)}ので、接続しません` : `${target.url} が応答しません`}。\n` +
+        `  ${target.noConnect ? "" : "起動の途中か、止まりかけています。"}PID 1 には決してシグナルを送らないので、CLI からは止められません。\n` +
         "  止めるには、コンテナを止めてください。ファイルは残しています\n"
       );
     case "net":
       return (
-        `.kantoku/daemon.json の daemon (pid ${info.pid}) は、別のネットワークの名前空間（別のコンテナなど）で起動されたものなので、接続しません。\n` +
+        `.kantoku/daemon.json の daemon (pid ${info.pid}) は、別のネットワークの名前空間（別のコンテナなど）で起動されたもので、プロセスもここからは確かめられないので、接続しません。\n` +
         `  ここから見える ${target.url} は、その daemon のものではありません（別の相手にトークンを送らないため、確かめません）。\n` +
         "  動いているかどうかは分からないので、何も止めず、ファイルも残しています。\n" +
         "  その daemon を動かしたコンテナが動いているかを確かめ、もう動いていなければ .kantoku/daemon.json を消してください\n"
@@ -609,11 +626,14 @@ const unseenNote = (info: DaemonInfo, url: string) =>
 
 /** pid のプロセスはあるが、daemon として応答しないときの説明。confirmed は、開始時刻でその daemon のプロセスと確かめたか */
 const silentNote = (info: DaemonInfo, target: Target, confirmed: boolean) =>
-  confirmed
-    ? `daemon のプロセス (pid ${info.pid}) はありますが、${target.url} が応答しません。起動の途中か、止まりかけています\n`
-    : `pid ${info.pid} のプロセスはありますが、このリポジトリの daemon としては応答しません (${target.url})。\n` +
-      "  起動の途中か止まりかけの daemon か、daemon が落ちたあとに同じ pid を別のプロセスが使っているのかもしれません。\n" +
-      `  ps -p ${info.pid} でプロセスを確かめ、daemon でなければ .kantoku/daemon.json を消してください\n`;
+  target.noConnect
+    ? `daemon は動いています (pid ${info.pid}。プロセスの開始時刻が daemon.json と同じです) が、${NO_CONNECT[target.noConnect](info)}ので、接続しません。\n` +
+      "  止めるには kantoku daemon stop を実行してください\n"
+    : confirmed
+      ? `daemon のプロセス (pid ${info.pid}) はありますが、${target.url} が応答しません。起動の途中か、止まりかけています\n`
+      : `pid ${info.pid} のプロセスはありますが、このリポジトリの daemon としては応答しません (${target.url})。\n` +
+        "  起動の途中か止まりかけの daemon か、daemon が落ちたあとに同じ pid を別のプロセスが使っているのかもしれません。\n" +
+        `  ps -p ${info.pid} でプロセスを確かめ、daemon でなければ .kantoku/daemon.json を消してください\n`;
 
 /** 実行を任せる daemon を探した結果。kind の意味は client.ts の DaemonAccess と同じ */
 export type ResolvedDaemon =
@@ -661,6 +681,7 @@ export async function resolveDaemon(repo: string, io: DaemonIo): Promise<Resolve
     default:
   }
   const { info, target } = found;
+  if (target.noConnect) return { kind: "unusable", reason: silentNote(info, target, true) };
   if (!isLoopbackHost(new URL(target.url).hostname)) {
     return {
       kind: "unusable",
@@ -765,6 +786,10 @@ async function clearForStart(
       );
       return { code: 1 };
     case "alive": {
+      if (found.target.noConnect) {
+        say(`エラー: ${silentNote(found.info, found.target, found.confirmed)}`);
+        return { code: 1 };
+      }
       const url = await healthy(found.target, io);
       if (io.signal?.aborted) return { code: 130 };
       if (url) return running(found.info, url);

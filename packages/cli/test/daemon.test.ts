@@ -39,6 +39,7 @@ import {
   type DaemonStatus,
   daemonLogPath,
   daemonUrl,
+  resolveDaemon,
   sight,
   visible,
 } from "../src/daemon.ts";
@@ -204,6 +205,8 @@ async function spawnReady(script: string): Promise<Child> {
   await until(() => out.includes("\n"));
   return Object.assign(child, { firstLine: out.split("\n")[0] ?? "", output: () => out }) as Child;
 }
+
+const silent = { stdout: () => {}, stderr: () => {} };
 
 const FAKE_TOKEN = "t".repeat(43);
 
@@ -2585,7 +2588,8 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
     if (c.boot === "diff") return "hidden";
     // daemon.json に pid の名前空間があるのに、CLI のものと同じと言えない
     if (c.pid === "diff" || c.pid === "noSelf") return "hidden";
-    if (c.net === "diff") return "hidden";
+    // 応答で確かめられないので、同じ場所のプロセスだと記録から言えなければ、見えないものとして扱う
+    if (c.net === "diff" && !(c.boot === "same" && c.pid === "same" && c.start !== "noFile")) return "hidden";
     if (c.start === "noFile") return "unknown";
     if (!c.proc) return "hidden";
     if (c.time === "diff") return "hidden";
@@ -2688,7 +2692,6 @@ describe.skipIf(process.platform !== "linux")("別のコンテナで動いてい
   });
 
   test.each([
-    ["ほかは同じ", {}],
     ["pid の名前空間も違う", { pidNs: "pid:[1]" }],
     ["pid の名前空間の記録がない", { pidNs: undefined }],
     ["起動 ID の記録がない", { bootId: undefined }],
@@ -2834,6 +2837,96 @@ describe.skipIf(process.platform !== "linux")("別のコンテナで動いてい
       expect(res.stderr).not.toContain("確かめられ");
       expect(blocked).toEqual([]);
     });
+  });
+});
+
+describe.skipIf(process.platform !== "linux")("接続できないが、プロセスは確かめられる daemon", () => {
+  const me = {
+    pidNs: readlinkSync("/proc/self/ns/pid"),
+    bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+  };
+  const startOf = (pid: number) => parseStartTime(readFileSync(`/proc/${pid}/stat`, "utf8"));
+  let spawned = false;
+  const onSpawn = (pid: number) => {
+    spawned = true;
+    pids.add(pid);
+  };
+  beforeEach(() => {
+    spawned = false;
+  });
+
+  // 203.0.113.0/24 は文書用のアドレスで、このマシンには付いていない
+  const CASES = [
+    ["--host のアドレスがなくなった", { host: "203.0.113.9" }, "が、いまはこのマシンにない"],
+    ["ネットワークの名前空間だけが違う", { netNs: "net:[1]" }, "別のネットワークの名前空間で待ち受けている"],
+  ] as const;
+
+  test.each(CASES)("%s: 接続せずに、動いていると伝え、stop で止められる", async (_name, over, say) => {
+    const { child, info: served } = await fakeDaemon(1);
+    const info = { ...served, ...me, startTime: startOf(child.pid), ...over };
+    await putFile(info);
+    const { kill, sent } = recordingKill();
+    const hooks = { kill, onSpawn };
+
+    const json = await daemonCli(["status", "--json"], hooks);
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout)).toMatchObject({ running: true, responding: false, pid: child.pid });
+    expect((await daemonCli(["status"], hooks)).stdout).toContain(say);
+    for (const flags of [[], ["--foreground"]]) {
+      const started = await daemonCli(["start", ...flags], hooks);
+      expect(started.code).toBe(1);
+      expect(started.stderr).toContain(say);
+    }
+    expect(spawned).toBe(false);
+    expect(await resolveDaemon(repo, { ...silent, daemon: { interfaces: () => LOOPBACKS } })).toMatchObject({
+      kind: "unusable",
+      reason: expect.stringContaining(say),
+    });
+    expect(sent()).toEqual([]);
+
+    const stopped = await daemonCli(["stop"], hooks);
+    expect(stopped).toEqual({ code: 0, stdout: `daemon を止めました (pid ${child.pid})\n`, stderr: "" });
+    expect(sent()).toEqual([[child.pid, "SIGTERM"]]);
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+    expect(gets).toEqual([]);
+  });
+
+  test.each(CASES)("%s: もういなければ、接続せずに片付け、start は起動する", async (_name, over) => {
+    // その pid は、いまは無関係なプロセスが使っている
+    const bystander = await spawnReady("console.log('ready'); setInterval(() => {}, 1000)");
+    const info = { ...fakeInfo(bystander.pid, 4321), ...me, startTime: "1", ...over };
+    const { kill, calls } = recordingKill();
+    await putFile(info);
+    const shown = await daemonCli(["status", "--json"], { kill });
+    expect(JSON.parse(shown.stdout)).toEqual({ running: false });
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+    await putFile(info);
+    expect(await daemonCli(["stop"], { kill })).toMatchObject({ code: 0, stderr: "" });
+    expect(calls).toEqual([]);
+    expect(gets).toEqual([]);
+
+    await putFile(info);
+    expect((await daemonCli(["start"])).code).toBe(0);
+    expect((await readDaemonFile(repo))?.token).not.toBe(FAKE_TOKEN);
+    expect((await daemonCli(["stop"])).code).toBe(0);
+    expect(isEnded(bystander.pid)).toBe(false);
+  });
+
+  test("PID 1 なら、プロセスを確かめられても、シグナルを送らずに残す", async () => {
+    const blocked = guardKill();
+    for (const [, over, say] of CASES) {
+      const info = { ...fakeInfo(1, 4321), ...me, startTime: startOf(1), ...over };
+      await putFile(info);
+      const shown = await daemonCli(["status", "--json"]);
+      expect(JSON.parse(shown.stdout)).toMatchObject({ running: true, responding: false, stoppable: false });
+      const stopped = await daemonCli(["stop"]);
+      expect(stopped.code).toBe(1);
+      expect(stopped.stderr).toContain(say);
+      expect(stopped.stderr).toContain("PID 1 には決してシグナルを送らない");
+      expect(await readDaemonFile(repo)).toEqual(info);
+    }
+    expect(blocked).toEqual([]);
+    expect(gets).toEqual([]);
   });
 });
 
