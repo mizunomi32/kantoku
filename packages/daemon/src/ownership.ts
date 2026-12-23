@@ -1,5 +1,16 @@
-import { accessSync, closeSync, constants, mkdirSync, openSync, readFileSync } from "node:fs";
-import { readFile, unlink } from "node:fs/promises";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fchownSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
+import { lstat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -32,10 +43,18 @@ import {
  * - ロックが取れたことを「daemon.json の daemon はもういない」証拠には使わない。前の版の daemon はロックを持たず、
  *   ロックが伝わらない場所の daemon も持っていないように見えるため。取れなかったことは「ほかにいる」証拠になる
  *
+ * ロックには 2 つの段階がある (tryDaemonLock と announce)。
+ * - RESERVED: 所有権そのもの。取れるのは 1 つだけ。CLI が片付けの間に持つのは、これだけ
+ * - EXCLUSIVE (取れるまでは PENDING): 起動する daemon が、RESERVED を持ったまま重ねて取る。読み取りのロックも断るので、
+ *   ほかのプロセスは、読み取り専用で開いて読んでみるだけで、daemon がいることを確かめられる (daemonLockHeld)。
+ *   読み取りのロックは RESERVED とぶつからないので、確かめる側が、起動する daemon の所有権を奪うことはない
+ *
  * 注意: fcntl のロックは、同じプロセスがそのファイルを別に開いて閉じるだけで外れる。このファイルは SQLite 以外で開かない。
  * ファイルは消さない (消すと、開いているものと新しく作ったものとで、別々のロックになる)
  */
 export interface DaemonLock {
+  /** daemon がいることを、daemonLockHeld で見えるようにする。所有権には影響しない */
+  announce(): void;
   release(): void;
 }
 
@@ -45,13 +64,28 @@ export function daemonLockPath(repo: string): string {
   return path.join(kantokuDir(repo), DAEMON_LOCK);
 }
 
-/** daemon.lock をロックできなかった (ほかが持っているのではなく、開けない・書けない・SQLite のファイルではない) */
+/**
+ * daemon.lock をロックできなかった (ほかが持っているのではなく、開けない・書けない・SQLite のファイルではない)。
+ * directory は、原因が .kantoku/ やファイルシステムにある (daemon.lock だけを直しても、daemon.json も作れず消せない) か。
+ * そうでなければ daemon.lock だけの問題なので、直し方も伝える
+ */
 export class DaemonLockError extends Error {
   readonly reason: string;
-  constructor(reason: string, cause: unknown) {
-    super(`.kantoku/daemon.lock をロックできません (${reason})`, { cause });
+  readonly directory: boolean;
+  constructor(reason: string, cause: unknown, opts: { directory?: boolean; owner?: number } = {}) {
+    super(
+      opts.directory
+        ? `.kantoku/daemon.lock をロックできません (${reason})。\n` +
+            "  .kantoku ディレクトリの権限や、ファイルシステムが読み取り専用でないかを確かめてください"
+        : `.kantoku/daemon.lock をロックできません (${reason}${opts.owner !== undefined ? `。所有者は、ほかの利用者 (uid ${opts.owner})` : ""})。\n` +
+            "  このファイルを開いているプロセスがなければ、.kantoku/daemon.lock を消してかまいません（次の起動が作り直します）。\n" +
+            "  消す前に、sudo fuser .kantoku/daemon.lock などで、daemon が動いていないことを確かめてください" +
+            "（ほかの利用者のプロセスは、root でないと見えません）",
+      { cause },
+    );
     this.name = "DaemonLockError";
     this.reason = reason;
+    this.directory = opts.directory === true;
   }
 }
 
@@ -59,17 +93,78 @@ export class DaemonLockError extends Error {
 const held = new Set<DatabaseSync>();
 
 const SQLITE_BUSY = 5;
+/** errcode には拡張コードも入るので、下位 8 ビットで見る */
+const isBusy = (e: unknown): boolean =>
+  (Number((e as { errcode?: unknown } | undefined)?.errcode) & 0xff) === SQLITE_BUSY;
 
-/** SQLite のエラーからは分からない errno (EROFS など) を、書き込みを確かめて求める */
+/** announce で、読んでいる途中のものが終わるのを待つ時間。読むのは一瞬なので、短くてよい (この間、プロセス全体が止まる) */
+const ANNOUNCE_WAIT_MS = 100;
+
+/** 書けない理由 (EROFS など)。書けるなら undefined */
+function writeDenied(target: string): string | undefined {
+  try {
+    accessSync(target, constants.W_OK);
+    return undefined;
+  } catch (e) {
+    return String((e as NodeJS.ErrnoException).code);
+  }
+}
+
+/** SQLite のエラーからは分からない errno と、それがディレクトリのせいか、ファイルだけのせいかを、書き込みを確かめて求める */
 function lockFailure(file: string, e: unknown): DaemonLockError {
-  for (const target of [path.dirname(file), file]) {
+  const directory = writeDenied(path.dirname(file));
+  if (directory !== undefined) return new DaemonLockError(directory, e, { directory: true });
+  const denied = writeDenied(file);
+  if (denied !== undefined && denied !== "ENOENT") {
+    let owner: number | undefined;
     try {
-      accessSync(target, constants.W_OK);
-    } catch (denied) {
-      return new DaemonLockError(String((denied as NodeJS.ErrnoException).code), e);
+      owner = statSync(file).uid;
+    } catch {
+      // 所有者は分からないまま伝える
     }
+    return new DaemonLockError(
+      denied,
+      e,
+      owner !== undefined && owner !== process.geteuid?.() ? { owner } : {},
+    );
   }
   return new DaemonLockError(String((e as NodeJS.ErrnoException)?.message ?? e), e);
+}
+
+/**
+ * 空の daemon.lock を作る。もうあれば何もしない。
+ *
+ * もうあるファイルは開かない (開いて閉じると、このプロセスが持っているロックが外れる)。
+ * 作ってから閉じるまでに同じプロセスがロックを取らないよう、間に非同期の処理を挟まない。
+ *
+ * 所有者と権限は .kantoku/ に合わせる。使えるのは、そのディレクトリに書ける人にする。中身は空で、秘密はない。開ける人は
+ * ロックを持って daemon の起動を妨げられるが、ディレクトリに書ける人は、もともと daemon.json もこのファイルも置き換えられる。
+ * 逆に作った人だけのものにすると、root で 1 度コマンドを使っただけで持ち主が起動できなくなり、グループで共有するリポジトリでは、
+ * 最初の 1 人しか起動できなくなる。sticky の付いたディレクトリでは、書ける人でもほかの人のファイルは消せないので、広げない。
+ * 合わせられなくても (権限がない、対応していないファイルシステム)、作った人は使えるので、失敗にはしない
+ */
+function createLockFile(file: string): void {
+  let fd: number;
+  try {
+    fd = openSync(file, "wx", 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return;
+    throw e;
+  }
+  try {
+    const dir = statSync(path.dirname(file));
+    const made = fstatSync(fd);
+    const uid = process.geteuid?.() === 0 ? dir.uid : made.uid;
+    if (uid !== made.uid || dir.gid !== made.gid) fchownSync(fd, uid, dir.gid);
+    // ここに来たのは、グループもディレクトリと同じにできたときだけ
+    if ((dir.mode & 0o1000) === 0) {
+      fchmodSync(fd, 0o600 | (dir.mode & 0o020 ? 0o060 : 0) | (dir.mode & 0o002 ? 0o006 : 0));
+    }
+  } catch {
+    // 作った人だけのもののまま使う
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** ロックを取る。ほかのプロセス (またはこのプロセスのほかの daemon) が持っていれば、待たずに undefined */
@@ -78,29 +173,53 @@ export function tryDaemonLock(repo: string): DaemonLock | undefined {
   let db: DatabaseSync | undefined;
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    try {
-      // 本人だけが読める形で作る。もうあるファイルは開かない (開いて閉じると、このプロセスが持っているロックが外れる)。
-      // 作ってから閉じるまでに同じプロセスがロックを取らないよう、間に何も挟まない
-      closeSync(openSync(file, "wx", 0o600));
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
+    createLockFile(file);
     db = new DatabaseSync(file, { timeout: 0 });
     // ジャーナルのファイルを作らせない (落ちたときに残ると、次に開いたものが復旧しようとする)
     db.exec("PRAGMA journal_mode = MEMORY");
+    // 一度取ったロックを、閉じるまで手放さない。announce で、RESERVED を持ったまま EXCLUSIVE を取りに行くため
+    db.exec("PRAGMA locking_mode = EXCLUSIVE");
     db.exec("BEGIN IMMEDIATE");
   } catch (e) {
     db?.close();
-    if ((Number((e as { errcode?: unknown }).errcode) & 0xff) === SQLITE_BUSY) return undefined;
+    if (isBusy(e)) return undefined;
     throw lockFailure(file, e);
   }
   const locked = db;
   held.add(locked);
   return {
+    announce() {
+      // locking_mode = EXCLUSIVE なので、ROLLBACK しても RESERVED は残る。
+      // 読んでいる途中のものがいて EXCLUSIVE が取れなくても、PENDING が残り、そのあとに読むものは断られる
+      locked.exec(`ROLLBACK; PRAGMA busy_timeout = ${ANNOUNCE_WAIT_MS}`);
+      try {
+        locked.exec("BEGIN EXCLUSIVE");
+      } catch (e) {
+        if (!isBusy(e)) throw e;
+      }
+    },
     release() {
       if (held.delete(locked)) locked.close();
     },
   };
+}
+
+/**
+ * daemon が daemon.lock を持っているか (起動の途中と、止まりかけも含む)。確かめられなければ undefined。
+ * 読み取り専用で開いて読んでみるだけで、ファイルを作らず、読み取り専用のファイルシステムでも使える。
+ * 読み取りのロックは、起動する daemon が取る RESERVED とぶつからないので、同時の起動を失敗させない
+ */
+export function daemonLockHeld(repo: string): boolean | undefined {
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(daemonLockPath(repo), { readOnly: true, timeout: 0 });
+    db.prepare("SELECT count(*) FROM sqlite_schema").get();
+    return false;
+  } catch (e) {
+    return isBusy(e) ? true : undefined;
+  } finally {
+    db?.close();
+  }
 }
 
 /**
@@ -230,7 +349,15 @@ export async function acquireDaemonLock(repo: string, waitMs = DEFAULT_LOCK_WAIT
   const deadline = performance.now() + waitMs;
   for (;;) {
     const lock = tryDaemonLock(repo);
-    if (lock) return lock;
+    if (lock) {
+      try {
+        lock.announce();
+      } catch (e) {
+        lock.release();
+        throw e;
+      }
+      return lock;
+    }
     const info = await readDaemonFile(repo);
     const state = info && verdict(info, false);
     if (info && state === "running") throw new DaemonAlreadyRunningError(info.pid);
@@ -255,11 +382,11 @@ export async function claimDaemonFile(repo: string): Promise<void> {
     await removeDaemonFile(repo, info);
     return;
   }
-  // ないか、壊れている。壊れたファイルは誰のものでもない (書きかけのファイルが見えることはない)
-  const file = daemonFilePath(repo);
+  // ないか、壊れている。壊れたファイルは誰のものでもない (書きかけのファイルが見えることはない)。
+  // 読めたかどうかでは決めず、その名前のものを消す (先のないシンボリックリンクは、読むと「ない」のに、公開を妨げる)
   try {
-    await readFile(file);
-    await unlink(file);
+    await lstat(daemonFilePath(repo));
+    await unlink(daemonFilePath(repo));
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new DaemonFileRemoveError(e);
   }
@@ -270,24 +397,26 @@ const CLEAR_WAIT_MS = 1000;
 /**
  * daemon ではないもの (CLI) が、残ったと分かった daemon.json を片付ける。消すのは info の起動が書いたものだけ。
  * 消す間はロックを持つので、同時に起動した daemon が置き直したファイルは消さない。
- * ほかがロックを持ったままなら "busy" (ファイルは残す。ロックの持ち主が置き換えるか消す)。消せなければ DaemonFileRemoveError
+ * - "cleared": 消した。"changed": もうないか、別の起動のものに変わっていたので、何もしていない
+ * - "busy": ほかがロックを持ったまま。ファイルは残す (ロックの持ち主が置き換えるか消す)
+ * 消せなければ DaemonFileRemoveError、原因が daemon.lock だけにあれば DaemonLockError
  */
 export async function clearDaemonFile(
   repo: string,
   info: DaemonInfo,
   waitMs = CLEAR_WAIT_MS,
-): Promise<"cleared" | "busy"> {
+): Promise<"cleared" | "changed" | "busy"> {
   const deadline = performance.now() + waitMs;
   for (;;) {
     let lock: DaemonLock | undefined;
     try {
       const current = await readDaemonFile(repo);
-      if (!current || !sameInstance(current, info)) return "cleared";
+      if (!current || !sameInstance(current, info)) return "changed";
       lock = tryDaemonLock(repo);
     } catch (e) {
-      // errno (EROFS など) なら、daemon.json を消せない理由でもある。そうでなければ、daemon.lock の話だと分かるようにする
+      // ディレクトリやファイルシステムのせいなら、daemon.json を消せない理由でもある。daemon.lock だけの問題なら、そのまま伝える
       if (!(e instanceof DaemonLockError)) throw new DaemonFileRemoveError(e);
-      throw new DaemonFileRemoveError(/^E[A-Z]+$/.test(e.reason) ? { code: e.reason } : e);
+      throw e.directory ? new DaemonFileRemoveError({ code: e.reason }) : e;
     }
     if (lock) {
       try {

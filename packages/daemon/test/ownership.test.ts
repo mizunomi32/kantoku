@@ -1,11 +1,16 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, readlinkSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { type Daemon, startDaemon } from "../src/daemon.ts";
-import { DaemonAlreadyRunningError, type DaemonInfo, daemonFilePath } from "../src/daemon-file.ts";
+import {
+  DaemonAlreadyRunningError,
+  type DaemonInfo,
+  daemonFilePath,
+  writeDaemonFile,
+} from "../src/daemon-file.ts";
 import { deadPid, initRepo } from "./helpers.ts";
 
 /** daemon.json の unlink に割り込む。ふだんは一瞬の、「消すと決めてから消すまで」の間を広げたり、消せなくしたりする */
@@ -131,6 +136,24 @@ describe.skipIf(process.platform !== "linux")("残った daemon.json の持ち�
       expect(await raw()).toEqual(fakeInfo(pid));
     } else await start();
     expect(sent).toEqual([]);
+  });
+});
+
+describe("先のないシンボリックリンクの daemon.json", () => {
+  beforeEach(() => symlink(path.join(repo, "nowhere"), daemonFilePath(repo)));
+
+  test("リンクをたどらずに片付けて起動する", async () => {
+    const d = await start();
+    expect((await lstat(daemonFilePath(repo))).isFile()).toBe(true);
+    expect((await raw()).token).toBe(d.info.token);
+    await expect(lstat(path.join(repo, "nowhere"))).rejects.toThrow("ENOENT");
+  });
+
+  test("公開の直前に作られていたら、ロックされているとは言わずに断る", async () => {
+    const failed = writeDaemonFile(repo, fakeInfo(process.pid));
+    await expect(failed).rejects.toThrow(DaemonAlreadyRunningError);
+    await expect(failed).rejects.toThrow("ほかのプロセスが同じ名前のものを作りました");
+    await expect(failed).rejects.not.toThrow("ロックしています");
   });
 });
 

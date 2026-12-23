@@ -1,6 +1,6 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { constants, readFileSync, readlinkSync } from "node:fs";
+import { constants, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import {
   access,
   appendFile,
@@ -22,10 +22,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { processAlive, Store, VERSION } from "@kantoku/core";
 import {
+  acquireDaemonLock,
   type DaemonInfo,
+  type DaemonLock,
   DEFAULT_HOST,
   DEFAULT_MAX_AGENTS,
   daemonFilePath,
+  daemonLockPath,
   parseStartTime,
   readDaemonFile,
   type Sight,
@@ -3046,7 +3049,91 @@ describe.skipIf(process.platform !== "linux")(
   },
 );
 
+describe("daemon.lock を持つ daemon がいるのに、daemon.json からは分からないとき", () => {
+  let lock: DaemonLock | undefined;
+  beforeEach(async () => {
+    lock = await acquireDaemonLock(repo);
+  });
+  afterEach(() => lock?.release());
+
+  test.each(["ファイルがない", "もういないはずの daemon のファイルがある", "pid があり得ないファイルがある"])(
+    "%s: 動いていないとは言わず、何も始めない",
+    async (which) => {
+      const pid = which.startsWith("pid") ? 0 : deadPid();
+      const info = which === "ファイルがない" ? undefined : fakeInfo(pid, await closedPort());
+      if (info) await putFile(info);
+      let spawned = false;
+      const hooks: DaemonHooks = { heldWaitMs: 0, onSpawn: () => (spawned = true) };
+
+      const json = await daemonCli(["status", "--json"], hooks);
+      expect(json.code).toBe(1);
+      expect(JSON.parse(json.stdout)).toEqual({ running: false, unverified: true, locked: true });
+      const shown = await daemonCli(["status"], hooks);
+      expect(shown.code).toBe(1);
+      expect(shown.stdout).toContain("daemon が .kantoku/daemon.lock をロックしている");
+      expect(shown.stdout).not.toContain("daemon は動いていません");
+
+      const stopped = await daemonCli(["stop"], hooks);
+      expect(stopped).toMatchObject({ code: 1, stdout: "" });
+      expect(stopped.stderr).toContain("どの daemon かを確かめられません");
+
+      expect(await resolveDaemon(repo, { ...silent, daemon: hooks })).toMatchObject({ kind: "unusable" });
+      for (const flags of [[], ["--foreground"]]) {
+        const started = await daemonCli(["start", ...flags], hooks);
+        expect(started.code).toBe(1);
+        expect(started.stderr).toContain("起動しません");
+      }
+      expect(spawned).toBe(false);
+      expect(await readDaemonFile(repo)).toEqual(info);
+    },
+  );
+
+  // interfaces は daemon.json を調べるたびに 1 度呼ばれるので、「1 度見たあと」を時間に頼らずに作れる
+  const onSecondLook = (change: () => void): DaemonHooks => {
+    let looks = 0;
+    return {
+      heldWaitMs: 20_000,
+      interfaces: () => {
+        if (++looks === 2) change();
+        return LOOPBACKS;
+      },
+    };
+  };
+
+  test("止まりかけの daemon なら、止まり終えるのを待って、動いていないと答える", async () => {
+    await putFile(fakeInfo(deadPid(), await closedPort()));
+    const hooks = onSecondLook(() => lock?.release());
+    expect(await resolveDaemon(repo, { ...silent, daemon: hooks })).toEqual({ kind: "none" });
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+
+  test("起動の途中の daemon なら、公開されるのを待って、動いていると答える", async () => {
+    const { info } = await fakeDaemon(1);
+    await putFile(fakeInfo(deadPid(), await closedPort()));
+    const hooks = onSecondLook(() => writeFileSync(daemonFilePath(repo), JSON.stringify(info)));
+    const shown = await daemonCli(["status", "--json"], hooks);
+    expect(shown.code).toBe(0);
+    expect(JSON.parse(shown.stdout)).toMatchObject({ running: true, responding: true, pid: info.pid });
+  });
+});
+
 describe("daemon.json の所有権", () => {
+  test("daemon.lock が壊れていれば、daemon.json ではなく daemon.lock の直し方を伝え、そのとおりにすれば起動できる", async () => {
+    const info = fakeInfo(deadPid(), await closedPort());
+    await putFile(info);
+    await writeFile(daemonLockPath(repo), "x".repeat(4096));
+    for (const command of ["stop", "start", "status"]) {
+      const res = await daemonCli([command]);
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain(".kantoku/daemon.lock を消してかまいません");
+      expect(res.stderr).not.toContain("daemon.json を消せませんでした");
+    }
+    expect(await readDaemonFile(repo)).toEqual(info);
+    await rm(daemonLockPath(repo));
+    expect((await daemonCli(["start"])).code).toBe(0);
+    expect((await daemonCli(["stop"])).code).toBe(0);
+  });
+
   test("届かない別のコンテナの daemon が同じ pid で動いていれば、start --foreground は置き換えずに断る", async () => {
     // 中からは、再起動したコンテナの前の代のファイルと同じに見える。ロックを持っているものがいるかどうかだけが違う
     const lock = tryDaemonLock(repo);
@@ -3079,7 +3166,7 @@ describe("daemon.json の所有権", () => {
     await rm(daemonFilePath(repo));
     const second = await daemonCli(["start"]);
     expect(second.code).toBe(1);
-    expect(second.stderr).toContain("daemon.lock をほかのプロセスがロックしています");
+    expect(second.stderr).toContain("daemon が .kantoku/daemon.lock をロックしている");
     expect(await exists(daemonFilePath(repo))).toBe(false);
     // SIGKILL で終わっても、ロックは残らない
     process.kill(info.pid, "SIGKILL");

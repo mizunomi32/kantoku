@@ -99,16 +99,22 @@ export function ownStartTime(
 export class DaemonAlreadyRunningError extends Error {
   /** 動いている daemon の pid。daemon.json がなく、ロックだけから分かったときは undefined */
   readonly pid: number | undefined;
-  /** unverified: daemon.json の daemon が動いていないとは確かめられなかっただけで、動いているとは言い切れない */
-  constructor(pid?: number, opts: { unverified?: boolean } = {}) {
+  /**
+   * unverified: daemon.json の daemon が動いていないとは確かめられなかっただけで、動いているとは言い切れない。
+   * unreadable: ロックは取れたが、公開しようとした daemon.json がもうあり、中身を読み取れなかった
+   */
+  constructor(pid?: number, opts: { unverified?: boolean; unreadable?: boolean } = {}) {
     super(
-      pid === undefined
-        ? "このリポジトリの daemon が、もう動いているか、起動や停止の途中です（.kantoku/daemon.lock をほかのプロセスがロックしています）。\n" +
+      opts.unreadable
+        ? ".kantoku/daemon.json を作れませんでした。起動の途中で、ほかのプロセスが同じ名前のものを作りました（中身は daemon の接続情報として読み取れません）。\n" +
+            "  ほかの版の kantoku の daemon が同時に起動していないかを確かめてから、もう一度起動してください"
+        : pid === undefined
+          ? "このリポジトリの daemon が、もう動いているか、起動や停止の途中です（.kantoku/daemon.lock をほかのプロセスがロックしています）。\n" +
             "  .kantoku/daemon.json を消してしまったときは、fuser .kantoku/daemon.lock などで、そのファイルを開いているプロセスを確かめてください"
-        : opts.unverified
-          ? `.kantoku/daemon.json の daemon (pid ${pid}) が、もう動いていないことを確かめられません。\n` +
-            "  動いていなければ、.kantoku/daemon.json を消してから、もう一度起動してください"
-          : `このリポジトリの daemon はもう動いています (pid ${pid})`,
+          : opts.unverified
+            ? `.kantoku/daemon.json の daemon (pid ${pid}) が、もう動いていないことを確かめられません。\n` +
+              "  動いていなければ、.kantoku/daemon.json を消してから、もう一度起動してください"
+            : `このリポジトリの daemon はもう動いています (pid ${pid})`,
     );
     this.name = "DaemonAlreadyRunningError";
     this.pid = pid;
@@ -190,8 +196,8 @@ export async function writeDaemonFile(repo: string, info: DaemonInfo): Promise<v
     await link(tmp, file);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    const current = await readDaemonFile(repo);
-    throw new DaemonAlreadyRunningError(current?.pid);
+    const current = await readDaemonFile(repo).catch(() => undefined);
+    throw new DaemonAlreadyRunningError(current?.pid, { unreadable: current === undefined });
   } finally {
     await unlink(tmp).catch(() => {});
   }

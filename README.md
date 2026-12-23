@@ -177,7 +177,10 @@ daemon を起動しました: http://127.0.0.1:41873（pid 12345）
 - `start` は、daemon が応答するのを確かめてから終わります。15 秒たっても応答しなければ、起動したプロセスを止めてエラーにします。原因は `.kantoku/daemon.log` を見てください
 - API を呼ぶには、`.kantoku/daemon.json` のトークンを `Authorization: Bearer <token>` で渡します
 - `kantoku daemon status` は、動いていて応答すれば終了コード 0、そうでなければ 1 で終わります。daemon が落ちて `daemon.json` だけが残っているときは、止まっているものとして扱い、ファイルを片付けます
-- 1 つのリポジトリで動く daemon は 1 つだけです。daemon は、起動の始めから止まり終えるまで `.kantoku/daemon.lock` をロックし続け、ほかの daemon はその間は起動しません（同時に起動しても、動くのは 1 つです）。ロックは、daemon が `kill -9` や電源断で終わっても OS が外すので、手で片付ける必要はありません。`daemon.lock` は消さないでください（止まっているときに残っていても害はありません）。`daemon.json` を消してしまっても、daemon が動いていれば `start` は断ります。`fuser .kantoku/daemon.lock` などで、そのファイルを開いているプロセスを探して止めてください
+- 1 つのリポジトリで動く daemon は 1 つだけです。daemon は、起動の始めから止まり終えるまで `.kantoku/daemon.lock` をロックし続け、ほかの daemon はその間は起動しません（同時に起動しても、動くのは 1 つです）。ロックは、daemon が `kill -9` や電源断で終わっても OS が外すので、手で片付ける必要はありません。`daemon.lock` は、止まっているときに残っていても害はないので、ふだんは消さないでください（daemon が動いている間に消すと、2 つ目が起動できてしまいます）
+  - `daemon.lock` が壊れているか、ほかの利用者のもので開けないとき（`daemon.lock をロックできません`）は、消してかまいません（次の起動が作り直します）。消す前に、`sudo fuser .kantoku/daemon.lock` などで、開いているプロセスがないことを確かめてください（ほかの利用者のプロセスは、root でないと見えません）
+  - `daemon.lock` の所有者（root が作るとき）とグループは `.kantoku/` に合わせ、グループなどに書き込みを許しているディレクトリなら、このファイルにも許します。`sudo` で 1 度使っても、このファイルのせいで持ち主が起動できなくなることはありません
+  - daemon がロックしているのに、`daemon.json` からはその daemon が分からないとき（ファイルを消してしまった、もういないはずの daemon のものが残っている、など）は、動いていないとは言いません。起動や停止の途中かもしれないので 2 秒まで見直し、それでも変わらなければ、`stop`・`start`・`run`・`cancel` は何も始めずに終了コード 1 で終わり、`status` も確かめられないと答えます。`sudo fuser .kantoku/daemon.lock` などで、そのファイルを開いているプロセスを探し、daemon であることを確かめてから止めてください
 - 残った `daemon.json` を消せないとき（読み取り専用のファイルシステムなど）は、`stop` と `start` はその理由を伝えて終了コード 1 で終わり、`status` は動いていないと答えたうえで理由を標準エラー出力に出します。daemon 自身が止まるときに消せなければ、ほかをすべて止めたうえで、そう伝えて終了コード 1 で終わります
 - `kantoku daemon stop` は SIGTERM を送り、daemon が終わるまで待ちます（最長 30 秒）。daemon は動いている実行を中断してから終わります。時間内に終わらなかったときにもう一度 `stop` を実行すると、daemon は動いているエージェントを強制終了して終わります。ただし、`daemon.json` にプロセスの開始時刻がないとき（下記）は、2 度目の `stop` も daemon の応答を確かめてからシグナルを送るので、応答しなくなった daemon には届きません。その場合は `ps -p <pid>` で daemon であることを確かめてから `kill <pid>` で止めてください
 - daemon は `daemon.json` に、自分のプロセスを見分けるための値も書きます（Linux の `/proc` から読むもの）: プロセスの開始時刻（`startTime`）、マシンの起動ごとの ID（`bootId`）、pid・ネットワーク・時刻の名前空間（`pidNs`・`netNs`・`timeNs`）。`daemon` のコマンドは、`daemon.json` の pid のプロセスを daemon として扱う前に（確認のためのシグナル 0 も含めて、シグナルを送る前に）、これらを自分のものと比べます。pid の数字が同じでも、別の pid の名前空間（コンテナ）では別のプロセスだからです
@@ -205,6 +208,7 @@ daemon を起動しました: http://127.0.0.1:41873（pid 12345）
   - 動いていない: `{ "running": false }`
   - `daemon.json` がこのマシンのものと確かめられない host を指している: `{ "running": false, "otherHost": "<host>:<port>" }`
   - 動いているか分からない（daemon のプロセスがこの CLI から見えず、`/api/health` も応答しない。PID 1 の daemon を指しているが応答しない。または、pid のプロセスを daemon と確かめられず、`/api/health` も時間切れなどで分からない）: `{ "running": false, "unverified": true, "pid", "url" }`
+  - daemon が `daemon.lock` をロックしているが、`daemon.json` からはどの daemon か分からない: `{ "running": false, "unverified": true, "locked": true }`（`pid` と `url` は分からないので付かない）
 
 コンテナの最初のプロセス（PID 1）として動かすときも `--foreground` を使います（`kantoku daemon start --foreground --repo /work` を entrypoint にする）。このとき `daemon.json` の pid は 1 になります。`daemon` のコマンドは、`daemon.json` の pid が 1 のとき、決してシグナルを送りません（ホストの init に届き得るため）。動いているかどうかは `/api/health` の応答で判断します。
 
