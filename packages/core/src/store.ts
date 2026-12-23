@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import type { AgentKind } from "./config.ts";
+import { type AgentKind, decodeConfig, encodeConfig, type RunConfig } from "./config.ts";
 import type { DiffStat } from "./git.ts";
 import {
   type ExecutorMark,
@@ -113,6 +113,10 @@ export interface TaskRecord {
   offBranch?: true;
   diff?: DiffStat;
   error?: string;
+  /** エージェントに渡すプロンプト。getRun に details を渡したときだけ入れる (設定を残していない実行には無い) */
+  prompt?: string;
+  /** 検証コマンド。prompt と同じときだけ入れる (検証を指定していないタスクには無い) */
+  verify?: string;
   attempts: AttemptRecord[];
 }
 
@@ -139,6 +143,13 @@ export interface RunRecord {
    * clean は、それを確かめられない環境では、この印のある実行を --force なしでは片付けない
    */
   recoveredAt?: string;
+  /** 再実行で作った実行の、元の実行の ID */
+  rerunOf?: string;
+  /**
+   * 再実行できるか (終わっていて、残した設定をこの版で使える)。getRun に details を渡したときだけ入れる。
+   * ベースがまだあるかは確かめていない
+   */
+  rerunnable?: boolean;
   tasks: TaskRecord[];
 }
 
@@ -263,6 +274,11 @@ export const MIGRATIONS: readonly string[] = [
   // 記録したコミットが、終わったときにタスクのブランチに入っていなかったか。NULL は、確かめる前に終わったか、記録する前の版の行
   `
   ALTER TABLE tasks ADD COLUMN off_branch INTEGER;
+  `,
+  // 既定値を埋めた設定 (encodeConfig) と、再実行の元の実行。設定の NULL は、記録する前の版の行 (再実行できない)
+  `
+  ALTER TABLE runs ADD COLUMN config TEXT;
+  ALTER TABLE runs ADD COLUMN rerun_of TEXT;
   `,
 ];
 
@@ -473,10 +489,14 @@ export class Store {
 
   /**
    * 実行とそのタスクをまとめて登録する。submission を渡すと、同じ key の実行がないことの確認と登録を
-   * 1 つのトランザクションで行い、もうあれば何も書かずに SubmissionExistsError を投げる
+   * 1 つのトランザクションで行い、もうあれば何も書かずに SubmissionExistsError を投げる。
+   * config は、再実行のために残す設定。渡さなければ、再実行できない
    */
   createRun(
-    run: Omit<RunRecord, "endedAt" | "tasks"> & { tasks: Omit<TaskRecord, "attempts">[] },
+    run: Omit<RunRecord, "endedAt" | "tasks"> & {
+      tasks: Omit<TaskRecord, "attempts">[];
+      config?: RunConfig;
+    },
     submission?: Submission,
   ): void {
     this.transaction(() => {
@@ -486,10 +506,10 @@ export class Store {
         .prepare(
           `INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at, pid,
                              pid_start_time, pid_ns, boot_id, time_ns, daemon_lock,
-                             submission_key, submission_digest)
+                             submission_key, submission_digest, config, rerun_of)
            VALUES (:id, :repo, :baseRef, :baseCommit, :taskFile, :concurrency, :status, :startedAt, :pid,
                    :startTime, :pidNs, :bootId, :timeNs, :daemonLock,
-                   :submissionKey, :submissionDigest)`,
+                   :submissionKey, :submissionDigest, :config, :rerunOf)`,
         )
         .run({
           id: run.id,
@@ -508,6 +528,8 @@ export class Store {
           daemonLock: run.executor?.daemonLock ?? null,
           submissionKey: submission?.key ?? null,
           submissionDigest: submission?.digest ?? null,
+          config: run.config ? encodeConfig(run.config) : null,
+          rerunOf: run.rerunOf ?? null,
         });
       const insertTask = this.db.prepare(
         `INSERT INTO tasks (run_id, id, position, agent, status, branch, worktree)
@@ -806,11 +828,39 @@ export class Store {
 
   /**
    * 実行の記録を返す。runs・tasks・attempts を 1 つの読み取りトランザクションで読むので、
-   * 別のプロセスが途中で書き込んでも、ある時点の記録として食い違わない
+   * 別のプロセスが途中で書き込んでも、ある時点の記録として食い違わない。
+   * details なら、残した設定から分かること (rerunnable と、タスクごとの prompt と verify) も入れる
    */
-  getRun(runId: string): RunRecord | undefined {
+  getRun(runId: string, opts: { details?: boolean } = {}): RunRecord | undefined {
     // finally で COMMIT すると、COMMIT も失敗したときに、元の読み取りのエラーが隠れる
-    return this.transaction(() => this.readRun(runId), "BEGIN");
+    const run = this.transaction(() => this.readRun(runId), "BEGIN");
+    if (!run || !opts.details) return run;
+    // 設定は登録したあとで変わらないので、別に読んでも食い違わない
+    let config: RunConfig | undefined;
+    try {
+      config = this.storedConfig(runId, run.repo);
+    } catch {
+      // この版では使えない
+    }
+    const specs = new Map(config?.tasks.map((t) => [t.id, t]));
+    return {
+      ...run,
+      rerunnable: run.status !== "running" && config !== undefined,
+      tasks: run.tasks.map((t) => {
+        const { prompt, verify } = specs.get(t.id) ?? {};
+        return compact({ ...t, prompt, verify } as TaskRecord);
+      }),
+    };
+  }
+
+  /**
+   * 実行の登録のときに残した設定。残していなければ undefined、この版で使えなければ ConfigError。
+   * repo は、設定の対象のリポジトリにするもの
+   */
+  storedConfig(runId: string, repo: string): RunConfig | undefined {
+    const row = this.db.prepare("SELECT config FROM runs WHERE id = ?").get(runId) as Row | undefined;
+    const text = str(row?.config);
+    return text === undefined ? undefined : decodeConfig(text, repo);
   }
 
   /** getRun が runs の行を読んだ直後に呼ばれる。テストで、読み取りの途中に別の書き込みを差し込むために使う */
@@ -882,6 +932,7 @@ export class Store {
       ...executorOf(run),
       claimedAt: str(run.claimed_at),
       recoveredAt: str(run.recovered_at),
+      rerunOf: str(run.rerun_of),
       tasks,
     });
   }

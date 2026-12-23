@@ -7,6 +7,9 @@ import { z } from "zod";
 export const MAX_TIMEOUT_MINUTES = 7 * 24 * 60;
 /** 1 つの実行で同時に動かすエージェントの数の最大。タスクファイル、API、CLI の --concurrency で同じ */
 export const MAX_CONCURRENCY = 32;
+/** 無人実行なので、claude の既定は編集を許す */
+export const DEFAULT_PERMISSION_MODE = "acceptEdits";
+export const DEFAULT_SANDBOX = "workspace-write";
 const TimeoutMinutes = z
   .number()
   .positive()
@@ -56,6 +59,20 @@ const AgentsSection = z.strictObject({
   command: CommandOptions.optional(),
 });
 
+const Retries = z.int().min(0).max(10);
+const Concurrency = z.int().min(1).max(MAX_CONCURRENCY);
+
+/** タスクの ID が重なっていないこと */
+function uniqueIds(tasks: { id: string }[], ctx: z.RefinementCtx): void {
+  const seen = new Set<string>();
+  tasks.forEach((t, i) => {
+    if (seen.has(t.id)) {
+      ctx.addIssue({ code: "custom", message: `タスク id "${t.id}" が重複しています`, path: [i, "id"] });
+    }
+    seen.add(t.id);
+  });
+}
+
 const TaskEntry = z.strictObject({
   id: TaskId,
   prompt: z.string().trim().min(1, "prompt を指定してください"),
@@ -63,7 +80,7 @@ const TaskEntry = z.strictObject({
   /** 作業後に worktree で実行する検証コマンド。終了コード 0 で合格 */
   verify: z.string().min(1).optional(),
   /** 検証に失敗したとき、または競合を解決しないまま終わったときの再試行回数 */
-  retries: z.int().min(0).max(10).optional(),
+  retries: Retries.optional(),
   timeoutMinutes: TimeoutMinutes.optional(),
   /** このタスクだけのエージェント設定 */
   agents: AgentsSection.optional(),
@@ -72,28 +89,17 @@ const TaskEntry = z.strictObject({
 export const TaskFileSchema = z.strictObject({
   repo: z.string().default("."),
   base: z.string().default("HEAD"),
-  concurrency: z.int().min(1).max(MAX_CONCURRENCY).default(3),
+  concurrency: Concurrency.default(3),
   defaults: z
     .strictObject({
       agent: AgentKind.default("claude"),
       verify: z.string().min(1).optional(),
-      retries: z.int().min(0).max(10).default(1),
+      retries: Retries.default(1),
       timeoutMinutes: TimeoutMinutes.default(30),
     })
     .prefault({}),
   agents: AgentsSection.prefault({}),
-  tasks: z
-    .array(TaskEntry)
-    .min(1, "tasks に 1 件以上のタスクを指定してください")
-    .superRefine((tasks, ctx) => {
-      const seen = new Set<string>();
-      tasks.forEach((t, i) => {
-        if (seen.has(t.id)) {
-          ctx.addIssue({ code: "custom", message: `タスク id "${t.id}" が重複しています`, path: [i, "id"] });
-        }
-        seen.add(t.id);
-      });
-    }),
+  tasks: z.array(TaskEntry).min(1, "tasks に 1 件以上のタスクを指定してください").superRefine(uniqueIds),
 });
 
 export type TaskFile = z.infer<typeof TaskFileSchema>;
@@ -193,6 +199,70 @@ export function parseConfig(text: string, baseDir: string): RunConfig {
     throw new ConfigError(`タスクファイルの内容が正しくありません\n${z.prettifyError({ issues })}`);
   }
   return resolveConfig(result.data, baseDir);
+}
+
+/**
+ * 記録に残す設定の形。既定値を埋めた RunConfig から、対象のリポジトリを除いたもの (リポジトリは移せるので、読むときに決める)。
+ * 知らない項目は断る。新しい版が足した指定を無視して、違う動かし方をしないように
+ */
+const StoredConfig = z.strictObject({
+  base: z.string(),
+  concurrency: Concurrency,
+  tasks: z
+    .array(
+      z
+        .strictObject({
+          id: TaskId,
+          prompt: z.string().min(1),
+          agent: AgentKind,
+          verify: z.string().min(1).optional(),
+          retries: Retries,
+          timeoutMinutes: TimeoutMinutes,
+          agentOptions: z.strictObject({
+            claude: ClaudeOptions,
+            codex: CodexOptions,
+            command: CommandOptions.optional(),
+          }),
+        })
+        .refine((t) => t.agent !== "command" || t.agentOptions.command, "agents.command.run がありません"),
+    )
+    .min(1)
+    .superRefine(uniqueIds),
+});
+
+/** 記録に残す形にする。あとの版で既定値が変わっても同じ動かし方になるよう、起動するときに埋める既定値もここで埋める */
+export function encodeConfig({ base, concurrency, tasks }: RunConfig): string {
+  return JSON.stringify({
+    base,
+    concurrency,
+    tasks: tasks.map((t) => ({
+      ...t,
+      agentOptions: {
+        ...t.agentOptions,
+        claude: { permissionMode: DEFAULT_PERMISSION_MODE, ...definedOnly(t.agentOptions.claude) },
+        codex: { sandbox: DEFAULT_SANDBOX, ...definedOnly(t.agentOptions.codex) },
+      },
+    })),
+  });
+}
+
+/** encodeConfig で残した設定を読む。別の版が書いたものかもしれないので検証し直し、いまの版で使えなければ ConfigError */
+export function decodeConfig(text: string, repo: string): RunConfig {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new ConfigError("記録に残した設定を JSON として読めません");
+  }
+  const result = StoredConfig.safeParse(raw, { error: jaLocale.localeError });
+  if (!result.success) {
+    const issues = result.error.issues.map((issue) => ({ ...issue, message: oneLine(issue.message) }));
+    throw new ConfigError(
+      `記録に残した設定が、この版の kantoku では使えません\n${z.prettifyError({ issues })}`,
+    );
+  }
+  // 省略できる項目は、値がなければキーもない (JSON から読んだので、undefined にはならない)
+  return { repo, ...result.data } as RunConfig;
 }
 
 /** タスクファイルの中身を読む。検証はしない (parseConfig に渡す) */
