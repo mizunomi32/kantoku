@@ -6,7 +6,7 @@ import {
   type TaskRecord,
   type TaskStatus,
 } from "@kantoku/core";
-import { sanitize, sanitizeLine } from "./sanitize.ts";
+import { sanitize, sanitizeBlock, sanitizeLine } from "./sanitize.ts";
 
 export const STATUS_LABEL: Record<TaskStatus, string> = {
   pending: "待機中",
@@ -165,8 +165,8 @@ export function formatRun(run: RunRecord, opts: FormatRunOptions = {}): string {
   const problems = run.tasks.filter((t) => t.error);
   if (problems.length) {
     lines.push("", "エラー:");
-    // エラーの文は記録から来る (git やエージェントの出力を含む)。複数行のことがあるので、改行は残す
-    for (const t of problems) lines.push(`  ${sanitizeLine(t.id)}: ${sanitize(t.error ?? "")}`);
+    // エラーの文は記録から来る (git やエージェントの出力を含む)。複数行のことがあるので、改行は残し、続きの行を字下げする
+    for (const t of problems) lines.push(`  ${sanitizeLine(t.id)}: ${sanitizeBlock(t.error ?? "")}`);
   }
 
   // 書き込みに失敗しただけならタスクの結果は変わらないので、黙って成功に見せないよう、ここで示す。

@@ -132,6 +132,9 @@ export class ConfigError extends Error {
   override name = "ConfigError";
 }
 
+/** 値やパスの改行を見える形にする。エラーの文の中で、別の行を装えないように */
+const oneLine = (text: string) => text.replaceAll("\n", "\\n");
+
 function definedOnly<T extends object>(o: T | undefined): Partial<T> {
   if (!o) return {};
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
@@ -186,7 +189,8 @@ export function parseConfig(text: string, baseDir: string): RunConfig {
   // z.config() はプロセス全体に効くので使わず、この検証だけ日本語のメッセージにする
   const result = TaskFileSchema.safeParse(raw ?? {}, { error: jaLocale.localeError });
   if (!result.success) {
-    throw new ConfigError(`タスクファイルの内容が正しくありません\n${z.prettifyError(result.error)}`);
+    const issues = result.error.issues.map((issue) => ({ ...issue, message: oneLine(issue.message) }));
+    throw new ConfigError(`タスクファイルの内容が正しくありません\n${z.prettifyError({ issues })}`);
   }
   return resolveConfig(result.data, baseDir);
 }
@@ -197,8 +201,8 @@ export async function readTaskFile(file: string): Promise<string> {
     return await readFile(file, "utf8");
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") throw new ConfigError(`タスクファイルが見つかりません: ${file}`);
-    if (code === "EISDIR") throw new ConfigError(`タスクファイルではなくディレクトリです: ${file}`);
+    if (code === "ENOENT") throw new ConfigError(`タスクファイルが見つかりません: ${oneLine(file)}`);
+    if (code === "EISDIR") throw new ConfigError(`タスクファイルではなくディレクトリです: ${oneLine(file)}`);
     throw e;
   }
 }

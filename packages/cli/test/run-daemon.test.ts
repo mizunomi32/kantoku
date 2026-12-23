@@ -12,6 +12,7 @@ import { directFetch } from "../src/client.ts";
 import type { Io } from "../src/io.ts";
 import { createProgress } from "../src/run.ts";
 import {
+  apiErrorResponse,
   cli,
   cliWith,
   deadPid,
@@ -248,6 +249,22 @@ describe("run（daemon に任せる）", () => {
     expect(res.stderr).toContain("daemon が投入を受け付けませんでした");
     expect(res.stderr).toContain("no\\x1b[2Jsuch");
     expect(hasControl(res.stderr)).toBe(false);
+  });
+
+  test("daemon の返すエラーの文の改行で、別の行を装えない (run と cancel)", async () => {
+    await start();
+    await tasks({ a: "echo a" });
+    seedRun(openStore(repo), repo, "20261220-100000-abcd", [{ id: "a" }]);
+    const net = spy((one) =>
+      one.method === "POST"
+        ? Promise.resolve(apiErrorResponse(400, "invalid_config", "だめ\nFAKE"))
+        : undefined,
+    );
+    for (const args of [["run", "kantoku.yaml"], ["cancel"]]) {
+      const res = await cliWith({ fetch: net.fetch, timing: TIMING }, repo, ...args);
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain("だめ\n      FAKE\n");
+    }
   });
 
   test("--detach と --local は一緒に使えない", async () => {

@@ -18,7 +18,7 @@ import {
 import { formatEvent, formatRun, formatRunList, formatTable, runExitCode } from "./format.ts";
 import type { Io } from "./io.ts";
 import { receivingDir, repoPlaces, rootAllowed, rootRefusal } from "./root.ts";
-import { sanitize, sanitizeLine } from "./sanitize.ts";
+import { sanitize, sanitizeBlock, sanitizeLine } from "./sanitize.ts";
 
 export type { Io, Timing } from "./io.ts";
 
@@ -162,11 +162,11 @@ export async function main(argv: string[], given: Io): Promise<number> {
       return 1;
     }
     if (e instanceof ConfigError || e instanceof GitError) {
-      io.stderr(`エラー: ${sanitize(e.message)}\n`);
+      io.stderr(`エラー: ${sanitizeBlock(e.message)}\n`);
       return 1;
     }
     if (e instanceof TypeError && "code" in e && String(e.code).startsWith("ERR_PARSE_ARGS")) {
-      io.stderr(`${sanitize(e.message)}\n\n${HELP}`);
+      io.stderr(`${sanitizeBlock(e.message)}\n\n${HELP}`);
       return 1;
     }
     throw e;
@@ -216,7 +216,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     io.stdout(HELP);
     return values.help ? 0 : 1;
   }
-  if (rest.length) throw new UsageError(`余分な引数があります: ${rest.join(" ")}`);
+  if (rest.length) throw new UsageError(`余分な引数があります: ${sanitizeLine(rest.join(" "))}`);
 
   const resolve = (p: string) => path.resolve(io.cwd, p);
   const targetRepo = () => repoRoot(resolve(values.repo ?? "."));
@@ -462,7 +462,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       if (arg !== "start" && arg !== "stop" && arg !== "status") {
         throw new UsageError(
           arg
-            ? `不明なコマンドです: daemon ${arg}`
+            ? `不明なコマンドです: daemon ${sanitizeLine(arg)}`
             : "start / stop / status のどれかを指定してください: kantoku daemon <start|stop|status>",
         );
       }
@@ -507,6 +507,6 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     }
 
     default:
-      throw new UsageError(`不明なコマンドです: ${command}`);
+      throw new UsageError(`不明なコマンドです: ${sanitizeLine(command)}`);
   }
 }

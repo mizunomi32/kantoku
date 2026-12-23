@@ -29,7 +29,7 @@ import {
   type WorktreeState,
   worktreeStatus,
 } from "@kantoku/core";
-import { sanitizeLine } from "./sanitize.ts";
+import { sanitizeBlock, sanitizeLine } from "./sanitize.ts";
 
 export interface CleanOptions {
   repo: string;
@@ -47,7 +47,9 @@ export interface CleanOptions {
   err: (text: string) => void;
 }
 
-const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** エラーの文。git のメッセージは複数行のことがある。ほかの文の改行は、中に入ったファイル名などのもの */
+const messageOf = (e: unknown) =>
+  e instanceof GitError ? sanitizeBlock(e.message) : sanitizeLine(e instanceof Error ? e.message : String(e));
 
 /** 中のリンクはたどらず、リンクそのものを消す。書き込みが続いていて空にならないときは、少しだけやり直す */
 const removeTree = (dir: string) => rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

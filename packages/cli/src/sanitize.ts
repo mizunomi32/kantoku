@@ -54,3 +54,11 @@ export function sanitize(text: string): string {
 export function sanitizeLine(text: string): string {
   return replace(text, false);
 }
+
+/**
+ * sanitize と同じ。複数行のことがある、外から来た文 (エラーの文、git のメッセージ) 用に、2 行目からを字下げする。
+ * kantoku の出す行は字下げなしか 2 文字なので、それより深くして、別の行を装えないようにする
+ */
+export function sanitizeBlock(text: string): string {
+  return sanitize(text).replace(/\n(?=[^\n])/g, "\n      ");
+}

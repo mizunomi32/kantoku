@@ -2,7 +2,7 @@ import type { RunRecord, Store } from "@kantoku/core";
 import { DEFAULT_REQUEST_TIMEOUT_MS, openDaemon, readApiError, withTimeout } from "./client.ts";
 import { RUN_STATUS_LABEL } from "./format.ts";
 import { EXIT_INTERRUPTED, type Io } from "./io.ts";
-import { sanitize, sanitizeLine } from "./sanitize.ts";
+import { sanitize, sanitizeBlock, sanitizeLine } from "./sanitize.ts";
 import { abandonedMessage, runAbandoned } from "./watch.ts";
 
 /** daemon が動かしていない、記録が実行中の実行を、止められないことの説明 */
@@ -92,7 +92,7 @@ export async function cancelRun(opts: {
       err(notManaged(latest, "動いている daemon が動かしているものではない"));
       return other();
     }
-    err(`エラー: daemon が取り消しを受け付けませんでした: ${error.message}\n${check}`);
+    err(`エラー: daemon が取り消しを受け付けませんでした: ${sanitizeBlock(error.message)}\n${check}`);
     return 1;
   } catch (e) {
     const { refused, addressMissing } = await import("./daemon.ts");

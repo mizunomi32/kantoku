@@ -1053,14 +1053,15 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
       ? finish(1, `daemon を止めましたが、${leftNote({ reason: error.reason }).trimEnd()}`)
       : error instanceof RunsNotClosedError
         ? finish(1, `daemon を止めましたが、${error.message}`)
-        : finish(1, `daemon の停止に失敗しました: ${(error as Error)?.message ?? error}`);
+        : finish(1, `daemon の停止に失敗しました: ${visible(String((error as Error)?.message ?? error))}`);
 
   const starting = startDaemon({
     repo,
     ...(opts.host !== undefined ? { host: opts.host } : {}),
     ...(opts.port !== undefined ? { port: opts.port } : {}),
     ...(opts.maxAgents !== undefined ? { maxAgents: opts.maxAgents } : {}),
-    log: (m) => io.stderr(logLine(m)),
+    // エラーの文の改行で、別の警告を装えないよう、続きの行は必ず字下げする
+    log: (m) => io.stderr(logLine(m.replace(/\n(?=\S)/g, "\n    "))),
   });
   // 止める合図は、起動の途中から daemon が自分で受ける (1 度目で実行を止めて終わり、2 度目でエージェントを強制終了する)。
   // 呼び出し側の処理を外すのは、付け終えてから。処理のない間があると、PID 1 ではシグナルが失われ、それ以外では既定の動作で落ちる
@@ -1086,7 +1087,7 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
     if ("info" in started) {
       io.stdout(
         logLine(
-          `${STARTED}: ${daemonUrl(started.info)}（pid ${started.info.pid}、リポジトリ: ${started.repo}）`,
+          `${STARTED}: ${daemonUrl(started.info)}（pid ${started.info.pid}、リポジトリ: ${visible(started.repo)}）`,
         ),
       );
       // シグナルを呼び出し側が受けている場合 (組み込みやテスト) は、中断の合図で止める
@@ -1144,7 +1145,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   const shownLog = visible(logFile);
   const opened = await openLog(logFile);
   if ("error" in opened) {
-    io.stderr(`エラー: ログ (${shownLog}) を開けません: ${opened.error}\n`);
+    io.stderr(`エラー: ログ (${shownLog}) を開けません: ${visible(opened.error)}\n`);
     return 1;
   }
   const log = opened.handle;
