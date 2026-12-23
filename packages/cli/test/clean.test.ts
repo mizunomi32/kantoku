@@ -67,6 +67,33 @@ function editStore(sql: string, ...params: (string | number)[]): void {
   store.close();
 }
 
+const admin = (id: string) => git(wt(id), ["rev-parse", "--absolute-git-dir"]);
+/** body の sh を挟んだ git で run を動かす。body では "$git" が本物の git で、"$dir" は試験ごとの置き場 */
+async function withGit<T>(body: string, run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await tempDir("bin");
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  await writeFile(
+    path.join(dir, "git"),
+    `#!/bin/sh\ngit="${real}"; dir="${dir}"\n${body}\nexec "$git" "$@"\n`,
+  );
+  await chmod(path.join(dir, "git"), 0o755);
+  vi.stubEnv("PATH", `${dir}:${process.env.PATH}`);
+  try {
+    return await run(dir);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+}
+/** alpha を残し、beta は片付ける */
+async function expectAlphaKept(reason: string, ...args: string[]) {
+  const res = await clean(...args);
+  expect(res.stderr).toContain(reason);
+  expect(res.stderr).toContain(relOf("alpha"));
+  expect(res.code).toBe(1);
+  expectBetaCleaned(res.stdout);
+  return res;
+}
+
 describe("片付けられなくなっていたもの", () => {
   test("登録のないディレクトリ (片付けの途中で失敗した残り) は、--force のときだけ中身ごと消す", async () => {
     // git worktree remove は、中身を消しきれなくても登録を消す
@@ -469,5 +496,285 @@ describe("プロセスが残っているかもしれない実行", () => {
       `警告: プロセスが残っていないことを確かめられないまま消します: ${relOf("alpha")}（実行中として記録されたままの実行です。`,
     );
     expect(existsSync(wt("alpha"))).toBe(false);
+  });
+});
+
+describe("Git の登録の中にだけある作業", () => {
+  test.each(["ある", "手で消した"])(
+    "ディレクトリが%sとき、autostash 付きの rebase の途中なら残す",
+    async (how) => {
+      const dir = wt("alpha");
+      await git(dir, ["commit", "-q", "--allow-empty", "-m", "second"]);
+      await writeFile(path.join(dir, "alpha.txt"), "退避される変更");
+      vi.stubEnv("GIT_SEQUENCE_EDITOR", "sed -i.bak 1s/pick/edit/");
+      try {
+        await git(dir, ["rebase", "-q", "-i", "--keep-empty", "--autostash", "HEAD~2"]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      const stash = await readFile(path.join(await admin("alpha"), "rebase-merge", "autostash"), "utf8");
+      expect(await git(dir, ["status", "--porcelain"])).toBe("");
+      if (how === "手で消した") await rm(dir, { recursive: true });
+
+      await expectAlphaKept("rebase の途中なので残します");
+      expect(await registered()).toContain(dir);
+      expect(await git(repo, ["cat-file", "-t", stash.trim()])).toBe("commit");
+
+      expect((await clean("--force")).code).toBe(0);
+      expect(await registered()).not.toContain(dir);
+    },
+  );
+
+  test.each([
+    ["rebase-apply", "rebase か am"],
+    ["MERGE_AUTOSTASH", "merge"],
+    ["MERGE_HEAD", "merge"],
+    ["CHERRY_PICK_HEAD", "cherry-pick"],
+    ["REVERT_HEAD", "revert"],
+    ["sequencer", "cherry-pick か revert"],
+    ["BISECT_LOG", "bisect"],
+  ])("%s があれば、途中の操作があるものとして残す", async (name, what) => {
+    await writeFile(path.join(await admin("alpha"), name), "");
+    await rm(wt("alpha"), { recursive: true });
+    await expectAlphaKept(`${what} の途中なので残します`);
+    expect(await registered()).toContain(wt("alpha"));
+  });
+
+  test("submodule を使っていれば、ディレクトリを手で消したあとも、中のコミットごと残す", async () => {
+    const sub = await initRepo();
+    const dir = wt("alpha");
+    await git(dir, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub"]);
+    const who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    await git(path.join(dir, "sub"), [...who, "commit", "-q", "--allow-empty", "-m", "only here"]);
+    const commit = await git(path.join(dir, "sub"), ["rev-parse", "HEAD"]);
+    await git(dir, ["add", "."]);
+    await git(dir, ["commit", "-q", "-m", "sub"]);
+    const modules = path.join(await admin("alpha"), "modules", "sub");
+
+    const present = await expectAlphaKept("submodule を使っているので残します");
+    expect(present.stderr).toContain("--force は、submodule の中にしかないコミットも");
+    await rm(dir, { recursive: true });
+    const missing = await clean();
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("submodule を使っているので残します");
+    expect(existsSync(path.join(modules, "objects", commit.slice(0, 2), commit.slice(2)))).toBe(true);
+    expect((await clean("--force")).code).toBe(0);
+  });
+
+  test.each([
+    [
+      "ブランチのないコミット",
+      "どのブランチにもないコミットがあるので残します",
+      (dir: string) => {
+        execFileSync("git", ["checkout", "-q", "--detach"], { cwd: dir });
+        execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "late"], { cwd: dir });
+      },
+    ],
+    [
+      "途中の操作",
+      "bisect の途中なので残します",
+      (dir: string) => execFileSync("git", ["bisect", "start"], { cwd: dir }),
+    ],
+  ])("変更を確かめたあとにできた%sも、消す直前に見つける", async (_name, reason, act) => {
+    // プロセスを調べるのは、変更を確かめたあと、消し始める前
+    const late = {
+      processesUsingDirs: () => {
+        act(wt("alpha"));
+        return new Map<string, number[]>();
+      },
+    };
+    const res = await cliWith(late, repo, "clean", runId);
+    expect(res.stderr).toContain(reason);
+    expect(res.code).toBe(1);
+    expect(existsSync(wt("alpha"))).toBe(true);
+    expectBetaCleaned(res.stdout);
+  });
+});
+
+describe("記録と置き場所を、そのまま信じない", () => {
+  /** alpha の記録を書き換える */
+  const rewrite = (id: string, worktree: string) => {
+    const store = Store.forRepo(repo);
+    store.db.exec("PRAGMA foreign_keys = OFF");
+    store.db.prepare("UPDATE tasks SET id = ?, worktree = ? WHERE id = 'alpha'").run(id, worktree);
+    store.close();
+  };
+
+  test.each([
+    ["../../../src", "src"],
+    ["../other/x", ".kantoku/worktrees/other/x"],
+  ])("タスクの ID が %s なら、--force でも消さない", async (id, place) => {
+    const dir = path.join(repo, place);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "mine.txt"), "mine");
+    rewrite(id, dir);
+    const res = await clean("--force", "--delete-branches");
+    expect(await readFile(path.join(dir, "mine.txt"), "utf8")).toBe("mine");
+    expect(res.stderr).toContain("ID が、kantoku の付ける形ではありません");
+    expect(res.code).toBe(1);
+    expect(await branches()).toBe("alpha");
+    expectBetaCleaned(res.stdout);
+  });
+
+  test("kantoku が付けた名前でないブランチは消さない", async () => {
+    await git(repo, ["branch", "precious"]);
+    editStore("UPDATE tasks SET branch = 'precious' WHERE id = 'alpha'");
+    const res = await clean("--force", "--delete-branches");
+    expect(await git(repo, ["branch", "--list", "precious"])).toContain("precious");
+    expect(res.stderr).toContain("kantoku が付ける名前ではないので、ブランチを残します: precious");
+    expect(res.code).toBe(1);
+    expect(await branches()).toBe("alpha");
+  });
+
+  test("実行のディレクトリがシンボリックリンクなら、指す先の worktree を --force でも消さない", async () => {
+    const mine = await tempDir("mine");
+    const runDir = path.dirname(wt("alpha"));
+    await git(repo, ["worktree", "remove", wt("alpha")]);
+    await git(repo, ["worktree", "remove", wt("beta")]);
+    await rm(runDir, { recursive: true, force: true });
+    await git(repo, ["worktree", "add", "-q", "-b", "mine", path.join(mine, "alpha")]);
+    await symlink(mine, runDir);
+    for (const args of [[], ["--force"]]) {
+      const res = await clean(...args);
+      expect(existsSync(path.join(mine, "alpha", "README.md"))).toBe(true);
+      expect(res.stderr).toContain("実行のディレクトリがシンボリックリンクです");
+      expect(res.code).toBe(1);
+    }
+  });
+
+  // macOS のファイルシステムは、UTF-8 でない名前を作れない
+  test.skipIf(process.platform === "darwin")(
+    "中にある worktree の名前が UTF-8 でなくても見落とさない",
+    async () => {
+      await writeFile(path.join(repo, ".git", "info", "exclude"), ".kantoku/\nign/\n");
+      execFileSync(
+        "sh",
+        ["-c", `git worktree add -q -b mine "$1/ign/$(printf 'x\\377')"`, "sh", wt("alpha")],
+        {
+          cwd: repo,
+        },
+      );
+      await expectAlphaKept("中に、ほかの worktree があります", "--force");
+      expect(existsSync(path.join(wt("alpha"), "ign"))).toBe(true);
+    },
+  );
+
+  test("同じ場所の登録が 2 つあれば、--force でも消さない", async () => {
+    const own = await admin("alpha");
+    cpSync(own, `${own}-copy`, { recursive: true });
+    await expectAlphaKept("同じ場所の登録が、2 つ以上あります", "--force");
+    expect(existsSync(wt("alpha"))).toBe(true);
+  });
+
+  test("確かめたあとにロックされた worktree は、ロックを理由に残す", async () => {
+    const res = await withGit(
+      `case "$*" in *"worktree remove"*alpha) "$git" worktree lock --reason busy "${wt("alpha")}";; esac`,
+      () => clean(),
+    );
+    expect(res.stderr).toContain(`ロックされているので残します: ${relOf("alpha")}（理由: busy。`);
+    expect(res.code).toBe(1);
+    expect(existsSync(wt("alpha"))).toBe(true);
+    expectBetaCleaned(res.stdout);
+  });
+});
+
+describe("変更を確かめきれないもの", () => {
+  test("git status が開けないディレクトリを警告したら残す。ほかの警告では残さない", async () => {
+    const warn = (text: string) =>
+      `case "$*" in *status*) case "$PWD" in *alpha) echo "warning: ${text}" >&2;; esac;; esac`;
+    // root で動かすと権限を外しても開けるので、git の警告だけをまねる
+    await withGit(warn("could not open directory 'secret/': Permission denied"), () =>
+      expectAlphaKept("変更の有無を確かめられないので残します"),
+    );
+    expect(existsSync(wt("alpha"))).toBe(true);
+    const res = await withGit(warn("unable to access '/x/.config/git/ignore': Permission denied"), () =>
+      clean(),
+    );
+    expect(res).toMatchObject({ code: 0, stderr: "" });
+  });
+
+  test("変更の確認そのものが失敗したら、--force で消せることを伝える", async () => {
+    await writeFile(path.join(await admin("alpha"), "index"), "broken");
+    const res = await expectAlphaKept("変更の有無を確かめられないので残します");
+    expect(res.stderr).toContain("--force は、確かめずに消します");
+    expect((await clean("--force")).code).toBe(0);
+  });
+
+  test("無視されるディレクトリの中に別のリポジトリがあれば残す。node_modules の中は見ない", async () => {
+    await writeFile(path.join(repo, ".git", "info", "exclude"), ".kantoku/\nign/\nnode_modules/\n");
+    await git(repo, ["clone", "-q", repo, path.join(wt("alpha"), "ign", "deep", "clone")]);
+    await git(repo, ["clone", "-q", repo, path.join(wt("beta"), "node_modules", "dep")]);
+    await writeFile(path.join(wt("alpha"), "ign", "deep", "clone", "work.txt"), "work");
+    const res = await expectAlphaKept("別のリポジトリがあるので残します");
+    expect(res.stderr).toContain("ign/deep/clone");
+    expect(existsSync(path.join(wt("alpha"), "ign", "deep", "clone", "work.txt"))).toBe(true);
+    expect((await clean("--force")).code).toBe(0);
+  });
+});
+
+describe("Git の版や、同時に動く Git との違い", () => {
+  /** worktree list の -z を知らず、ロックも表示しない Git */
+  const OLD_GIT = `case "$*" in
+  "worktree list"*-z*) echo "error: unknown switch z" >&2; exit 129;;
+  "worktree list"*) "$git" "$@" | sed '/^locked/d'; exit;;
+esac`;
+
+  test("-z を知らない Git でも片付け、ロックは登録から読む", async () => {
+    await git(repo, ["worktree", "lock", "--reason", "busy", wt("alpha")]);
+    await withGit(OLD_GIT, () => expectAlphaKept("ロックされているので残します", "--force"));
+    expect(existsSync(wt("alpha"))).toBe(true);
+    await git(repo, ["worktree", "unlock", wt("alpha")]);
+    const res = await withGit(OLD_GIT, () => clean("--delete-branches"));
+    expect(res).toMatchObject({ code: 0, stderr: "" });
+    expect(await branches()).toBe("");
+  });
+
+  test("-z を知らない Git で、改行のある名前を読み分けられなければ、何も消さない", async () => {
+    await git(repo, ["worktree", "add", "-q", "--detach", path.join(await tempDir("nl"), "x\nother")]);
+    const res = await withGit(OLD_GIT, () => clean("--force", "--delete-branches"));
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("worktree の一覧を読み分けられません");
+    expect(existsSync(wt("alpha"))).toBe(true);
+    expect(existsSync(wt("beta"))).toBe(true);
+  });
+
+  test("作れなかったタスクは、そこに何かがあるときだけ伝える", async () => {
+    editStore("UPDATE tasks SET created = 0");
+    await git(repo, ["worktree", "remove", "--force", wt("beta")]);
+    const res = await withGit(OLD_GIT, () => clean());
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain(`kantoku が作ったものではないので残します: ${relOf("alpha")}`);
+    expect(res.stdout).not.toContain(relOf("beta"));
+  });
+
+  test("読めない登録が残っていれば、1 度だけ待って、その登録と直し方を伝える", async () => {
+    const half = path.join(repo, ".git", "worktrees", "half");
+    await mkdir(half);
+    await writeFile(path.join(half, "gitdir"), "/nonexistent/half/.git\n");
+    await writeFile(path.join(half, "HEAD"), `${await git(repo, ["rev-parse", "HEAD"])}\n`);
+    await writeFile(path.join(half, "commondir"), "");
+    const { res, lists } = await withGit(
+      `case "$*" in "worktree list"*) echo >> "$dir/lists";; esac`,
+      async (dir) => ({
+        res: await clean("--force"),
+        lists: (await readFile(path.join(dir, "lists"), "utf8")).length,
+      }),
+    );
+    expect(res.code).toBe(1);
+    expect(res.stderr.match(/worktrees\/half/g)).toHaveLength(1);
+    expect(res.stderr).toContain("git worktree prune");
+    expect(lists).toBe(41);
+    expect(existsSync(half)).toBe(true);
+    expect(existsSync(wt("alpha"))).toBe(true);
+  });
+
+  test("ほかの clean が先に消し終えた worktree とブランチは、失敗にしない", async () => {
+    const res = await withGit(
+      `case "$*" in *"worktree remove"*|"branch -D"*) "$git" "$@" >/dev/null 2>&1;; esac`,
+      () => clean("--delete-branches"),
+    );
+    expect(res).toMatchObject({ code: 0, stderr: "" });
+    expect(res.stdout).toContain(`worktree は、もう片付いていました: ${relOf("alpha")}`);
+    expect(await branches()).toBe("");
   });
 });

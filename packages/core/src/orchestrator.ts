@@ -240,6 +240,11 @@ export function worktreePath(repo: string, runId: string, taskId: string): strin
   return path.join(kantokuDir(repo), "worktrees", runId, taskId);
 }
 
+/** タスクの作業を置くブランチの名前 */
+export function branchName(runId: string, taskId: string): string {
+  return `kantoku/${runId}/${taskId}`;
+}
+
 export function taskLogDir(repo: string, runId: string, taskId: string): string {
   return path.join(kantokuDir(repo), "runs", runId, taskId);
 }
@@ -402,7 +407,7 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
       id: t.id,
       agent: t.agent,
       status: "pending" as const,
-      branch: `kantoku/${runId}/${t.id}`,
+      branch: branchName(runId, t.id),
       worktree: worktreePath(repo, runId, t.id),
     })),
   };
@@ -713,7 +718,7 @@ class TaskRunner {
     // 試行ごとに、ログが欠けた理由として記録する
     await mkdir(taskDir, { recursive: true }).catch(() => {});
     const openTaskLog = opts.openLog ?? openLogFileInNewDir;
-    const branch = `kantoku/${runId}/${task.id}`;
+    const branch = branchName(runId, task.id);
     await addWorktree(repo, worktree, branch, baseCommit);
     // 既存のブランチや worktree と衝突して作れなかったものは、clean で消さない
     try {
