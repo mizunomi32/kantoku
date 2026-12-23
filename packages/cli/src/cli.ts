@@ -16,7 +16,7 @@ import {
 } from "@kantoku/core";
 import { formatEvent, formatRun, formatRunList, formatTable, runExitCode } from "./format.ts";
 import type { Io } from "./io.ts";
-import { rootAllowed, rootRefusal } from "./root.ts";
+import { receivingDir, repoPlaces, rootAllowed, rootRefusal } from "./root.ts";
 import { sanitize } from "./sanitize.ts";
 
 export type { Io, Timing } from "./io.ts";
@@ -216,8 +216,8 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
 
   const allowRoot = rootAllowed(values["allow-root"]);
   /** ファイルを作るコマンドで、何かを作る前に確かめる。続けてはいけなければ、その理由 */
-  const refuseRoot = (dir: string, shown: string) =>
-    allowRoot ? undefined : rootRefusal(dir, `kantoku ${shown}`, io.user);
+  const refuseRoot = (places: () => Promise<string[]>) =>
+    allowRoot ? undefined : rootRefusal(places, argv, io.user);
 
   switch (command) {
     case "init": {
@@ -226,7 +226,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         err(`${path.relative(io.cwd, file)} はすでにあります\n`);
         return 1;
       }
-      const refusal = await refuseRoot(path.dirname(file), "init");
+      const refusal = await refuseRoot(async () => [await receivingDir(file)]);
       if (refusal) {
         err(refusal);
         return 1;
@@ -257,7 +257,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       }
 
       const repo = await repoRoot(config.repo);
-      const refusal = await refuseRoot(repo, "run");
+      const refusal = await refuseRoot(() => repoPlaces(repo));
       if (!values.local) {
         const { runThroughDaemon } = await import("./run.ts");
         // 任せるのは、タスクファイルの repo を担当する daemon。カレントディレクトリのものではない
@@ -269,9 +269,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           detach: values.detach === true,
           // 動いている daemon に任せるだけなら、ここでは何も作らないので、root でも断らない
           io: refusal ? { ...io, keepStale: true } : io,
+          localRefused: refusal !== undefined,
         });
         if (code !== undefined) return code;
-        if (values.detach) {
+        // 断るなら、daemon の起動や --detach を外すことを勧めても、それも断ることになる
+        if (values.detach && !refusal) {
           err(
             "エラー: daemon が動いていないので、--detach では実行できません。\n" +
               "  kantoku daemon start で起動するか、--detach を外してこの CLI の中で実行してください\n",
@@ -400,7 +402,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       if (!arg) throw new UsageError("実行 ID を指定してください: kantoku clean <runId>");
       const repo = await targetRepo();
       // git が設定や ref のファイルを作り直すので、消すだけでも root のファイルが残る
-      const refusal = await refuseRoot(repo, "clean");
+      const refusal = await refuseRoot(() => repoPlaces(repo));
       if (refusal) {
         err(refusal);
         return 1;
@@ -451,7 +453,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         const host = values.host === undefined ? undefined : hostOption(values.host);
         if (host && "error" in host) throw new UsageError(host.error);
         const repo = await targetRepo();
-        const refusal = await refuseRoot(repo, "daemon start");
+        const refusal = await refuseRoot(() => repoPlaces(repo));
         if (refusal) {
           err(refusal);
           return 1;

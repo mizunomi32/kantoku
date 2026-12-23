@@ -279,14 +279,23 @@ systemd で動かしている daemon は、`kantoku daemon stop` ではなく `s
 
 #### root で動かすとき
 
-root で（`sudo` などで）動いていて、リポジトリの持ち主が root でなければ、`run`・`clean`・`daemon start`・`init` は、何もせずに終了コード 1 で終わります。root のファイル（`.kantoku/` の記録とログ、`.git/` のブランチや設定など）が残り、持ち主が使えなくなることがあるためです。
+root で（`sudo` などで）動いていて、リポジトリの最上位、`.kantoku/`（シンボリックリンクなら、その先）、git のディレクトリのどれか 1 つでも持ち主が root でなければ、`run`・`clean`・`daemon start`・`init` は、何もせずに終了コード 1 で終わります。root のファイル（`.kantoku/` の記録とログ、`.git/` のブランチや設定など）が残り、持ち主が使えなくなることがあるためです。
 
-- 持ち主は、`.kantoku/` があればその所有者、なければリポジトリの最上位の所有者です（`init` は、ファイルを置くディレクトリで判断します）
-- 持ち主も root なら、これまでどおり動きます。rootless のコンテナで自分のリポジトリを使うときも、中からは root のものに見えるので、そのまま動きます
+- git のディレクトリは、リンクした worktree やサブモジュールでは、リポジトリの最上位の外にあります。最上位が root のものでも、そちらがほかの利用者のものなら断ります
+- `init` は、ファイルが実際にできるディレクトリだけで判断します（シンボリックリンクなら、その先）
+- どれも root のものなら、これまでどおり動きます。rootless のコンテナで自分のリポジトリを使うときも、中からは root のものに見えるので、そのまま動きます
 - コンテナの root に、ホストのほかの利用者のリポジトリを渡しているときは断ります。持ち主の uid で動かしてください（`docker run --user` など）。対応する利用者がなく、uid 65534 に見えるときも断ります
 - 所有者がいつも決まった利用者に見えるファイルシステム（vfat、一部の共有フォルダーなど）でも、その利用者が root でなければ断ります
-- 承知のうえで続けるときは、`--allow-root` を付けるか、環境変数 `KANTOKU_ALLOW_ROOT=1` を設定します（空と `0` は、設定していないのと同じ）。前に root で動かして残った worktree を片付けるときも、`sudo kantoku clean --allow-root <runId>` とします
+- 承知のうえで続けるときは、`--allow-root` を付けるか、環境変数 `KANTOKU_ALLOW_ROOT=1` を設定します（空と `0` は、設定していないのと同じ）。`sudo` は環境変数を引き継がないので、`sudo env KANTOKU_ALLOW_ROOT=1 kantoku …` と渡します。許すのはその 1 回だけです
 - 持ち主が動かしている daemon に任せる `run` は、root のファイルを作らないので断りません。`run --dry-run`・`status`・`list`・`logs`・`cancel`・`daemon stop`・`daemon status` も断りません
+
+root で動かしたあとに、持ち主の `kantoku` や `git` が失敗するようになったら、root のものになったファイルを持ち主に戻します。残った worktree を先に片付けるなら、`sudo kantoku clean --allow-root <runId>` とします。daemon を root で動かしていれば `sudo kantoku daemon stop` で止めてから、**持ち主の端末で**（root のシェルではなく）、リポジトリの最上位で次を実行してください:
+
+```bash
+sudo chown -hRP "$(id -u)" .kantoku "$(git rev-parse --git-common-dir)"
+```
+
+`-h` と `-P` により、シンボリックリンクはたどりません（リンクそのものの所有者だけを変えます）。`.kantoku` か `.git` 自体がリンクなら、先は変わらないので、先が自分のものであることを確かめてから、その場所を指定してください。git のディレクトリをほかの利用者と共有しているときは、そこは指定しないでください（すべて自分のものになってしまいます）。`git rev-parse` が `dubious ownership` で失敗するときは、`sudo chown -hRP "$(id -u)" .git` を先に実行します。
 
 #### 実行を daemon に任せる
 

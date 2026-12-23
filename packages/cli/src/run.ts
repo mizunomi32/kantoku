@@ -24,6 +24,10 @@ import { abandonedMessage, isObject, runAbandoned, TASK_STATUSES, track } from "
 export const DEFAULT_SUBMIT_TIMEOUT_MS = 15_000;
 
 const LOCAL_HINT = "  daemon を使わずにこの CLI の中で実行するには、--local を付けてください\n";
+/** root なので、CLI の中では実行を断るとき */
+const ROOT_HINT =
+  "  リポジトリの持ち主が root ではないので、root のままでは、この CLI の中でも実行しません。\n" +
+  "  持ち主として実行するか、承知のうえで続けるなら --allow-root と --local を付けてください\n";
 
 export interface DaemonRunOptions {
   /** 対象のリポジトリ (repoRoot で正規化したもの) */
@@ -34,6 +38,8 @@ export interface DaemonRunOptions {
   /** --concurrency。指定したときだけ送る */
   concurrency?: number;
   detach: boolean;
+  /** root で動いていて、CLI の中での実行も daemon の起動も断る。それらを勧めない */
+  localRefused?: boolean;
   io: Io;
 }
 
@@ -102,6 +108,7 @@ function findRegistered(repo: string, key: string): { runId?: string; error?: st
  */
 async function submit(opts: DaemonRunOptions): Promise<Submitted> {
   const { repo, io } = opts;
+  const localHint = opts.localRefused ? ROOT_HINT : LOCAL_HINT;
   const { isSafeId, MAX_SUBMIT_BYTES } = await import("@kantoku/api");
   const key = randomUUID();
   const body = {
@@ -129,7 +136,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
     }
     if (access.kind === "unusable") {
       if (!maybeSent) {
-        return { kind: "failed", code: 1, message: `エラー: ${sanitize(access.reason)}${LOCAL_HINT}` };
+        return { kind: "failed", code: 1, message: `エラー: ${sanitize(access.reason)}${localHint}` };
       }
     } else if (!access.idempotencyKey) {
       if (maybeSent) break;
@@ -138,7 +145,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
         code: 1,
         message:
           `エラー: 動いている daemon（${access.client.origin}）は、投入の安全な送り直しに対応していない前の版なので、投入しません。\n` +
-          `  kantoku daemon stop と kantoku daemon start で起動し直してください\n${LOCAL_HINT}`,
+          `  ${opts.localRefused ? "持ち主が " : ""}kantoku daemon stop と kantoku daemon start で起動し直してください\n${localHint}`,
       };
     } else {
       // 大きすぎる本文は、送っている途中で接続を切られ、応答を受け取れなかったように見えることがある。送る前に確かめる
@@ -147,7 +154,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
         return {
           kind: "failed",
           code: 1,
-          message: `エラー: タスクファイルが大きすぎるので、daemon に投入できません（送る本文が ${bytes} バイト。上限は ${MAX_SUBMIT_BYTES} バイト）\n${LOCAL_HINT}`,
+          message: `エラー: タスクファイルが大きすぎるので、daemon に投入できません（送る本文が ${bytes} バイト。上限は ${MAX_SUBMIT_BYTES} バイト）\n${localHint}`,
         };
       }
       client = access.client;
@@ -192,7 +199,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
                   ? "  先に送った同じ投入が届いているかもしれません。kantoku list で、新しい実行がないか確かめてください\n"
                   : error.code === "invalid_config"
                     ? ""
-                    : LOCAL_HINT),
+                    : localHint),
             };
           } else {
             // 登録したあとで失敗したのかもしれない
@@ -217,7 +224,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
       : {
           kind: "failed",
           code: 1,
-          message: `エラー: daemon に投入できませんでした（${reason}）。実行は登録されていません\n${LOCAL_HINT}`,
+          message: `エラー: daemon に投入できませんでした（${reason}）。実行は登録されていません\n${localHint}`,
         };
   }
   // 応答は受け取れなかったが、記録はこのマシンにあるので、登録されたかどうかを自分で確かめられる
