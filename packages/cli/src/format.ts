@@ -6,25 +6,20 @@ import {
   type TaskRecord,
   type TaskStatus,
 } from "@kantoku/core";
+import {
+  formatDuration,
+  LOG_KIND_LABEL,
+  LOG_STATE_LABEL,
+  RUN_STATUS_LABEL as SHARED_RUN_STATUS_LABEL,
+  TASK_STATUS_LABEL,
+} from "@kantoku/shared";
 import { sanitize, sanitizeBlock, sanitizeLine } from "./sanitize.ts";
 
-export const STATUS_LABEL: Record<TaskStatus, string> = {
-  pending: "待機中",
-  running: "実行中",
-  verifying: "検証中",
-  passed: "成功",
-  failed: "検証失敗",
-  "no-changes": "変更なし",
-  timeout: "時間切れ",
-  error: "エラー",
-  interrupted: "中断",
-};
+export { formatDuration };
 
-export const RUN_STATUS_LABEL: Record<RunRecord["status"], string> = {
-  running: "実行中",
-  completed: "完了",
-  interrupted: "中断",
-};
+export const STATUS_LABEL: Record<TaskStatus, string> = TASK_STATUS_LABEL;
+
+export const RUN_STATUS_LABEL: Record<RunRecord["status"], string> = SHARED_RUN_STATUS_LABEL;
 
 /** 前の文字に重なるか、見えない文字 (濁点を分けて書いた日本語の U+3099、アクセント、ゼロ幅の空白など) */
 const ZERO_WIDTH = /^[\p{Mn}\p{Me}\u200b-\u200d\u2060\ufeff]$/u;
@@ -79,32 +74,9 @@ function taskCost(t: TaskRecord): number {
   return t.attempts.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
 }
 
-const LOG_KIND_LABEL = { agent: "エージェント", verify: "検証" } as const;
-/**
- * ログの状態。試行の結果がどうなったかは書かない (結果は、タスクの状態とエラーの欄で示す)。
- * 書き込みの失敗はふつう結果に影響しないが、失敗を記録できずに止めた試行などでは結果の原因になっている。
- * 読むのを打ち切った試行はエラーにするが、その結果を記録できずに実行が閉じられると、エラーとは記録されない
- */
-const LOG_STATE_LABEL = {
-  incomplete: "書き込みに失敗し、欠けているかもしれません",
-  cut: "途中までです（出力を読むのを打ち切りました）",
-} as const;
-
 function formatDiff(t: TaskRecord): string {
   if (!t.diff || t.diff.files === 0) return "-";
   return `${t.diff.files} files +${t.diff.insertions} -${t.diff.deletions}`;
-}
-
-/** 経過時間を「45秒」「3分05秒」「1時間02分」の形にする */
-export function formatDuration(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  const p = (n: number) => String(n).padStart(2, "0");
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h > 0) return `${h}時間${p(m)}分`;
-  if (m > 0) return `${m}分${p(s)}秒`;
-  return `${s}秒`;
 }
 
 /**
