@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { access, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { loadConfig, Store, VERSION } from "@kantoku/core";
 import { beforeEach, describe, expect, test } from "vitest";
@@ -295,6 +295,65 @@ describe("run", () => {
       code: 0,
       stderr: "",
     });
+  });
+
+  test("clean は、削除が途中で失敗して残ったディレクトリーを、中身を伝えずに消さず、--force なら消す", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    const rel = `.kantoku/worktrees/${runId}/alpha`;
+    const alpha = path.join(repo, rel);
+    // 使っているプロセスが書き込みを続けていると、git worktree remove --force は登録と元のファイルを消し、
+    // 新しいファイルとディレクトリーを残して失敗する。その状態を作る
+    await git(repo, ["worktree", "remove", "--force", alpha]);
+    await mkdir(alpha, { recursive: true });
+    await writeFile(path.join(alpha, "late.txt"), "written after removal");
+    // 登録のないディレクトリーで git status を動かすと、main 側の変更を答えてしまう
+    await writeFile(path.join(repo, "main-only.txt"), "change in the main checkout");
+
+    const clean = await cliWith(scan([]), repo, "clean", runId, "--delete-branches");
+    expect(clean.code).toBe(1);
+    expect(clean.stderr).toBe(
+      `Git の worktree ではなくなっているので残します: ${rel}（削除が途中で失敗したときなどに残ります。中身を確かめて、消すときは --force を付けてください）\n`,
+    );
+    expect(await exists(path.join(alpha, "late.txt"))).toBe(true);
+    expect(await git(repo, ["branch", "--list", `kantoku/${runId}/alpha`])).not.toBe("");
+
+    const forced = await cliWith(scan([]), repo, "clean", runId, "--force", "--delete-branches");
+    expect(forced).toMatchObject({ code: 0, stderr: "" });
+    expect(forced.stdout).toContain(`worktree を削除: ${rel}`);
+    expect(await exists(alpha)).toBe(false);
+    expect(await git(repo, ["branch", "--list", `kantoku/${runId}/alpha`])).toBe("");
+    expect(await exists(path.join(repo, "main-only.txt"))).toBe(true);
+  });
+
+  test("clean は、.git を失った worktree も --force で片付け、ブランチも消す", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    const alpha = path.join(repo, ".kantoku", "worktrees", runId, "alpha");
+    // 登録は残っているので、git worktree remove は --force でも断る
+    await rm(path.join(alpha, ".git"));
+    expect((await cliWith(scan([]), repo, "clean", runId)).code).toBe(1);
+    expect(await exists(alpha)).toBe(true);
+    const forced = await cliWith(scan([]), repo, "clean", runId, "--force", "--delete-branches");
+    expect(forced).toMatchObject({ code: 0, stderr: "" });
+    expect(await exists(alpha)).toBe(false);
+    expect(await git(repo, ["branch", "--list", `kantoku/${runId}/alpha`])).toBe("");
+  });
+
+  test("clean --force で消せなかったときは、--force を勧めない", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    const alpha = path.join(repo, ".kantoku", "worktrees", runId, "alpha");
+    // ロックした worktree は、git worktree remove --force でも消せない
+    await git(repo, ["worktree", "lock", alpha]);
+    const forced = await cliWith(scan([]), repo, "clean", runId, "--force");
+    expect(forced.code).toBe(1);
+    expect(forced.stderr).toContain(`削除できないので残します: .kantoku/worktrees/${runId}/alpha（`);
+    expect(forced.stderr).not.toContain("--force を付けて");
+    expect(await exists(alpha)).toBe(true);
   });
 
   test("clean は、プロセスを確かめられない環境では、復旧で閉じた実行だけを --force なしでは消さない", async () => {
