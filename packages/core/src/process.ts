@@ -247,6 +247,13 @@ export const MAX_LINE_CHARS = 1024 * 1024;
 /** 先頭から保持するイベントの数。セッション ID などは最初のイベントに入っている */
 const HEAD_EVENTS = 20;
 
+/** グループに誰もいなくなったかを確かめる間隔 (ミリ秒) */
+const GONE_POLL_MS = 20;
+
+/** 先頭が終わったあとに、止められないプロセスがグループに残ったときの説明 */
+const strandedReason = (pgid: number, code: string) =>
+  `先頭のプロセスが終わったあと、同じプロセスグループ (${pgid}) に SIGKILL を送れない (${code}) プロセスが残っていました`;
+
 /** 実行中のプロセス。強制終了のときにまとめて止める */
 const active = new Set<ChildProcess>();
 
@@ -310,6 +317,40 @@ function readStat(procRoot: string, pid: string): ProcStat | undefined {
 
 /** 終わって回収を待っている状態か */
 const isDead = (state: string | undefined) => state === "Z" || state === "X";
+
+/**
+ * /proc が、ほかの利用者のプロセスを見せない設定 (hidepid) か。
+ * 見せないだけで、グループにいるかもしれないことは分からないので、見えたものだけで「残っていない」と決めてはいけない
+ */
+function hidesProcesses(procRoot = "/proc"): boolean {
+  let mounts: string;
+  try {
+    mounts = readFileSync(`${procRoot}/self/mountinfo`, "utf8");
+  } catch {
+    return false;
+  }
+  // 「... マウント先 オプション ... - proc 元 オプション」。重ねてマウントしていれば、あとのものが見えている
+  const proc = mounts.split("\n").findLast((line) => line.split(" ")[4] === "/proc");
+  return /[ ,]hidepid=(?!0\b|off\b)/.test(proc?.split(" - ")[1] ?? "");
+}
+
+/** プロセスが開いているファイル記述子の数と、その上限 */
+export interface DescriptorUse {
+  open: number;
+  limit: number;
+}
+
+/** プロセスの記述子の数と上限 (ソフトリミット)。/proc のない環境や、権限がなくて分からないとき、上限がないときは undefined */
+export function descriptorUse(pid: number | "self" = "self", procRoot = "/proc"): DescriptorUse | undefined {
+  try {
+    const limits = readFileSync(`${procRoot}/${pid}/limits`, "utf8");
+    const limit = /^Max open files\s+(\d+)/m.exec(limits)?.[1];
+    if (limit === undefined) return undefined;
+    return { open: readdirSync(`${procRoot}/${pid}/fd`).length, limit: Number(limit) };
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * グループの動いているメンバーに、シグナルを送れないものがいれば、その理由のコードを返す。
@@ -387,6 +428,7 @@ const MAX_GROUP_SCANS = 30;
  * - none: 1 つもない
  * - zombies: 終わって回収を待っているもの (ゾンビ) だけ
  * - live: まだ動いているものがある
+ * - unknown: 見えるのはゾンビだけだが、/proc がほかの利用者のプロセスを隠している (hidepid) ので、ほかにいないとは言えない
  *
  * /proc を読める OS (Linux) ではゾンビと動いているものを分けて数える。
  * 読めない OS では kill(-pgid, 0) で、いるかどうかだけを見て、いれば live とする。
@@ -406,7 +448,7 @@ export function groupState(
   pgid: number,
   procRoot = "/proc",
   afterScan?: (count: number) => void,
-): "none" | "zombies" | "live" {
+): "none" | "zombies" | "live" | "unknown" {
   let seen: Set<string> | undefined;
   const sessions = new Map<string, number>();
   for (let count = 1; count <= MAX_GROUP_SCANS; count++) {
@@ -421,7 +463,9 @@ export function groupState(
     if (scan.live) return "live";
     // 1 つも見つからなければ、ゾンビもいないので読み直さない (一覧にない子は呼び出し側が kill で確かめる)
     if (scan.pids.size === 0) return "none";
-    if (!scan.vanished && seen?.size && [...scan.pids].every((pid) => seen?.has(pid))) return "zombies";
+    if (!scan.vanished && seen?.size && [...scan.pids].every((pid) => seen?.has(pid))) {
+      return hidesProcesses(procRoot) ? "unknown" : "zombies";
+    }
     seen = scan.pids;
   }
   return "live";
@@ -645,6 +689,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let unstopped: string | undefined;
     let abandonTimer: NodeJS.Timeout | undefined;
     let abandonCheck: NodeJS.Immediate | undefined;
+    let timeoutCheck: NodeJS.Immediate | undefined;
+    let closeCheck: NodeJS.Immediate | undefined;
     // 先頭が終わってグループを止めたあとは、もうシグナルを送らない。
     // グループが空になると番号が再利用され、別のプロセスグループに届くおそれがある
     let groupStopped = false;
@@ -775,7 +821,13 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     };
     const remaining = opts.timeoutMs - (Date.now() - started);
     if (remaining <= 0 && !recordError) onTimeout();
-    const timer = setTimeout(onTimeout, Math.max(remaining, 1));
+    // イベントループが止まっていて期限を過ぎたときに、もう届いている終了を先に処理させる (打ち切りの abandonCheck と同じ)
+    const timer = setTimeout(
+      () => {
+        timeoutCheck = setImmediate(onTimeout);
+      },
+      Math.max(remaining, 1),
+    );
     const onAbort = () => {
       aborted = true;
       stop();
@@ -843,8 +895,36 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       appendTail(errDecoder.write(chunk));
     });
 
+    /** グループに誰も残っていないことを、まだ確かめている */
+    let confirming = false;
+    /**
+     * /proc に見えないプロセスがいるかもしれないとき、SIGKILL を送ったグループに誰もいなくなるのを待つ。
+     * kill(-pgid) は 1 つにでも送れれば成功するので、止めた子が回収されるまでは、送れないものがいても分からない。
+     * closeGraceMs のうちにいなくならなければ、残っているかもしれないものとして結果に入れる
+     */
+    const confirmGone = (pgid: number) => {
+      confirming = true;
+      let left = Math.ceil(closeGraceMs / GONE_POLL_MS);
+      const check = () => {
+        const gone = !groupExists(pgid);
+        if (!gone && left-- > 0) {
+          setTimeout(check, GONE_POLL_MS);
+          return;
+        }
+        if (!gone) {
+          const code = signalError(-pgid);
+          unstopped = code
+            ? strandedReason(pgid, code)
+            : `先頭のプロセスが終わったあと、同じプロセスグループ (${pgid}) に残ったものが、すべて止まったかを確かめられません (/proc が、ほかの利用者のプロセスを隠しています)`;
+        }
+        confirming = false;
+        done();
+      };
+      check();
+    };
+
     const done = () => {
-      if (settled || !exit) return;
+      if (settled || !exit || confirming) return;
       settled = true;
       resolve({
         exitCode: exit.exitCode,
@@ -886,6 +966,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       if (closeTimer) clearTimeout(closeTimer);
       if (abandonTimer) clearTimeout(abandonTimer);
       if (abandonCheck) clearImmediate(abandonCheck);
+      if (timeoutCheck) clearImmediate(timeoutCheck);
+      if (closeCheck) clearImmediate(closeCheck);
       opts.signal?.removeEventListener("abort", onAbort);
       const rest = outDecoder.end();
       appendTail(rest + errDecoder.end());
@@ -947,6 +1029,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       if (killTimer) clearTimeout(killTimer);
       if (abandonTimer) clearTimeout(abandonTimer);
       if (abandonCheck) clearImmediate(abandonCheck);
+      if (timeoutCheck) clearImmediate(timeoutCheck);
       // 先頭が後始末をせずに終わり、まだ動いている子が残っていたことを記録してから止める。
       // 回収待ちのゾンビだけなら、止める処理は残っていないので数えない
       let state = child.pid === undefined ? "none" : groupState(child.pid);
@@ -965,9 +1048,12 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       if (state === "live" && child.pid !== undefined && process.platform === "linux") {
         const denied = failed ?? deniedMember(child.pid);
         if (denied) {
-          unstopped = `先頭のプロセスが終わったあと、同じプロセスグループ (${child.pid}) に SIGKILL を送れない (${denied}) プロセスが残っていました`;
+          unstopped = strandedReason(child.pid, denied);
         }
         if (failed) strayKilled = false;
+      }
+      if (state !== "none" && !unstopped && child.pid !== undefined && hidesProcesses()) {
+        confirmGone(child.pid);
       }
       groupStopped = true;
       // 止めたグループは、2 回目の Ctrl-C などでまとめて止める対象から外す
@@ -976,13 +1062,15 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       // 待ち続けると実行の枠を返せないので、しばらく待って閉じなければ読むのをやめて返す
       // ログの書き込みが進んでいるかを見るため、待ち始めた時点で書けていた量を覚えておく
       let written = log.bytesWritten;
-      const cause = unstopped ? UNSTOPPED_CUT_REASON : OUTPUT_CUT_REASON;
       const giveUp = () => {
+        // 出力はもう最後まで読めている。閉じた知らせ (close) がこのあとに届く
+        if (streams.every((s) => s.readableEnded)) return;
+        const cause = unstopped ? UNSTOPPED_CUT_REASON : OUTPUT_CUT_REASON;
         if (draining) {
           // ログの書き込み待ちで読むのを止めているだけなら、読み終わるまで待ち直す
           if (log.bytesWritten !== written) {
             written = log.bytesWritten;
-            closeTimer = setTimeout(giveUp, closeGraceMs);
+            waitClose();
             return;
           }
           // 書き込みが closeGraceMs の間まったく進まない (ファイルシステムが止まったなど)。待ち続けると
@@ -1003,7 +1091,13 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         for (const s of streams) s.destroy();
         finish({ exitCode: code, signal });
       };
-      closeTimer = setTimeout(giveUp, closeGraceMs);
+      // 期限を過ぎていても、もう届いている出力と、閉じた知らせを先に処理させる
+      const waitClose = () => {
+        closeTimer = setTimeout(() => {
+          closeCheck = setImmediate(giveUp);
+        }, closeGraceMs);
+      };
+      waitClose();
     });
     child.on("close", (code, signal) => finish({ exitCode: code, signal }));
   });

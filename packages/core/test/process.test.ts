@@ -1,6 +1,6 @@
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import {
+import fs, {
   closeSync,
   constants,
   existsSync,
@@ -13,11 +13,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
   appendLog,
+  descriptorUse,
   groupState,
   killAllProcesses,
   type LogIssue,
@@ -233,6 +235,22 @@ describe("runProcess", () => {
         if (count === 10) rmSync(path.join(root, "20"), { recursive: true });
       };
       expect(groupState(4242, root, settle)).toBe("zombies");
+    });
+
+    test("/proc がほかの利用者のプロセスを隠す設定なら、見えるのがゾンビだけでも、ほかにいないとは言わない", () => {
+      const mounted = (options: string) => {
+        mkdirSync(path.join(root, "self"), { recursive: true });
+        writeFileSync(
+          path.join(root, "self", "mountinfo"),
+          `1 0 8:1 / / rw - ext4 /dev/x rw,hidepid=2\n2 1 0:5 / /proc rw shared:5 - proc proc ${options}\n`,
+        );
+        return groupState(4242, root);
+      };
+      expect(mounted("rw,hidepid=2")).toBe("unknown");
+      expect(mounted("rw,hidepid=invisible")).toBe("unknown");
+      expect(mounted("rw,gid=10,hidepid=1")).toBe("unknown");
+      expect(mounted("rw,hidepid=0")).toBe("zombies");
+      expect(mounted("rw")).toBe("zombies");
     });
 
     test("落ち着く前に、消えたものの作った子が見つかれば、動いているとする", () => {
@@ -1246,6 +1264,111 @@ describe("シグナルを送れないプロセス", () => {
     },
   );
 
+  describe.skipIf(process.platform !== "linux")(
+    "/proc がほかの利用者のプロセスを隠す設定 (hidepid) のとき",
+    () => {
+      /** probe は、SIGKILL のあとの kill(-pgid, 0) の n 回目に返すエラー。undefined なら成功 (まだ誰かいる) */
+      const run = async (closeGraceMs: number, probe: (n: number) => string | undefined) => {
+        let pgid = 0;
+        let count = 0;
+        let killed = false;
+        const kill = process.kill.bind(process);
+        const stub = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+          if (target !== -pgid || signal !== 0 || !killed) {
+            killed ||= target === -pgid && signal === "SIGKILL";
+            return kill(target, signal);
+          }
+          const code = probe(++count);
+          if (code) throw Object.assign(new Error(code), { code });
+          return true;
+        });
+        const real = fs.readFileSync;
+        const read = vi
+          .spyOn(fs, "readFileSync")
+          .mockImplementation(((...args: Parameters<typeof real>) =>
+            args[0] === "/proc/self/mountinfo"
+              ? "2 1 0:5 / /proc rw - proc proc rw,hidepid=2\n"
+              : real(...args)) as typeof real);
+        syncBuiltinESMExports();
+        try {
+          return await runProcess(
+            sh("sleep 30 > /dev/null 2>&1 & echo done"),
+            opts({
+              closeGraceMs,
+              onSpawn: (p) => {
+                pgid = p;
+              },
+            }),
+          );
+        } finally {
+          read.mockRestore();
+          syncBuiltinESMExports();
+          stub.mockRestore();
+          cleanUp(kill, pgid);
+        }
+      };
+
+      test("見えるものを止められても、グループにシグナルを送れないものが残っていれば、止めたことにしない", async () => {
+        // 止めた子が回収されると、残るのは送れないものだけになり、確認は EPERM になる
+        const res = await run(300, (n) => (n > 3 ? "EPERM" : undefined));
+        expect(res).toMatchObject({ exitCode: 0, tail: "done\n", strayKilled: true });
+        expect(res.unstopped).toContain("SIGKILL を送れない (EPERM) プロセスが残っていました");
+      });
+
+      test("回収されないままなら、隠れて残ったものがいるかもしれないので、止めたことにしない", async () => {
+        const res = await run(300, () => undefined);
+        expect(res.unstopped).toContain("すべて止まったかを確かめられません");
+      });
+
+      test("グループに誰もいなくなったと分かれば、止められたものとして返す", async () => {
+        const res = await run(60_000, (n) => (n > 3 ? "ESRCH" : undefined));
+        expect(res).toMatchObject({ exitCode: 0, tail: "done\n", strayKilled: true });
+        expect(res.unstopped).toBeUndefined();
+      });
+    },
+  );
+
+  describe.skipIf(process.platform !== "linux")("イベントループが止まっていて期限を過ぎたとき", () => {
+    /** 止めている間に終わるはずのもの (pid) が終わり、ms も過ぎるまで、イベントループを止める */
+    const block = (pid: number, ms: number) => {
+      const started = Date.now();
+      const cell = new Int32Array(new SharedArrayBuffer(4));
+      while (Date.now() - started < ms || (isAlive(pid) && Date.now() - started < 20_000)) {
+        Atomics.wait(cell, 0, 0, 10);
+      }
+      expect(isAlive(pid)).toBe(false);
+    };
+
+    test("もう終わっていたプロセスを、時間切れにしない", async () => {
+      let pid = 0;
+      const res = await runProcess(
+        sh(`echo '{}'; exit 3`),
+        opts({
+          timeoutMs: 3_000,
+          onSpawn: (p) => {
+            pid = p;
+          },
+          onEvent: () => block(pid, 3_100),
+        }),
+      );
+      expect(res).toMatchObject({ exitCode: 3, timedOut: false });
+    });
+
+    test.skipIf(!hasSetsid)("もう閉じていた出力を、読むのをやめたことにしない", async () => {
+      // 先頭が終わったあと、別のセッションに移った子が 2 行を書いて終わる
+      const child = `while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; echo "{\\"pid\\":$$}"; echo last`;
+      const pidFile = path.join(dir, "moved");
+      const res = await runProcess(
+        sh(
+          `setsid sh -c 'echo > ${pidFile}; ${child}' sh $$ & while [ ! -e ${pidFile} ]; do sleep 0.02; done`,
+        ),
+        opts({ closeGraceMs: 3_000, onEvent: (e) => block((e as { pid: number }).pid, 3_100) }),
+      );
+      expect(res.outputCut).toBeUndefined();
+      expect(res.tail).toContain("last");
+    });
+  });
+
   // 本物の EPERM。CAP_KILL を外した root から、別のユーザーのプロセスを起動する (root でないと用意できない)
   const canDropKill =
     process.platform === "linux" &&
@@ -1300,6 +1423,22 @@ console.log(JSON.stringify(res));
       }
     },
   );
+});
+
+test("descriptorUse は、開いている記述子の数と上限を返す", () => {
+  const root = path.join(dir, "proc");
+  const limits = (soft: string) => {
+    mkdirSync(path.join(root, "10", "fd"), { recursive: true });
+    for (const fd of ["0", "1", "2"]) writeFileSync(path.join(root, "10", "fd", fd), "");
+    writeFileSync(
+      path.join(root, "10", "limits"),
+      `Limit                     Soft Limit           Hard Limit           Units     \nMax open files            ${soft.padEnd(20)} 4096                 files     \n`,
+    );
+    return descriptorUse(10, root);
+  };
+  expect(limits("64")).toEqual({ open: 3, limit: 64 });
+  expect(limits("unlimited")).toBeUndefined();
+  expect(descriptorUse(11, root)).toBeUndefined();
 });
 
 describe("processesUsingDir", () => {

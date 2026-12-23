@@ -235,6 +235,7 @@ daemon を起動しました: http://127.0.0.1:41873（pid 12345）
 - `start` は、daemon が応答するのを確かめてから終わります。15 秒たっても応答しなければ、起動したプロセスを止めてエラーにします。原因は `.kantoku/daemon.log` を見てください
 - API を呼ぶには、`.kantoku/daemon.json` のトークンを `Authorization: Bearer <token>` で渡します
 - `kantoku daemon status` は、動いていて応答すれば終了コード 0、そうでなければ 1 で終わります。daemon が落ちて `daemon.json` だけが残っているときは、止まっているものとして扱い、ファイルを片付けます
+- ファイル記述子の上限（`ulimit -n`、systemd なら `LimitNOFILE`）が、同時に動かすエージェントの数に対して低すぎると（目安は 64 + 16 × `--max-agents`）、daemon は起動のときに警告します（`.kantoku/daemon.log`）。足りなくなると、タスクがエラーになるほか、プロセスの起動に失敗するたびに Node が記述子を少しずつ失うので、応答はしていても新しい実行を受けられなくなることがあります。`daemon status` は、daemon が記述子をほとんど使い切っていれば、そのことも表示します。実行が終わっても減らなければ、`daemon stop` と `daemon start` で起動し直してください（Linux だけ）
 - 1 つのリポジトリで動く daemon は 1 つだけです。daemon は、起動の始めから止まり終えるまで `.kantoku/daemon.lock` をロックし続け、ほかの daemon はその間は起動しません（同時に起動しても、動くのは 1 つです）。ロックは、daemon が `kill -9` や電源断で終わっても OS が外すので、手で片付ける必要はありません。`daemon.lock` は、止まっているときに残っていても害はないので、ふだんは消さないでください（daemon が動いている間に消すと、2 つ目が起動できてしまいます）
   - `daemon.lock` が壊れているか、ほかの利用者のもので開けないとき（`daemon.lock をロックできません`）は、消してかまいません（次の起動が作り直します）。消す前に、`sudo fuser .kantoku/daemon.lock` などで、開いているプロセスがないことを確かめてください（ほかの利用者のプロセスは、root でないと見えません）
   - `daemon.lock` の所有者（root が作るとき）とグループは `.kantoku/` に合わせ、グループなどに書き込みを許しているディレクトリなら、このファイルにも許します。`sudo` で 1 度使っても、このファイルのせいで持ち主が起動できなくなることはありません。ただし、合わせるのは Linux の `/proc` が使える環境だけです。macOS などで `sudo` のあとに起動できなくなったら、上のとおり確かめてから消してください
@@ -262,6 +263,7 @@ daemon を起動しました: http://127.0.0.1:41873（pid 12345）
 - `kantoku daemon status --json` の出力は次のどれかです（トークンは含みません）
   - 動いていて応答する: `{ "running": true, "responding": true, "pid", "url", "host", "port", "startedAt", "version", "activeRuns": [...] }`
   - 動いていて応答するが、実行の一覧（`/api/runs`）を取得できなかった: 同じ形で `"activeRuns": []`、`"runsUnavailable": true`。終了コードは 0（`/api/health` で daemon であることは確かめられているため）。PID 1 の daemon でも同じです
+  - 動いていて、ファイル記述子をほとんど使い切っている: 動いているときの形に `"lowDescriptors": { "open": <開いている数>, "limit": <上限> }` が付く。終了コードは変わらない
   - 動いていて応答するが、CLI からは止められない（PID 1 の daemon、または pid のプロセスがこの CLI から見えるものではない daemon）: 動いていて応答する形に `"stoppable": false` が付く。終了コードは 0
   - プロセスはあるが応答しない（ネットワークの名前空間が違う、または待ち受けているアドレスがこのマシンにないので、接続しないときを含む）: 同じ形で `"responding": false`、`"activeRuns": []`
   - 動いていない: `{ "running": false }`

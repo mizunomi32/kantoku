@@ -6,7 +6,14 @@ import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { ensureExcluded, kantokuDir, type RunSummary, Store } from "@kantoku/core";
+import {
+  type DescriptorUse,
+  descriptorUse,
+  ensureExcluded,
+  kantokuDir,
+  type RunSummary,
+  Store,
+} from "@kantoku/core";
 import {
   clearDaemonFile,
   DaemonAlreadyRunningError,
@@ -70,6 +77,8 @@ export interface DaemonHooks {
   self?: () => ProcessIdentity;
   /** /proc/<pid>/stat の中身。そのプロセスがない、または /proc を読めなければ undefined（既定: ファイルを読む） */
   procStat?: (pid: number) => string | undefined;
+  /** プロセスが開いているファイル記述子の数と上限。分からなければ undefined（既定: /proc から読む） */
+  descriptors?: (pid: number) => DescriptorUse | undefined;
   /** バックグラウンドのプロセスを起動した直後に呼ぶ */
   onSpawn?: (pid: number) => void;
 }
@@ -123,6 +132,8 @@ export type DaemonStatus =
       activeRuns: RunSummary[];
       /** /api/health は応答したが、実行の一覧 (/api/runs) を取得できなかった */
       runsUnavailable?: true;
+      /** ファイル記述子をほとんど使い切っているときだけ、開いている数と上限 */
+      lowDescriptors?: DescriptorUse;
       /**
        * この CLI からは止められない。/api/health は応答したが、pid のプロセスは CLI から見えるものではない
        * (pid が 1、または開始時刻が違う・プロセスがない。別の pid の名前空間で動いている)
@@ -1446,6 +1457,13 @@ interface Inspected {
   aborted?: boolean;
 }
 
+/** 残りがこれより少なければ、ファイル記述子をほとんど使い切っているとみなす (プロセスを 1 つ起動するのに 7 つほど使う) */
+const FEW_DESCRIPTORS = 16;
+
+const descriptorNote = (use: DescriptorUse) =>
+  `警告: daemon がファイル記述子をほとんど使い切っています（上限 ${use.limit} のうち ${use.open}）。タスクがエラーになったり、新しい実行を受けられなかったりします\n` +
+  "  実行が終わっても減らなければ、kantoku daemon stop と start で起動し直してください（起動し直すまで戻らない分があります）。上限は ulimit -n で上げられます\n";
+
 /** ログの場所の案内。--foreground の daemon は書かないので、ファイルがあるときだけ */
 async function logHint(repo: string): Promise<string> {
   const file = daemonLogPath(repo);
@@ -1493,6 +1511,12 @@ async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
       text: unsureNote(found),
     };
   }
+  /** 使い切っていれば、その数。応答していても、実行を受けられなくなっていることがある */
+  const few = () => {
+    if (found.kind !== "alive") return undefined;
+    const use = (io.daemon?.descriptors ?? descriptorUse)(info.pid);
+    return use && use.limit - use.open < FEW_DESCRIPTORS ? use : undefined;
+  };
   const base = {
     running: true as const,
     pid: info.pid,
@@ -1505,18 +1529,25 @@ async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
   const url = found.kind === "unseen" ? found.url : await healthy(target, io);
   if (io.signal?.aborted) return { status: { running: false }, aborted: true };
   if (!url) {
+    // 開始時刻を確かめていなければ、別のプロセスの数かもしれない
+    const use = found.kind === "alive" && found.confirmed ? few() : undefined;
     return {
-      status: { ...base, responding: false, activeRuns: [] },
-      text: (found.kind === "alive" ? silentNote(info, target, found.confirmed) : "") + (await logHint(repo)),
+      status: { ...base, responding: false, activeRuns: [], ...(use ? { lowDescriptors: use } : {}) },
+      text:
+        (found.kind === "alive" ? silentNote(info, target, found.confirmed) : "") +
+        (use ? descriptorNote(use) : "") +
+        (await logHint(repo)),
     };
   }
+  const use = few();
   const verified = {
     ...base,
     url,
     responding: true as const,
     ...(found.kind === "unseen" ? { stoppable: false as const } : {}),
+    ...(use ? { lowDescriptors: use } : {}),
   };
-  const note = found.kind === "unseen" ? unseenNote(info, url) : undefined;
+  const note = found.kind === "unseen" ? unseenNote(info, url) : use ? descriptorNote(use) : undefined;
   try {
     // 一覧は新しい順。実行中のものは新しい側にあるので、API の上限まで取れば足りる
     const body = (await (io.daemon?.get ?? daemonGet)(`${url}/api/runs?limit=200`, readTokenOf(info), {
