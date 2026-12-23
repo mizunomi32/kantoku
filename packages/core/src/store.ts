@@ -302,11 +302,20 @@ export class Store {
     this.file = file;
     if (file !== ":memory:") mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
-    // 実行中に別のプロセス (kantoku status など) から読めるようにする
-    // busy_timeout を先に設定する。journal_mode の切り替えも、ほかの接続が閉じる際のチェックポイントと競合しうるため
-    this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON;`);
-    this.enableWal();
-    this.migrate();
+    try {
+      this.db.exec("PRAGMA foreign_keys = ON");
+      // 実行中に別のプロセス (kantoku status など) から読めるようにする
+      this.enableWal();
+      this.migrate();
+    } catch (e) {
+      // 呼び出し側は Store を受け取れず、閉じられない。開いたままにすると、ファイルとロックが残る
+      try {
+        this.db.close();
+      } catch {
+        // 閉じられなくても、開けなかった元のエラーを投げる
+      }
+      throw e;
+    }
   }
 
   /** リポジトリの .kantoku/kantoku.db を開く */
@@ -319,23 +328,27 @@ export class Store {
   }
 
   /**
-   * WAL モードに切り替える。まだ WAL でない DB (新しい DB など) では、読み取りのロックを持ったまま
-   * 書き込みのロックを取りに行く。このとき別の接続が書き込みのロックを持っていると、SQLite は
+   * WAL モードに切り替え、そのあとの操作のために busy_timeout を設定する。
+   * まだ WAL でない DB (新しい DB など) では、読み取りのロックを持ったまま書き込みのロックを取りに行く。このとき別の接続が書き込みのロックを持っていると、SQLite は
    * busy_timeout を使わず、すぐに SQLITE_BUSY を返す。失敗した時点で読み取りのロックは外れるので、
-   * 少し待ってやり直す
+   * 少し待ってやり直す。
+   * ほかの種類のロック (EXCLUSIVE など) では busy_timeout いっぱいまで待つので、期限の直前に始めた試みが
+   * 期限を大きく過ぎないよう、切り替えの間は busy_timeout を 0 にして、待つのはこのループだけにする
    */
   private enableWal(): void {
+    this.db.exec("PRAGMA busy_timeout = 0");
     const deadline = performance.now() + BUSY_TIMEOUT_MS;
     for (;;) {
       try {
         this.db.exec("PRAGMA journal_mode = WAL");
-        return;
+        break;
       } catch (e) {
         if (!isBusy(e) || performance.now() >= deadline) throw e;
       }
       // コンストラクターの中なので、同期で待つ
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, WAL_RETRY_INTERVAL_MS);
     }
+    this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   }
 
   private version(): number {
@@ -362,7 +375,11 @@ export class Store {
     } catch (e) {
       // ディスクの不足 (SQLITE_FULL) などでは、SQLite が先に自分でロールバックしている。
       // そこで ROLLBACK すると失敗し、元のエラーが隠れてしまう
-      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      try {
+        if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      } catch {
+        // ROLLBACK そのものの失敗でも、元のエラーを隠さない
+      }
       throw e;
     }
   }
