@@ -12,6 +12,8 @@ export interface RunControl {
   submit(config: RunConfig, opts: { taskFile: string }): Promise<{ runId: string }>;
   /** 実行を止める。この daemon が動かしていなければ false */
   cancel(runId: string): boolean;
+  /** この daemon が、その実行をいま動かしているか。動かしている実行のイベントだけが EventFeed に流れる */
+  manages(runId: string): boolean;
 }
 
 /** 連番を振ったイベント。seq は SSE の id に使う */

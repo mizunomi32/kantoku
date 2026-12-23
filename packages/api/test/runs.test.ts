@@ -44,6 +44,7 @@ beforeEach(() => {
       return { runId: "run-new" };
     },
     cancel: (runId) => active.delete(runId),
+    manages: (runId) => active.has(runId),
   };
 });
 afterEach(() => store.close());
@@ -217,6 +218,7 @@ describe("GET /api/events", () => {
 
   test("runId を指定すると、その実行のイベントだけを流す", async () => {
     addRun("run-1");
+    active.add("run-1");
     const { sse } = await open("?runId=run-1");
     await sse.nextEvent();
     hub.publish(event("run-2"));
@@ -229,6 +231,23 @@ describe("GET /api/events", () => {
     const res = await app().request("/api/events", { method: "HEAD", headers: auth });
     expect(res.status).toBe(405);
     expect(hub.subscriberCount).toBe(0);
+  });
+
+  test("この daemon が動かしていない実行中の実行は 409 run_not_managed (イベントが届かないので)", async () => {
+    // 別のプロセス (kantoku run など) が動かしている実行。完了のイベントはこの daemon に届かない
+    addRun("run-1");
+    const res = await app().request("/api/events?runId=run-1", { headers: auth });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: { code: "run_not_managed" } });
+    expect(hub.subscriberCount).toBe(0);
+  });
+
+  test("終わっている実行は、動かしていなくても購読できる (終わった直後の接続や、再開のため)", async () => {
+    addRun("run-1", "completed");
+    const { res, sse } = await open("?runId=run-1");
+    expect(res.status).toBe(200);
+    expect((await sse.nextEvent())?.event).toBe("ready");
+    await sse.cancel();
   });
 
   test("runId の形式が正しくなければ 400、なければ 404", async () => {
@@ -287,6 +306,7 @@ describe("GET /api/events", () => {
 
   test("続きを runId で絞っても、連番は進める", async () => {
     addRun("run-1");
+    active.add("run-1");
     hub.publish(event("run-1", 1));
     hub.publish(event("run-2", 2));
     hub.publish(event("run-1", 3));
