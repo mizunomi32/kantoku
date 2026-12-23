@@ -199,6 +199,51 @@ describe("runProcess", () => {
     expect(groupState(4242, root)).toBe("live");
   });
 
+  describe("groupState は、プロセスの出入りが続くマシンでも、消えたものがメンバーではないと分かれば読み直さない", () => {
+    let root: string;
+    const proc = (pid: number, stat: string) => {
+      mkdirSync(path.join(root, String(pid)), { recursive: true });
+      writeFileSync(path.join(root, String(pid), "stat"), stat);
+    };
+    /** 一覧には載るが、読めないようにする */
+    const vanish = (pid: number) => rmSync(path.join(root, String(pid), "stat"), { force: true });
+    beforeEach(() => {
+      root = path.join(dir, "proc");
+      proc(10, "10 (sh) Z 1 4242 4242 0 -1");
+    });
+
+    test("別のセッションにいるのを読めていたものは、消えても数えない", () => {
+      proc(20, "20 (cc) R 1 5000 5000 0 -1");
+      expect(groupState(4242, root, () => vanish(20))).toBe("zombies");
+    });
+
+    test("同じセッションにいたものは、あとからグループに入れるので数える", () => {
+      proc(20, "20 (cc) R 1 4300 4242 0 -1");
+      expect(groupState(4242, root, () => vanish(20))).toBe("live");
+    });
+
+    test("読む間に回収され、グループが分からなくなったもの (-1) は、消えたものとして数える", () => {
+      proc(20, "20 (cc) X 0 -1 -1 0 -1");
+      expect(groupState(4242, root)).toBe("live");
+    });
+
+    test("一度も読めずに消えるものが何回か続いても、落ち着くまで読み直す", () => {
+      mkdirSync(path.join(root, "20"));
+      const settle = (count: number) => {
+        if (count === 10) rmSync(path.join(root, "20"), { recursive: true });
+      };
+      expect(groupState(4242, root, settle)).toBe("zombies");
+    });
+
+    test("落ち着く前に、消えたものの作った子が見つかれば、動いているとする", () => {
+      mkdirSync(path.join(root, "20"));
+      const settle = (count: number) => {
+        if (count === 10) proc(21, "21 (sleep) S 1 4242 4242 0 -1");
+      };
+      expect(groupState(4242, root, settle)).toBe("live");
+    });
+  });
+
   test("groupState は、/proc を読めず kill が EPERM で拒まれたとき、誰かいるものとして扱う", () => {
     const missing = path.join(dir, "no-proc");
     const kill = vi.spyOn(process, "kill");

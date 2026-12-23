@@ -282,20 +282,30 @@ function failureCode(err: unknown): string | undefined {
   return code === "ESRCH" ? undefined : (code ?? "理由は不明");
 }
 
-/** /proc/<pid>/stat から読んだ、プロセスの状態とグループ。読めなければ undefined */
-function readStat(procRoot: string, pid: string): { state: string | undefined; pgid: number } | undefined {
+/** /proc/<pid>/stat から読んだ、プロセスの状態とグループとセッション */
+interface ProcStat {
+  state: string | undefined;
+  pgid: number;
+  session: number;
+}
+
+/** /proc/<pid>/stat を読む。読めないか、もう消えていれば undefined */
+function readStat(procRoot: string, pid: string): ProcStat | undefined {
   let stat: string;
   try {
     stat = readFileSync(`${procRoot}/${pid}/stat`, "utf8");
   } catch {
     return undefined;
   }
-  // 「pid (コマンド名) 状態 親pid グループ ...」。コマンド名には空白や ) が入りうるので、最後の ) の後ろを読む
+  // 「pid (コマンド名) 状態 親pid グループ セッション ...」。コマンド名には空白や ) が入りうるので、最後の ) の後ろを読む
   const fields = stat
     .slice(stat.lastIndexOf(")") + 1)
     .trim()
     .split(/\s+/);
-  return { state: fields[0], pgid: Number(fields[2]) };
+  const [pgid, session] = [Number(fields[2]), Number(fields[3])];
+  // 開いてから読むまでに回収されると、カーネルはどちらも -1 と書く。どのグループにいたかは、もう分からない
+  if (!(pgid >= 0 && session >= 0)) return undefined;
+  return { state: fields[0], pgid, session };
 }
 
 /** 終わって回収を待っている状態か */
@@ -325,32 +335,52 @@ function deniedMember(pgid: number): string | undefined {
 
 /**
  * /proc を 1 回読んだ結果。グループのメンバーの pid、動いているものがあったか、
- * 一覧に載っていたのに読む前に消えたプロセスがあったか
+ * 一覧に載っていたのに読む前に消えた、メンバーだったかもしれないプロセスがあったか。
+ * sessions は、これまでに読んだプロセスのセッションで、読んだものを足す
  */
 function scanGroup(
   pgid: number,
   entries: string[],
   procRoot: string,
+  sessions: Map<string, number>,
 ): { live: boolean; pids: Set<string>; vanished: boolean } {
   const pids = new Set<string>();
-  let vanished = false;
-  for (const name of entries) {
-    if (!/^\d+$/.test(name)) continue;
+  const vanished: string[] = [];
+  let session: number | undefined;
+  const numbers = entries.filter((name) => /^\d+$/.test(name));
+  // まだ読んでいないものから読む。始まってすぐ終わるプロセスを、消える前に読めるように
+  for (const name of [
+    ...numbers.filter((n) => !sessions.has(n)),
+    ...numbers.filter((n) => sessions.has(n)),
+  ]) {
     const stat = readStat(procRoot, name);
     if (!stat) {
-      // 読む間に終わったプロセス。グループのメンバーで、消える前に子を作っていたかもしれない
-      vanished = true;
+      vanished.push(name);
       continue;
     }
+    sessions.set(name, stat.session);
     if (stat.pgid !== pgid) continue;
-    if (!isDead(stat.state)) return { live: true, pids, vanished };
+    if (!isDead(stat.state)) return { live: true, pids, vanished: false };
     pids.add(name);
+    session = stat.session;
   }
-  return { live: false, pids, vanished };
+  return {
+    live: false,
+    pids,
+    // 前に、グループとは別のセッションにいるのを読めたものは、メンバーではない。グループは 1 つのセッションの中にあり、
+    // 一度出たセッションには (子も) 戻れない。同じセッションにいたものは、そのあとでグループに入ったかもしれないので数える
+    vanished: vanished.some((name) => {
+      const known = sessions.get(name);
+      return known === undefined || known === session;
+    }),
+  };
 }
 
-/** ゾンビだけに見えたとき、/proc を読み直す回数の上限。超えたら動いている子がいるものとして扱う */
-const MAX_GROUP_SCANS = 5;
+/**
+ * ゾンビだけに見えたとき、/proc を読み直す回数の上限。超えたら動いている子がいるものとして扱う。
+ * プロセスの出入りの多いマシンでは、読む前に消えるプロセスが何回も続くので、余裕を持たせる (静かなら 2 回で終わる)
+ */
+const MAX_GROUP_SCANS = 30;
 
 /**
  * プロセスグループに残っているプロセスの様子。
@@ -365,11 +395,11 @@ const MAX_GROUP_SCANS = 5;
  * そのメンバーはゾンビに見え、新しい子は一覧に載らない。そこでゾンビだけに見えたら読み直し、
  * 前回になかったメンバーが現れたら、その間に動いていたものがいたので、もう一度読み直す。
  * 読む間に消えたプロセスがあった回も、消える前に子を作ったメンバーだったかもしれないので、もう一度読み直す
- * (グループが分からないので、ほかのプロセスでも読み直す)。
+ * (別のセッションにいるのを前に読めていれば、メンバーではないので数えない)。
  * 新しいメンバーも消えたプロセスもなくゾンビだけなら、最後に読み始めた時点で動いているものはいない。
- * その回に載ったプロセスはどれも読めて、メンバーはどれも前の回でゾンビとして読んだもので、
+ * その回に載ったプロセスは、別のセッションのもののほかはどれも読めて、メンバーはどれも前の回でゾンビとして読んだもので、
  * ゾンビは子を作れず、グループの新しいメンバーはメンバーからしか生まれないため。
- * 残る例外は、前の回のあとに pid が再利用され、同じ番号の別のプロセスが同じグループに入る場合だけ。
+ * 残る例外は、読んだあとに pid が再利用され、同じ番号の別のプロセスが同じグループに入る場合だけ。
  * afterScan はテスト用で、読み終えるたびに呼ばれる
  */
 export function groupState(
@@ -378,6 +408,7 @@ export function groupState(
   afterScan?: (count: number) => void,
 ): "none" | "zombies" | "live" {
   let seen: Set<string> | undefined;
+  const sessions = new Map<string, number>();
   for (let count = 1; count <= MAX_GROUP_SCANS; count++) {
     let entries: string[];
     try {
@@ -385,7 +416,7 @@ export function groupState(
     } catch {
       return groupExists(pgid) ? "live" : "none";
     }
-    const scan = scanGroup(pgid, entries, procRoot);
+    const scan = scanGroup(pgid, entries, procRoot, sessions);
     afterScan?.(count);
     if (scan.live) return "live";
     // 1 つも見つからなければ、ゾンビもいないので読み直さない (一覧にない子は呼び出し側が kill で確かめる)
