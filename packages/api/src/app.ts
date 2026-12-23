@@ -35,7 +35,7 @@ import {
   submissionDigest,
   submitRejection,
 } from "./runs.ts";
-import { type StreamLimits, StreamSlots } from "./streams.ts";
+import { type StreamLimits, StreamSlots, watchConnection } from "./streams.ts";
 
 /** 実行の記録のうち、API が読むもの。daemon は core の Store をそのまま渡す */
 export interface RunReader {
@@ -65,7 +65,7 @@ export interface ApiDeps {
   logPollMs?: number;
   /** SSE (イベントとログの追従) で、接続を保つコメント行を送る間隔 (ミリ秒)。既定は 15 秒 */
   keepAliveMs?: number;
-  /** SSE の同時接続数の上限。超えた要求は 429 too_many_streams にする */
+  /** SSE の接続の上限 (全体とトークンの種類ごとの数、受け取らない相手を待つ時間)。数を超えた要求は 429 too_many_streams にする */
   streamLimits?: StreamLimits;
 }
 
@@ -153,8 +153,9 @@ export function createApp(deps: ApiDeps) {
 
   /**
    * SSE を始める。SSE のルートは、上限から漏れないよう、必ずこれを使う。
-   * 数えた分は、最後まで送った・エラーになった (run が終わる) ときと、相手が切った (onAbort) ときの、早い方で返す。
-   * onAbort でも返すのは、run が読み出しなどで止まっていても、切れた接続の分を残さないため
+   * 数えた分を返すのは、応答を渡し終えたか、接続が切れたとき。run が終わっても、相手が受け取らなければ
+   * 送りきれない分とソケットが残るので、まだ返さない。run が読み出しなどで止まっていても、接続が切れれば返す。
+   * 接続を見られないとき (app.request など) だけは、run が終わったときに返す
    */
   const sse = (c: Context<AppEnv>, run: (stream: SSEStreamingApi) => Promise<void>) => {
     const release = slots.acquire(c.get("scope"));
@@ -169,8 +170,14 @@ export function createApp(deps: ApiDeps) {
     }
     return streamSSE(c, async (stream) => {
       stream.onAbort(release);
+      const running = run(stream);
+      // run が onAbort を登録したあとに見始める (もう切れていれば、すぐ中断するため)
+      const watched = watchConnection(c.env, slots.stallMs, () => {
+        if (!stream.closed) stream.abort();
+        release();
+      });
       try {
-        await run(stream);
+        await running;
       } catch (e) {
         try {
           logError(e);
@@ -178,7 +185,7 @@ export function createApp(deps: ApiDeps) {
           // 記録に失敗しても、接続は閉じる
         }
       } finally {
-        release();
+        if (!watched) release();
       }
     });
   };

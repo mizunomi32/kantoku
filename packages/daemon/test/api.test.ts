@@ -1,4 +1,6 @@
-import { connect } from "node:net";
+import { writeFile } from "node:fs/promises";
+import { connect, type Socket } from "node:net";
+import { attemptLogPath } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { sseReader } from "../../api/test/helpers.ts";
 import { type Daemon, startDaemon } from "../src/daemon.ts";
@@ -277,6 +279,146 @@ describe("daemon の API", () => {
       await res.body?.cancel();
       await vi.waitFor(() => expect(daemon.hub.subscriberCount).toBe(0), WAIT);
     }
+  });
+
+  /** 上限を付けて daemon を起動し直す */
+  async function limited(streamLimits: { total: number; read: number; stallMs?: number }) {
+    await daemon.stop();
+    daemon = await startDaemon({ repo, log: () => {}, streamLimits });
+    const { port, readToken } = daemon.info;
+    const status = async () => {
+      const res = await fetch(`${daemon.url}/api/events`, {
+        headers: { Authorization: `Bearer ${readToken}` },
+      });
+      await res.body?.cancel();
+      return res.status;
+    };
+    return {
+      status,
+      freed: () => vi.waitFor(async () => expect(await status()).toBe(200), { timeout: 10_000 }),
+      request: (route: string) =>
+        `GET ${route} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${readToken}\r\n\r\n`,
+      open: async () => {
+        const socket = connect(port, "127.0.0.1");
+        socket.on("error", () => {});
+        sockets.push(socket);
+        await new Promise<void>((resolve) => socket.once("connect", () => resolve()));
+        return socket;
+      },
+    };
+  }
+  const sockets: Socket[] = [];
+  afterEach(() => {
+    for (const socket of sockets.splice(0)) socket.destroy();
+  });
+
+  /** 終わった試行のログを text にして、その追従のパスを返す。追従は、1 回で全部を渡して終わる */
+  async function finishedLog(text: string): Promise<string> {
+    const { runId } = (await (await submit({ config: yaml("true") })).json()) as { runId: string };
+    await vi.waitFor(() => expect(daemon.store.getRun(runId)?.status).toBe("completed"), {
+      timeout: 10_000,
+    });
+    await writeFile(attemptLogPath(repo, runId, "a", 1, "agent"), text);
+    return `/api/runs/${runId}/tasks/a/attempts/1/log?follow=1`;
+  }
+  /** JSON では 6 倍 (\\u0001) の約 6 MB になり、読まない相手との間のバッファーには収まらない */
+  const LARGE = "\u0001".repeat(1024 * 1024);
+
+  /** 応答の始まりだけを受け取って、読むのをやめる */
+  async function stall(socket: Socket, request: string) {
+    const first = new Promise<string>((resolve) => {
+      socket.once("data", (data) => {
+        socket.pause();
+        resolve(String(data));
+      });
+    });
+    socket.write(request);
+    expect(await first).toContain(" 200 ");
+  }
+
+  test("全部を渡し終えた追従でも、相手が受け取るまでは数えたままにし、受け取れば戻す", async () => {
+    const route = await finishedLog(LARGE);
+    const { open, request, status, freed } = await limited({ total: 2, read: 1 });
+    const socket = await open();
+    await stall(socket, request(route));
+    // 渡し終えたら戻してしまう実装なら、この間に 200 になる
+    const until = performance.now() + 1000;
+    while (performance.now() < until) {
+      expect(await status()).toBe(429);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    socket.resume();
+    await freed();
+    expect(socket.destroyed).toBe(false);
+  });
+
+  test("まったく受け取らない相手は、決めた時間で切って、数えた分を戻す", async () => {
+    const route = await finishedLog(LARGE);
+    const { open, request, freed } = await limited({ total: 2, read: 1, stallMs: 100 });
+    const socket = await open();
+    await stall(socket, request(route));
+    await freed();
+    // 切られているので、残りを読んでも、応答の終わりまでは届かない
+    let rest = "";
+    socket.on("data", (data) => {
+      rest = (rest + data).slice(-100);
+    });
+    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    socket.resume();
+    await closed;
+    expect(rest).not.toContain("event: end");
+  });
+
+  test("送るものがなくて静かなだけの接続は、その時間が過ぎても切らない", async () => {
+    await limited({ total: 2, read: 1, stallMs: 20 });
+    auth = { Authorization: `Bearer ${daemon.info.token}` };
+    const sse = await events();
+    expect(await sse.nextEvent()).toMatchObject({ event: "ready" });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    daemon.hub.publish({ type: "task.verifying", runId: "r", at: "x", taskId: "a", attempt: 1 });
+    expect(await sse.nextEvent()).toMatchObject({ event: "task.verifying" });
+    await sse.cancel();
+  });
+
+  test("1 つの接続でまとめて頼んだ (パイプライン) 分も、接続が切れれば、待っていたものを含めて戻す", async () => {
+    const { open, request, status } = await limited({ total: 4, read: 3 });
+    const socket = await open();
+    socket.write(request("/api/events").repeat(3));
+    await vi.waitFor(() => expect(daemon.hub.subscriberCount).toBe(3), { timeout: 10_000 });
+    expect(await status()).toBe(429);
+    socket.destroy();
+    await vi.waitFor(() => expect(daemon.hub.subscriberCount).toBe(0), { timeout: 10_000 });
+    // 3 本とも戻っていれば、もう一度 3 本を同時に開ける
+    const again = await Promise.all(
+      [0, 1, 2].map(() =>
+        fetch(`${daemon.url}/api/events`, { headers: { Authorization: `Bearer ${daemon.info.readToken}` } }),
+      ),
+    );
+    expect(again.map((res) => res.status)).toEqual([200, 200, 200]);
+    await Promise.all(again.map((res) => res.body?.cancel()));
+  });
+
+  test("同じ接続を使い回しても、1 回につき 1 本だけ数えて戻す", async () => {
+    const route = await finishedLog("one\n");
+    const { open, request, status, freed } = await limited({ total: 2, read: 1 });
+    const socket = await open();
+    let received = "";
+    socket.on("data", (data) => {
+      received += data;
+    });
+    // 上限は 1 本なので、前の分が戻っていなければ 429 になる
+    for (let i = 0; i < 5; i++) {
+      received = "";
+      socket.write(request(route));
+      await vi.waitFor(() => expect(received).toMatch(/\r\n0\r\n\r\n$|too_many_streams/), {
+        timeout: 10_000,
+      });
+      expect(received).toContain("event: end");
+    }
+    await stall(socket, request("/api/events"));
+    expect(await status()).toBe(429);
+    socket.destroy();
+    await freed();
   });
 
   test("daemon を止めると、止めた実行の run.finished まで送ってから end を送り、接続を閉じる", async () => {

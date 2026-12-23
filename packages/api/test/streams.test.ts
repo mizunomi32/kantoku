@@ -131,12 +131,18 @@ describe("SSE の同時接続数の上限", () => {
     await res.body?.cancel();
   });
 
-  test.each([{ total: 0 }, { total: 1.5 }, { full: 0 }, { read: -1 }, { total: 4, read: 4 }, { read: 96 }])(
-    "正しくない上限では作れない: %j",
-    (limits) => {
-      expect(() => client({ streamLimits: limits })).toThrow(RangeError);
-    },
-  );
+  test.each([
+    { total: 0 },
+    { total: 1.5 },
+    { full: 0 },
+    { read: -1 },
+    { total: 4, read: 4 },
+    { read: 96 },
+    { stallMs: 0 },
+    { stallMs: 2 ** 31 },
+  ])("正しくない上限では作れない: %j", (limits) => {
+    expect(() => client({ streamLimits: limits })).toThrow(RangeError);
+  });
 
   test("返す関数を何度呼んでも、1 本分だけ返す", () => {
     const slots = new StreamSlots({ total: 3, read: 2 });

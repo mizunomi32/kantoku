@@ -32,7 +32,7 @@ export interface DaemonOptions {
   eventBuffer?: number;
   /** 停止のとき、SSE の接続が最後まで送って閉じるのを待つ時間 (ミリ秒)。既定は 1 秒 */
   closeGraceMs?: number;
-  /** SSE の同時接続数の上限。省略すると api の既定値 */
+  /** SSE の接続の上限。省略すると api の既定値 */
   streamLimits?: StreamLimits;
   /** 起動時の警告などを伝える。省略すると console.error */
   log?: (message: string) => void;
