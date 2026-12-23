@@ -71,6 +71,11 @@ export interface Io {
    * kill は、後始末を待たずに終わる直前 (2 度目の Ctrl-C、Ctrl-\ (SIGQUIT)、想定していないエラー) に呼ぶ
    */
   holdProcesses?: (kill: () => void) => () => void;
+  /**
+   * 頼まれたことが、取り消せない形で終わった (daemon が起動し終えた)。残りは結果を伝えることだけなので、
+   * このあとの中断も、もう届いていた中断も、終了コードを 130 に変えない
+   */
+  completed?: () => void;
   /** 残った daemon.json を片付けない (ロックのファイルも作らない)。何も作らずに daemon を探すとき */
   keepStale?: boolean;
   /** 実効 uid とファイルの所有者。省略すると本物を使う (テストで差し替える) */

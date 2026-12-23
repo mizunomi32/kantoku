@@ -36,11 +36,19 @@ let interrupts = 0;
 let viewOnly = false;
 // コマンドの処理が終わった (残っているのは、書きかけの出力だけ)
 let settled = false;
+// 頼まれたことは、もう終わった (Io.completed)。残っているのは、結果を伝えることだけ
+let completed = false;
+/** もう終わっていれば、シグナルでは何も中断しない。結果も書き終えているか、受け手が読まないだけなら、待たずに終わる */
+const ignoreIfCompleted = () => {
+  if (completed && settled) process.exit(exitCode());
+  return completed;
+};
 /** 見るだけのコマンドの処理が終わったあとに届いたシグナルは、すぐ終わらせる。受け手が読まなければ、待っても終わらない */
 const exitIfOnlyOutputRemains = () => {
   if (viewOnly && settled) process.exit(130);
 };
 const onSigint = () => {
+  if (ignoreIfCompleted()) return;
   exitIfOnlyOutputRemains();
   interrupts++;
   if (interrupts === 1) {
@@ -53,6 +61,7 @@ const onSigint = () => {
   }
 };
 const onSigterm = () => {
+  if (ignoreIfCompleted()) return;
   exitIfOnlyOutputRemains();
   controller.abort("SIGTERM");
 };
@@ -62,6 +71,7 @@ const onSigterm = () => {
  * 端末を元に戻してから、そのままこのシグナルで終わる
  */
 const onSighup = () => {
+  if (ignoreIfCompleted()) return;
   if (held.size > 0) {
     controller.abort("SIGHUP");
     return;
@@ -143,7 +153,8 @@ const writer = (stream: NodeJS.WriteStream) => (s: string) => {
 
 let code = 1;
 /** 終了コード。成功していても、結果を出せなかったら 1 にする */
-const exitCode = () => (controller.signal.aborted ? 130 : code === 0 && stdoutFailed ? 1 : code);
+const exitCode = () =>
+  controller.signal.aborted && !completed ? 130 : code === 0 && stdoutFailed ? 1 : code;
 try {
   code = await run();
 } catch (e) {
@@ -181,6 +192,9 @@ function run(): Promise<number> {
     holdProcesses: (kill) => {
       held.add(kill);
       return () => held.delete(kill);
+    },
+    completed: () => {
+      completed = true;
     },
     outputClosed: outputClosed.signal,
     // TERM=dumb の端末は ANSI のエスケープを解釈しないので、パイプと同じ追記にする

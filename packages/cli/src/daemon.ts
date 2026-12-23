@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
-import { type FileHandle, lstat, mkdir, open, readFile } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open } from "node:fs/promises";
 import { connect as connectTcp, isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
@@ -41,6 +41,8 @@ export interface DaemonIo {
   releaseSignals?: () => void;
   /** 止めずに終わると残るプロセスを動かしている間、登録しておく (Io と同じ) */
   holdProcesses?: (kill: () => void) => () => void;
+  /** 頼まれたことが終わったので、このあとは中断されても終了コードを変えない (Io と同じ) */
+  completed?: () => void;
   /** 残った daemon.json を片付けない (ロックのファイルも作らない)。何も作らずに daemon を探すとき */
   keepStale?: boolean;
   /** 待ち時間などの調整。テストや組み込みのためのもの */
@@ -507,14 +509,38 @@ function logLine(message: string, pid = process.pid): string {
 
 const LOG_LINE_PID = /^\S+ \[(\d+)\] /;
 
+/** ログから見せる行を探す範囲。大きいログを読んでいる間、CLI を待たせない (中断の合図にも応じられなくなる) */
+const LOG_TAIL_BYTES = 256 * 1024;
+
+/** file の from バイト目より後のうち、終わりの LOG_TAIL_BYTES まで。途中から読むときは、最初の (切れている) 行を除く */
+async function logTail(file: string, from: number): Promise<string> {
+  const handle = await open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    const start = Math.max(from, size - LOG_TAIL_BYTES);
+    if (start >= size) return "";
+    const buffer = Buffer.alloc(size - start);
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, start + filled);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    const text = buffer.subarray(0, filled);
+    return text.subarray(start > from ? text.indexOf(10) + 1 : 0).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
- * ログの from バイト目より後から、pid のプロセスが出した行を返す。
+ * ログの from バイト目より後 (終わりの LOG_TAIL_BYTES まで) から、pid のプロセスが出した行を返す。
  * own が "only" なら pid の印が付いた行だけ、"loose" なら印のない行 (異常終了の出力など) も含める。ほかの pid の行は含めない
  */
 async function logLinesOf(file: string, from: number, pid: number | undefined, own: "only" | "loose") {
   let text: string;
   try {
-    text = (await readFile(file)).subarray(from).toString("utf8").trimEnd();
+    text = (await logTail(file, from)).trimEnd();
   } catch {
     return [];
   }
@@ -1297,6 +1323,8 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
         : undefined;
       if (info && url) {
         settled = true;
+        // 起動し終えた。ここから中断されても (もう届いていても)、daemon は動いているので、成功として伝える
+        io.completed?.();
         // 端末を閉じても、この CLI が終わっても動き続けるようにする
         child.unref();
         // 起動時の警告 (ループバック以外での待ち受け、前の daemon が残した実行の片付けなど) はログにしか出ないので見せる
@@ -1304,6 +1332,11 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
         const notes = (await logLinesOf(logFile, logStart, pid, "only")).filter((l) => !l.includes(STARTED));
         if (notes.length) io.stderr(`${notes.join("\n")}\n`);
         io.stdout(`${STARTED}: ${url}（pid ${info.pid}）\nログ: ${shownLog}\n`);
+        if (io.signal?.aborted) {
+          io.stderr(
+            "中断の合図が届きましたが、起動し終えていたので、daemon は動いたままです。止めるには kantoku daemon stop を実行してください\n",
+          );
+        }
         return 0;
       }
       if (Date.now() >= deadline) {

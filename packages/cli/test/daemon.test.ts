@@ -342,6 +342,32 @@ describe("daemon start / status / stop", () => {
     expect(await daemonCli(["stop"])).toMatchObject({ code: 0, stdout: "daemon は動いていません\n" });
   });
 
+  test("応答と同時に中断が届いたら、起動したことと、daemon が動いたままであることを伝える", async () => {
+    const controller = new AbortController();
+    const get: DaemonGet = async (...args) => {
+      const body = await daemonGet(...args);
+      controller.abort("SIGTERM");
+      return body;
+    };
+    const res = await daemonCli(["start"], { get }, controller.signal);
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("daemon を起動しました");
+    expect(res.stderr).toContain("daemon は動いたままです");
+    expect((await daemonCli(["stop"])).code).toBe(0);
+  });
+
+  test("ログが大きくても、終わりのほうだけを読んで、起動時の警告を見せる", async () => {
+    // 全部を読もうとすると、読める大きさの上限 (2 GiB) を超える。中身のない (場所を取らない) ファイル
+    await mkdir(path.dirname(daemonLogPath(repo)), { recursive: true });
+    const log = await open(daemonLogPath(repo), "w");
+    await log.truncate(3 * 1024 ** 3);
+    await log.close();
+    const res = await daemonCli(["start", "--host", "0.0.0.0"]);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toContain("0.0.0.0 で待ち受けます");
+    expect((await daemonCli(["stop"])).code).toBe(0);
+  });
+
   test("stop は、記録を閉じられなかった実行を伝える。ほかのプロセスの実行は含めない", async () => {
     expect((await daemonCli(["start"])).code).toBe(0);
     const info = (await readDaemonFile(repo)) as DaemonInfo;
@@ -797,6 +823,36 @@ describe("本物のプロセスとシグナル", () => {
     expect(await exists(daemonFilePath(repo))).toBe(false);
   });
 
+  // 待ち受けの警告は、応答を確かめたあと、「起動しました」の前に出る。時機に頼らないよう、その行を書いたところでシグナルを受けさせる
+  test.each([
+    ["結果を伝える前", "0.0.0.0 で待ち受けます", ["SIGINT", "SIGINT"]],
+    ["結果を伝える前", "0.0.0.0 で待ち受けます", ["SIGTERM"]],
+    ["結果を伝える前", "0.0.0.0 で待ち受けます", ["SIGHUP"]],
+    ["結果を伝えた直後", "daemon を起動しました", ["SIGINT", "SIGINT"]],
+  ])(
+    "start が起動し終えたあと、%sに中断されても、成功として伝えて 0 で終わる (%s、%j)",
+    async (_name, mark, signals) => {
+      const script = `
+      for (const stream of [process.stdout, process.stderr]) {
+        const write = stream.write.bind(stream);
+        stream.write = (text, ...rest) => {
+          const result = write(text, ...rest);
+          if (String(text).includes(${JSON.stringify(mark)}))
+            for (const signal of ${JSON.stringify(signals)}) process.emit(signal, signal);
+          return result;
+        };
+      }`;
+      const nodeArgs = ["--import", `data:text/javascript,${encodeURIComponent(script)}`];
+      const starting = spawnCliWith({ nodeArgs }, "daemon", "start", "--host", "0.0.0.0");
+      const [code, signal] = await starting.closed;
+      const info = await readDaemonFile(repo);
+      if (info) pids.add(info.pid);
+      expect([code, signal]).toEqual([0, null]);
+      expect(starting.out()).toContain(`daemon を起動しました: http://127.0.0.1:${info?.port}`);
+      expect((await daemonCli(["stop"])).code).toBe(0);
+    },
+  );
+
   test("daemon が止まるのを待つ間にもう一度シグナルが来たら、後始末を待たずに、終了コード 1 で終わる", async () => {
     const { daemon, agent: stubborn } = await foregroundWithAgent(stubbornAgent());
     daemon.child.kill("SIGTERM");
@@ -824,7 +880,10 @@ describe("本物のプロセスとシグナル", () => {
     daemon.child.kill("SIGHUP");
     await until(() => daemon.out().includes("SIGHUP を受けたので、daemon を止めています"));
     daemon.child.kill("SIGHUP");
-    // 届いた順に処理されるので、SIGHUP で強制終了していれば、理由は SIGHUP になる
+    // 続けて SIGTERM を送ると、先に処理されることがある。送ったあとの要求に答えたなら、SIGHUP はもう届いている。
+    // そのあとは届いた順に処理されるので、SIGHUP で強制終了していれば、応答がないか、理由が SIGHUP になる
+    const info = (await readDaemonFile(repo)) as DaemonInfo;
+    await daemonGet(`${daemonUrl(info)}/api/health`, info.token, { timeoutMs: 10_000 });
     daemon.child.kill("SIGTERM");
     expect(await daemon.closed).toEqual([1, null]);
     expect(daemon.out()).toContain("SIGTERM をもう一度受けたので");
