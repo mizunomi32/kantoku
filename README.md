@@ -123,8 +123,9 @@ daemon を起動しました: http://127.0.0.1:41873（pid 12345）
 - API を呼ぶには、`.kantoku/daemon.json` のトークンを `Authorization: Bearer <token>` で渡します
 - `kantoku daemon status` は、動いていて応答すれば終了コード 0、そうでなければ 1 で終わります。daemon が落ちて `daemon.json` だけが残っているときは、止まっているものとして扱い、ファイルを片付けます
 - `kantoku daemon stop` は SIGTERM を送り、daemon が終わるまで待ちます（最長 30 秒）。daemon は動いている実行を中断してから終わります。時間内に終わらなかったときにもう一度 `stop` を実行すると、daemon は動いているエージェントを強制終了して終わります
+- `stop` がシグナルを送るのは、`daemon.json` の pid のプロセスが、トークン付きの `/api/health` に同じ pid を答えたときだけです。daemon が落ちたあとにその pid を別のプロセスが使っていても、それを止めることはありません。プロセスはあるのに daemon として応答しないときは、何も止めずにエラーで終わるので、`ps -p <pid>` で確かめ、daemon でなければ `.kantoku/daemon.json` を消してください
 
-systemd などに管理させるときは、`--foreground` でその場で動かします。ログは標準出力と標準エラー出力に出ます。SIGTERM で実行を止めて、終了コード 0 で終わります。user unit の例（`~/.config/systemd/user/kantoku.service`。パスは環境に合わせてください）:
+systemd などに管理させるときは、`--foreground` でその場で動かします。ログは標準出力と標準エラー出力に、時刻と daemon の pid を付けて出ます。SIGTERM で実行を止めて、終了コード 0 で終わります。user unit の例（`~/.config/systemd/user/kantoku.service`。パスは環境に合わせてください）:
 
 ```ini
 [Unit]
@@ -167,7 +168,7 @@ WantedBy=default.target
 | `.kantoku/worktrees/<実行ID>/<タスクID>/` | タスクごとの worktree                                                             |
 | `.kantoku/runs/<実行ID>/<タスクID>/`      | エージェントと検証コマンドのログ                                                  |
 | `.kantoku/daemon.json`                    | 動いている daemon の接続情報（pid、アドレス、ポート、トークン）。本人だけが読める |
-| `.kantoku/daemon.log`                     | バックグラウンドで起動した daemon の出力                                          |
+| `.kantoku/daemon.log`                     | バックグラウンドで起動した daemon の出力。本人だけが読める                        |
 
 ## 技術スタック
 
