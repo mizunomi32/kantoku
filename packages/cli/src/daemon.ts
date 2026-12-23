@@ -20,6 +20,7 @@ import {
   isZombieStat,
   ownIdentity,
   type ProcessIdentity,
+  RunsNotClosedError,
   readDaemonFile,
   type Sight,
   sight as sightFrom,
@@ -1011,7 +1012,9 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
   const failed = (error: unknown) =>
     error instanceof DaemonFileRemoveError
       ? finish(1, `daemon を止めましたが、${leftNote({ reason: error.reason }).trimEnd()}`)
-      : finish(1, `daemon の停止に失敗しました: ${(error as Error)?.message ?? error}`);
+      : error instanceof RunsNotClosedError
+        ? finish(1, `daemon を止めましたが、${error.message}`)
+        : finish(1, `daemon の停止に失敗しました: ${(error as Error)?.message ?? error}`);
 
   const starting = startDaemon({
     repo,

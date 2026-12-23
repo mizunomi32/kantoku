@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { type OrchestratorEvent, Store } from "@kantoku/core";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { DaemonClosedError, RepoMismatchError, RunManager, SubmissionConflictError } from "../src/manager.ts";
 import { config, initRepo, maxConcurrent, q, task, tempDir } from "./helpers.ts";
 
@@ -308,5 +308,83 @@ describe("RunManager", () => {
       RepoMismatchError,
     );
     expect(store.listRuns()).toEqual([]);
+  });
+});
+
+describe("記録を閉じられなかった実行", () => {
+  /** 実行の記録を書き換えられないようにする (ディスクの不足や、長く続くロックの代わり) */
+  const breakRuns = () =>
+    store.db.exec(`CREATE TRIGGER no_close BEFORE UPDATE OF status ON runs
+                   BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  const repair = () => store.db.exec("DROP TRIGGER no_close");
+  const finishedOf = (runId: string) => events.filter((e) => e.type === "run.finished" && e.runId === runId);
+
+  async function leave(recloseMs = 3_600_000) {
+    manager = new RunManager({ repo, store, killGraceMs: 200, onEvent: (e) => events.push(e), recloseMs });
+    breakRuns();
+    const { runId } = await manager.submit(config(repo, [task("a", "echo a > a.txt")]), {
+      taskFile: "k.yaml",
+    });
+    await manager.wait(runId);
+    expect(store.getRun(runId)?.status).toBe("running");
+    return runId;
+  }
+
+  test("この daemon の実行として扱い続け、取り消しを求めると閉じ直す", async () => {
+    const runId = await leave();
+    expect(manager.active()).toEqual([]);
+    expect(manager.manages(runId)).toBe(true);
+    // まだ書けなくても、「この daemon の実行ではない」とは答えない
+    expect(manager.cancel(runId)).toBe(true);
+    expect(manager.unclosed()).toEqual([runId]);
+    expect(finishedOf(runId)).toEqual([]);
+
+    repair();
+    expect(manager.cancel(runId)).toBe(true);
+    expect(store.getRun(runId)).toMatchObject({ status: "interrupted", recoveredAt: expect.any(String) });
+    expect(finishedOf(runId)).toMatchObject([{ status: "interrupted" }]);
+    expect(manager.manages(runId)).toBe(false);
+    expect(manager.cancel(runId)).toBe(false);
+  });
+
+  test("書けるようになれば、何もしなくても閉じる", async () => {
+    const runId = await leave(5);
+    repair();
+    await vi.waitFor(() => expect(store.getRun(runId)?.status).toBe("interrupted"), { timeout: 10_000 });
+    expect(manager.unclosed()).toEqual([]);
+    expect(finishedOf(runId)).toHaveLength(1);
+  });
+
+  test("同じ ID で登録し直された実行は閉じず、閉じ直しもやめる", async () => {
+    const runId = await leave();
+    repair();
+    const run = store.getRun(runId);
+    if (!run) throw new Error("no run");
+    store.db.prepare("DELETE FROM runs WHERE id = ?").run(runId);
+    store.createRun({ ...run, startedAt: "2030-01-01T00:00:00.000Z" });
+    expect(manager.cancel(runId)).toBe(true);
+    expect(store.getRun(runId)?.status).toBe("running");
+    expect(manager.unclosed()).toEqual([]);
+    expect(finishedOf(runId)).toEqual([]);
+  });
+
+  test("ほかが閉じていたら (kantoku close)、その状態で終わりを伝える", async () => {
+    const runId = await leave();
+    repair();
+    store.closeRun(runId, "2026-12-20T12:00:00.000Z");
+    manager.cancel(runId);
+    expect(store.getRun(runId)?.endedAt).toBe("2026-12-20T12:00:00.000Z");
+    expect(finishedOf(runId)).toMatchObject([{ status: "interrupted" }]);
+    expect(manager.unclosed()).toEqual([]);
+  });
+
+  test("shutdown は、閉じられれば閉じる。閉じられなくても終わり、残った実行が分かる", async () => {
+    const runId = await leave(5);
+    await manager.shutdown();
+    expect(manager.unclosed()).toEqual([runId]);
+    repair();
+    await manager.shutdown();
+    expect(manager.unclosed()).toEqual([]);
+    expect(store.getRun(runId)?.status).toBe("interrupted");
   });
 });

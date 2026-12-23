@@ -3,6 +3,7 @@ import {
   type AgentKind,
   createSlots,
   type ExecutorMark,
+  type ExpectedRun,
   executeRun,
   type OrchestratorEvent,
   prepareRun,
@@ -41,6 +42,13 @@ export class SubmissionConflictError extends Error {
 
 export const DEFAULT_MAX_AGENTS = 3;
 
+/** 閉じられなかった実行を閉じ直す間隔 (ミリ秒)。最初の間隔から倍に延ばし、上限で止める */
+export const DEFAULT_RECLOSE_MS = 1000;
+const MAX_RECLOSE_MS = 30_000;
+
+/** 閉じ直した実行の、終わっていない試行に入れる説明。結果を記録できなかったので、止められなかったプロセスの記録も失っている */
+const UNRECORDED = "実行の終わりを記録できなかったため、プロセスを止め終えたかどうかの記録がありません";
+
 export interface RunManagerOptions {
   /** 担当するリポジトリ (repoRoot で正規化したもの) */
   repo: string;
@@ -54,6 +62,14 @@ export interface RunManagerOptions {
   killGraceMs?: number;
   /** 実行の記録に入れる、このプロセスを見分ける値 */
   executor?: ExecutorMark;
+  /** 閉じられなかった実行を、最初に閉じ直すまでの時間 (ミリ秒) */
+  recloseMs?: number;
+}
+
+/** 動かし終えたのに、記録を閉じられなかった実行 */
+interface UnclosedRun {
+  runId: string;
+  expect: ExpectedRun;
 }
 
 interface ActiveRun {
@@ -83,9 +99,14 @@ export class RunManager {
   /** 登録している途中の投入のうち、Idempotency-Key の付いたもの。同じキーの投入は、この結果を待つ */
   private readonly submitting = new Map<string, { digest: string; step: Promise<Submitted> }>();
   private closing = false;
+  /** DB が使えずに閉じられなかった実行。閉じられるまで、間隔を空けて閉じ直す */
+  private readonly left = new Set<UnclosedRun>();
+  private recloseTimer: ReturnType<typeof setTimeout> | undefined;
+  private recloseDelay: number;
 
   constructor(opts: RunManagerOptions) {
     this.opts = opts;
+    this.recloseDelay = opts.recloseMs ?? DEFAULT_RECLOSE_MS;
     this.repo = opts.repo;
     this.maxAgents = opts.maxAgents ?? DEFAULT_MAX_AGENTS;
     this.slots = createSlots(this.maxAgents);
@@ -152,6 +173,9 @@ export class RunManager {
       },
     );
     const { runId } = prepared;
+    // 動かし始める権利を取れたか (取れると run.started が届く) と、終わりを記録できたか (記録できると run.finished が届く)
+    let claimed = false;
+    let finished = false;
     const controller = new AbortController();
     // 登録している間に停止が始まっていたら、動かさずに閉じる (タスクは interrupted になる)
     if (this.closing) controller.abort();
@@ -167,7 +191,11 @@ export class RunManager {
       store,
       signal: controller.signal,
       slots: this.slots,
-      ...(this.opts.onEvent ? { onEvent: this.opts.onEvent } : {}),
+      onEvent: (e) => {
+        if (e.type === "run.started") claimed = true;
+        else if (e.type === "run.finished") finished = true;
+        return this.opts.onEvent?.(e);
+      },
       // イベントの通知が失敗しても実行は続く。失敗はその実行のエラーとして伝える
       onEventError: (e: unknown) => this.reportError(runId, e),
       ...(this.opts.adapters ? { adapters: this.opts.adapters } : {}),
@@ -177,14 +205,15 @@ export class RunManager {
         // 残りのタスクを始めないように止め、記録が running のまま残らないように閉じる
         controller.abort();
         this.reportError(runId, e);
-        // ほかの呼び出しがすでに動かしている実行は、こちらで閉じない
-        if (e instanceof RunAlreadyStartedError) return undefined;
+        // ほかの呼び出しがすでに動かしている実行は、こちらで閉じない。終わりを記録できていれば、閉じることもない
+        if (e instanceof RunAlreadyStartedError || finished) return undefined;
+        const run = { runId, expect: { startedAt: prepared.startedAt, pid: process.pid, claimed } };
         try {
-          if (store.closeRun(runId, now())) {
-            this.notify(runId, { type: "run.finished", runId, status: "interrupted", at: now() });
-          }
+          this.close(run);
         } catch (closeError) {
           this.reportError(runId, closeError);
+          this.left.add(run);
+          this.scheduleReclose();
         }
         return undefined;
       })
@@ -193,6 +222,58 @@ export class RunManager {
         settle(record);
       });
     return runId;
+  }
+
+  /**
+   * 動かし終えた実行の記録を閉じ、終わりを通知する。DB が使えなければ例外を投げる。
+   * 登録した時刻と pid、動かし始められていたかが同じ記録だけを閉じる。閉じるまでの間に、同じ ID で登録し直された実行や、
+   * こちらが動かし始めるのに失敗したあとで、ほかの呼び出しが動かし始めた実行 (claimed が変わる) は閉じない
+   */
+  private close({ runId, expect }: UnclosedRun, wait = true): void {
+    const { store } = this.opts;
+    let status: RunRecord["status"] = "interrupted";
+    // 動かし始めていなければ、プロセスは起動していない。そうでなければ、結果を記録できていないので、残ったものがないとは言えない
+    const doubt = expect.claimed ? { recovered: true, unstopped: UNRECORDED } : {};
+    if (!store.closeRun(runId, now(), { expect, wait, ...doubt })) {
+      const run = store.getRun(runId);
+      if (run?.startedAt !== expect.startedAt || run.pid !== expect.pid) return;
+      if (run.status === "running") {
+        this.reportError(runId, new Error("ほかの呼び出しが動かし始めた実行なので、記録は閉じません"));
+        return;
+      }
+      // ほかが閉じていた (kantoku close など)。イベントはまだ誰も送っていないので、記録の状態で送る
+      status = run.status;
+    }
+    this.notify(runId, { type: "run.finished", runId, status, at: now() });
+  }
+
+  /** 閉じられなかった実行を、しばらくしてから閉じ直す。停止を始めたら行わない (shutdown が最後に 1 度だけ行う) */
+  private scheduleReclose(): void {
+    if (this.recloseTimer !== undefined || this.closing || !this.left.size) return;
+    this.recloseTimer = setTimeout(() => {
+      this.recloseTimer = undefined;
+      this.reclose();
+    }, this.recloseDelay);
+    // これだけのために、プロセスを終わらせずにおくことはしない
+    this.recloseTimer.unref();
+    this.recloseDelay = Math.min(this.recloseDelay * 2, MAX_RECLOSE_MS);
+  }
+
+  /**
+   * 閉じられなかった実行を、1 度ずつ閉じ直す。ロックは待たない (待つ間、daemon 全体が止まるため)。
+   * また失敗したら、間隔を延ばしてやり直す。最初の失敗は伝えてあるので、繰り返しては伝えない
+   */
+  private reclose(): void {
+    for (const run of [...this.left]) {
+      try {
+        this.close(run, false);
+        this.left.delete(run);
+      } catch {
+        // まだ使えない
+      }
+    }
+    if (!this.left.size) this.recloseDelay = this.opts.recloseMs ?? DEFAULT_RECLOSE_MS;
+    this.scheduleReclose();
   }
 
   /** onError を呼ぶ。通知先が投げても、返した Promise が拒否されても、終了処理や停止の待機を止めない */
@@ -215,17 +296,29 @@ export class RunManager {
     }
   }
 
-  /** 実行を止める。動いていなければ false */
+  /**
+   * 実行を止める。動いていなければ false。
+   * 動かし終えて、記録を閉じられずにいる実行なら、すぐに閉じ直してみる (だめでも、あとで閉じ直すので true)
+   */
   cancel(runId: string): boolean {
     const run = this.runs.get(runId);
-    if (!run) return false;
+    if (!run) {
+      if (!this.manages(runId)) return false;
+      this.reclose();
+      return true;
+    }
     run.controller.abort();
     return true;
   }
 
-  /** この daemon が、その実行をいま動かしているか */
+  /** この daemon が、その実行をいま動かしているか。動かし終えて、記録を閉じられずにいるものも含む (run.finished はこれから届く) */
   manages(runId: string): boolean {
-    return this.runs.has(runId);
+    return this.runs.has(runId) || this.unclosed().includes(runId);
+  }
+
+  /** 動かし終えたのに、記録を閉じられずにいる実行の ID。shutdown のあとなら、閉じられないまま残ったもの */
+  unclosed(): string[] {
+    return [...this.left].map((r) => r.runId);
   }
 
   /** 動いている実行の ID */
@@ -238,7 +331,7 @@ export class RunManager {
     return this.runs.get(runId)?.done;
   }
 
-  /** 新しい実行を断り、動いているものを止めて、終わるまで待つ */
+  /** 新しい実行を断り、動いているものを止めて、終わるまで待つ。記録を閉じられなかった実行は unclosed で分かる */
   async shutdown(): Promise<void> {
     this.closing = true;
     // 登録の途中だったものは、登録が終わってから止める
@@ -246,6 +339,18 @@ export class RunManager {
     const runs = [...this.runs.values()];
     for (const run of runs) run.controller.abort();
     await Promise.all(runs.map((r) => r.done));
+    clearTimeout(this.recloseTimer);
+    this.recloseTimer = undefined;
+    // 閉じられずにいた実行を、最後にもう 1 度だけ閉じてみる。ロックを待つのは 1 度だけにする (実行の数だけ停止を遅らせない)
+    let wait = true;
+    for (const run of [...this.left]) {
+      try {
+        this.close(run, wait);
+        this.left.delete(run);
+      } catch {
+        wait = false;
+      }
+    }
   }
 
   get closed(): boolean {

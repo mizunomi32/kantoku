@@ -39,6 +39,22 @@ export interface DaemonOptions {
   killGraceMs?: number;
 }
 
+/**
+ * daemon は止めたが、記録を閉じられなかった実行がある (DB がロックされたまま、ディスクの不足など)。
+ * プロセスは止め終えていて、残ったのは「実行中」の記録だけ。次に起動した daemon が閉じるか、kantoku close で閉じる
+ */
+export class RunsNotClosedError extends Error {
+  readonly runIds: readonly string[];
+  constructor(runIds: readonly string[]) {
+    super(
+      `次の実行の記録を閉じられませんでした（「実行中」のまま残っています）: ${runIds.join(", ")}\n` +
+        "  次に daemon を起動すると片付けます。daemon を使わないときは、kantoku close <runId> で閉じてください",
+    );
+    this.name = "RunsNotClosedError";
+    this.runIds = runIds;
+  }
+}
+
 export interface Daemon {
   readonly info: DaemonInfo;
   readonly url: string;
@@ -48,6 +64,7 @@ export interface Daemon {
   readonly manager: RunManager;
   /**
    * 新しい実行を断り、動いている実行を止めて interrupted にし、daemon.json を消す。何度呼んでもよい。
+   * 記録を閉じられなかった実行があれば、ほかをすべて止めたうえで RunsNotClosedError。
    * daemon.json を消せなければ、ほかをすべて止めたうえで DaemonFileRemoveError
    */
   stop(): Promise<void>;
@@ -232,8 +249,10 @@ async function startOwned(
             await closeServer(httpServer, opts.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS);
             store.close();
           }
+          const left = manager.unclosed();
+          if (left.length) throw new RunsNotClosedError(left);
         } catch (e) {
-          // 伝えるのは実行の停止の失敗。daemon.json も消せなければ、それはログに残す
+          // 伝えるのは実行の停止の失敗 (記録を閉じられなかったことを含む)。daemon.json も消せなければ、それはログに残す
           await withdraw().catch((failed: Error) => log(failed.message));
           throw e;
         }

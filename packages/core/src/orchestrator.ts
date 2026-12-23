@@ -168,6 +168,8 @@ export interface PreparedRun {
   readonly repo: string;
   readonly baseCommit: string;
   readonly config: RunConfig;
+  /** 登録した時刻。同じ実行 ID の後継と取り違えずに記録を閉じるために、照らし合わせる */
+  readonly startedAt: string;
 }
 
 /**
@@ -418,7 +420,13 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
     })),
   };
   opts.store.createRun(run, opts.submission);
-  const prepared: PreparedRun = Object.freeze({ runId, repo, baseCommit, config: snapshot });
+  const prepared: PreparedRun = Object.freeze({
+    runId,
+    repo,
+    baseCommit,
+    config: snapshot,
+    startedAt: run.startedAt,
+  });
   issuedRuns.add(prepared);
   return prepared;
 }

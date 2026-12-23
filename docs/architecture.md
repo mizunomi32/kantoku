@@ -298,7 +298,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - 実行の取り消し: `POST /api/runs/:runId/cancel`
   - この daemon が動かしている実行なら、止め始めて 202 と `{ runId }` を返す（止まるのは待たない。終わりは `run.finished` のイベントか `GET /api/runs/:runId` で確かめる）
   - 終わっている実行は 409 `run_not_running`、記録がなければ 404 `run_not_found`
-  - 記録は `running` でも、この daemon が動かしていない実行（`kantoku run --local` を別のプロセスで動かしているものなど）は 409 `run_not_managed`
+  - 記録は `running` でも、この daemon が動かしていない実行（`kantoku run --local` を別のプロセスで動かしているものなど）は 409 `run_not_managed`。動かし終えて、記録を閉じられずにいる実行は、この daemon のものとして 202 を返し、すぐに閉じ直してみる
 - イベント: `GET /api/events?runId=` は SSE を返す
   - 流れるのは、この daemon が動かしている実行のイベントだけ。別のプロセス（`kantoku run --local` など）が動かしている実行のイベントは届かないので、`runId` にそういう実行中の実行を指定すると 409 `run_not_managed`（終わっている実行は受け付ける）。`runId` を付けない購読にも、そういう実行のイベントは流れない
   - `id` に `<起動の印>-<連番>`、`event` にイベントの種類（`run.started` など）、`data` にイベントの JSON（連番の `seq` を含む）を入れる。連番は daemon の起動のたびに 1 から振り直すので、`id` には起動ごとに変わる印（EventHub の `epoch`）を付け、前の起動で振った `id` と区別する。クライアントは `id` の中身を解釈せず、そのまま `Last-Event-ID` に入れる。`runId` を指定すると、その実行のイベントだけを流す（連番は全実行で共通なので、飛ぶことがある）。記録にない `runId` は 404
@@ -336,6 +336,11 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 実行をまたいだエージェントの数は `maxAgents`（既定 3）までに抑える。core の `slots` を全実行で共有する
   - 担当と違うリポジトリの実行は断る
   - 想定外のエラーで終わった実行は、`Store.closeRun` で `interrupted` にする。ただし `RunAlreadyStartedError`（ほかの呼び出しがすでに動かしている実行）は閉じない
+  - それも失敗したら（DB が長くロックされている、ディスクの不足など）、閉じられるまで閉じ直す。間隔は 1 秒から倍に延ばし、30 秒を上限にする。閉じ直しではロックを待たない（SQLite の待ちは daemon 全体を止めるため）。タイマーは daemon の終了を妨げず、停止を始めたら止める
+    - 閉じるのは、登録した時刻・pid・動かし始められていたかが同じ記録だけ。同じ ID で登録し直された実行や、`claimRun` に失敗したあとでほかの呼び出しが動かし始めた実行は閉じず、閉じ直しもやめる
+    - 閉じるまでは、この daemon の実行として扱う（`manages` が true）。`run.finished` は閉じたときに 1 度だけ送る。ほかが先に閉じていれば（`kantoku close`）、その状態で送る
+    - 動かし始めていた実行には `recoveredAt` を入れ、終わっていない試行には、止め終えたかの記録がないこと（`unstopped`）を残す
+    - `shutdown` は最後に 1 度だけ閉じてみる。閉じられなくても終わり、残った実行は `unclosed()` で分かる。daemon の `stop()` は、ほかをすべて止めてから `RunsNotClosedError` で伝える
   - イベントの通知（`onEvent`）が失敗しても実行は止めず、その実行のエラーとして `onError` に渡す
 - **EventHub**
   - 全実行のイベントに daemon 内の連番 `seq` を振り、直近 1000 件を残す
