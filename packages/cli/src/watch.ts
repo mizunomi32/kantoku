@@ -174,7 +174,7 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
           const finished = await refresh(!afterEnd);
           stale = always;
           if (finished) return { kind: "finished", run: finished };
-        } else if (failures > 0 && !afterEnd) {
+        } else if (!always && failures > 0 && !afterEnd) {
           // onEvent があるときの繋ぎ直し。daemon が応答することだけを確かめ、描かない (先に描くと、
           // これから届く再試行などの行が、もう過ぎたものとして省かれる)。
           // もう終わっていれば、失敗の数を戻さない (残りのイベントが届かないまま切れ続けても、記録を読んで終われるように)
