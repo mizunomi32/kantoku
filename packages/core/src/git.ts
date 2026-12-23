@@ -309,7 +309,10 @@ async function filledSubmodules(worktree: string, env?: NodeJS.ProcessEnv): Prom
   const index = await git(worktree, ["ls-files", "-s", "-z"], env, {
     maxBuffer: constants.MAX_STRING_LENGTH,
   });
-  const links = [...index.matchAll(/(?:^|\0)160000 \S+ \d\t([^\0]+)/g)].map((m) => m[1] as string);
+  // ぶつかったものは、版ごとに出る
+  const links = [
+    ...new Set([...index.matchAll(/(?:^|\0)160000 \S+ \d\t([^\0]+)/g)].map((m) => m[1] as string)),
+  ];
   if (!links.length) return [];
   const args = ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", ...links];
   // 索引のファイルがなければ、Git は空とみなす (読むだけなので、作りもしない)
@@ -358,7 +361,9 @@ async function hasWork(submodule: string): Promise<boolean> {
         // 今のファイルより大きければ、違うと分かる。足すのは、中身の前の 1 行と後ろの改行の分
         maxBuffer: Math.min(now.length + 200, constants.MAX_STRING_LENGTH),
       });
-      if (stdout.slice(stdout.indexOf("\n") + 1, -1) !== now) return true;
+      // 1 行目は「オブジェクト blob 大きさ」。読めなければ「missing」などになる
+      const [, fresh] = /^\S+ blob \d+\n(.*)\n$/s.exec(stdout) ?? [];
+      if (fresh !== now) return true;
     } catch {
       return true;
     }
