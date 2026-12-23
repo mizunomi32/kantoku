@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   closeSync,
@@ -28,6 +28,7 @@ import {
   processesUsingDirs,
   runProcess,
   type SpawnSpec,
+  UNSTOPPED_CUT_REASON,
 } from "../src/process.ts";
 import { escapedChild, faultyLog, hasSetsid, tempDir } from "./helpers.ts";
 
@@ -871,6 +872,232 @@ describe("runProcess", () => {
     expect(res.spawnError).toMatch(/ENOENT/);
     expect(res.exitCode).toBeNull();
   });
+
+  test("ファイル記述子が足りずに起動できなくても落ちずに spawnError を返し、タイマーと一覧を片付ける", async () => {
+    // このテストのプロセスの記述子は使い切らず、上限を低くした子の中で起こす
+    const script = path.join(dir, "emfile.ts");
+    writeFileSync(
+      script,
+      `import { closeSync, openSync } from "node:fs";
+import { killAllProcesses, runProcess } from ${JSON.stringify(path.resolve(import.meta.dirname, "../src/process.ts"))};
+const opts = { cwd: ${JSON.stringify(dir)}, logFile: ${JSON.stringify(path.join(dir, "emfile.log"))}, timeoutMs: 600_000 };
+const spec = { command: "echo ok", args: [], shell: true };
+const fds: number[] = [];
+let full = "";
+try {
+  for (;;) fds.push(openSync("/dev/null", "r"));
+} catch (e) {
+  full = (e as NodeJS.ErrnoException).code ?? "";
+}
+let spawned = false;
+const failed = await runProcess(spec, { ...opts, signal: new AbortController().signal, onSpawn: () => { spawned = true; } });
+for (const fd of fds) closeSync(fd);
+killAllProcesses();
+const next = await runProcess(spec, opts);
+const timers = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+console.log(JSON.stringify({ full, spawned, failed, next, timers }));
+`,
+    );
+    const child = spawnSync("sh", ["-c", 'ulimit -n 128 && exec "$0" "$1"', process.execPath, script], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    expect(child.stderr).not.toMatch(/Unhandled|TypeError/);
+    expect(child.status).toBe(0);
+    const out = JSON.parse(child.stdout);
+    expect(out.full).toBe("EMFILE");
+    expect(out.spawned).toBe(false);
+    expect(out.failed).toMatchObject({ exitCode: null, timedOut: false, aborted: false });
+    expect(out.failed.spawnError).toMatch(/EMFILE/);
+    // 記述子が空けば、同じプロセスで続けて起動できる
+    expect(out.next).toMatchObject({ exitCode: 0, tail: "ok\n" });
+    expect(out.timers).toBe(0);
+  });
+});
+
+describe("シグナルを送れないプロセス", () => {
+  /** denied が true を返す相手へのシグナルを、権限のないとき (EPERM) と同じように失敗させる */
+  const denyKill = (denied: (pid: number, signal: string | number | undefined) => boolean) => {
+    const real = process.kill.bind(process);
+    const eperm = () => Object.assign(new Error("kill EPERM"), { code: "EPERM", syscall: "kill" });
+    const group = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (denied(pid, signal)) throw eperm();
+      return real(pid, signal);
+    });
+    const realChildKill = ChildProcess.prototype.kill;
+    const child = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (
+      this: ChildProcess,
+      signal,
+    ) {
+      if (this.pid === undefined || !denied(this.pid, signal)) return realChildKill.call(this, signal);
+      // Node の ChildProcess.kill は、送る権限がないと例外を投げずに error を出して false を返す
+      this.emit("error", eperm());
+      return false;
+    });
+    return {
+      real,
+      restore: () => {
+        group.mockRestore();
+        child.mockRestore();
+      },
+    };
+  };
+  /** テストで起動したプロセスグループを片付ける */
+  const cleanUp = (real: typeof process.kill, pgid: number) => {
+    if (pgid <= 1) return;
+    try {
+      real(-pgid, "SIGKILL");
+    } catch {
+      // すでに終わっている
+    }
+  };
+
+  test.each(["時間切れ", "中断"])(
+    "%sで止められなければ、起動の失敗にも完了にもせず、止められなかったことを返す",
+    async (how) => {
+      let pid = 0;
+      const issues: LogIssue[] = [];
+      const deny = denyKill((target) => Math.abs(target) === pid);
+      try {
+        const res = await runProcess(
+          sh("echo one; sleep 30; echo two"),
+          opts({
+            killGraceMs: 100,
+            closeGraceMs: 200,
+            ...(how === "時間切れ" ? { timeoutMs: 500 } : { signal: AbortSignal.timeout(500) }),
+            onSpawn: (p) => {
+              pid = p;
+            },
+            onLogIssue: (issue) => issues.push(issue),
+          }),
+        );
+        expect(isAlive(pid)).toBe(true);
+        expect(res.spawnError).toBeUndefined();
+        expect(res.timedOut).toBe(how === "時間切れ");
+        expect(res.aborted).toBe(how === "中断");
+        expect(res.unstopped).toBe(
+          `プロセス (pid ${pid}) に SIGKILL を送れず (EPERM)、終わったことを確かめられません`,
+        );
+        expect(res).toMatchObject({ exitCode: null, signal: null, tail: "one\n" });
+        expect(res).toMatchObject({ outputCut: true, outputCutReason: UNSTOPPED_CUT_REASON });
+        expect(issues).toEqual([{ state: "cut", reason: UNSTOPPED_CUT_REASON }]);
+      } finally {
+        deny.restore();
+        cleanUp(deny.real, pid);
+      }
+      // 結果を返したあとで終わっても、知らせは増えない
+      await new Promise((r) => setTimeout(r, 400));
+      expect(issues).toHaveLength(1);
+    },
+  );
+
+  test("止められなくても、待っている間に自分で終われば、その結果を返す", async () => {
+    let pid = 0;
+    const deny = denyKill((target, signal) => signal !== 0 && Math.abs(target) === pid);
+    try {
+      const res = await runProcess(
+        sh("echo one; sleep 1.5; echo two; exit 3"),
+        opts({
+          timeoutMs: 500,
+          killGraceMs: 100,
+          closeGraceMs: 9_000,
+          onSpawn: (p) => {
+            pid = p;
+          },
+        }),
+      );
+      expect(res).toMatchObject({ exitCode: 3, timedOut: true, tail: "one\ntwo\n" });
+      expect(res.spawnError).toBeUndefined();
+      expect(res.unstopped).toBeUndefined();
+      expect(res.outputCut).toBeUndefined();
+    } finally {
+      deny.restore();
+      cleanUp(deny.real, pid);
+    }
+  });
+
+  test.skipIf(process.platform !== "linux")(
+    "先頭が止まっても、グループにシグナルを送れない子が残っていれば、止めたことにしない",
+    async () => {
+      let pid = 0;
+      const deny = denyKill((target) => Math.abs(target) === pid);
+      try {
+        const res = await runProcess(
+          sh("sleep 30 > /dev/null 2>&1 & echo done"),
+          opts({
+            onSpawn: (p) => {
+              pid = p;
+            },
+          }),
+        );
+        expect(res).toMatchObject({ exitCode: 0, tail: "done\n" });
+        expect(res.unstopped).toMatch(
+          new RegExp(`同じプロセスグループ \\(${pid}\\) に SIGKILL を送れない \\(EPERM\\)`),
+        );
+        expect(res.strayKilled).toBeUndefined();
+        // 出力はすべて読めている
+        expect(res.outputCut).toBeUndefined();
+      } finally {
+        deny.restore();
+        cleanUp(deny.real, pid);
+      }
+    },
+  );
+
+  // 本物の EPERM。CAP_KILL を外した root から、別のユーザーのプロセスを起動する (root でないと用意できない)
+  const canDropKill =
+    process.platform === "linux" &&
+    process.getuid?.() === 0 &&
+    spawnSync("setpriv", [
+      "--bounding-set=-kill",
+      "--inh-caps=-kill",
+      "setpriv",
+      "--reuid=65534",
+      "--clear-groups",
+      "true",
+    ]).status === 0;
+  test.skipIf(!canDropKill).each([
+    // 先頭が別のユーザー。グループの全員に送れない
+    { name: "先頭", script: "exec setpriv --reuid=65534 --clear-groups sleep 30", stray: false },
+    // 先頭のシェルは止められるが、別のユーザーの子は残る。kill(-pgid) は成功する
+    { name: "子", script: "setpriv --reuid=65534 --clear-groups sleep 30; echo end", stray: true },
+  ])(
+    "本当に別のユーザーで動く $name を止められないときも、残ったことを返して自分は終われる",
+    ({ script, stray }) => {
+      const file = path.join(dir, "real-eperm.ts");
+      const pidFile = path.join(dir, "real-eperm.pid");
+      writeFileSync(
+        file,
+        `import { writeFileSync } from "node:fs";
+import { runProcess } from ${JSON.stringify(path.resolve(import.meta.dirname, "../src/process.ts"))};
+const res = await runProcess({ command: process.argv[2]!, args: [], shell: true }, {
+  cwd: "/", logFile: ${JSON.stringify(path.join(dir, "real.log"))}, timeoutMs: 1500, killGraceMs: 200, closeGraceMs: 300,
+  onSpawn: (pid) => writeFileSync(${JSON.stringify(pidFile)}, String(pid)),
+});
+console.log(JSON.stringify(res));
+`,
+      );
+      try {
+        const runner = spawnSync(
+          "setpriv",
+          ["--bounding-set=-kill", "--inh-caps=-kill", process.execPath, file, script],
+          { encoding: "utf8", timeout: 20_000 },
+        );
+        expect(runner.stderr).toBe("");
+        expect(runner.status).toBe(0);
+        const res = JSON.parse(runner.stdout);
+        const pgid = Number(readFileSync(pidFile, "utf8"));
+        expect(groupState(pgid)).toBe("live");
+        expect(res).toMatchObject({ timedOut: true, outputCut: true, outputCutReason: UNSTOPPED_CUT_REASON });
+        expect(res.spawnError).toBeUndefined();
+        expect(res.unstopped).toMatch(
+          stray ? /同じプロセスグループ .*EPERM/ : /終わったことを確かめられません/,
+        );
+      } finally {
+        if (existsSync(pidFile)) cleanUp(process.kill.bind(process), Number(readFileSync(pidFile, "utf8")));
+      }
+    },
+  );
 });
 
 describe("processesUsingDir", () => {

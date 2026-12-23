@@ -1,8 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { ChildProcess, spawnSync } from "node:child_process";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { adapters } from "../src/agents.ts";
 import type { AgentSettings, RunConfig, TaskSpec } from "../src/config.ts";
 import { git } from "../src/git.ts";
@@ -20,7 +20,7 @@ import {
   WORKER_NOTE,
   worktreePath,
 } from "../src/orchestrator.ts";
-import type { OpenLog } from "../src/process.ts";
+import { type OpenLog, UNSTOPPED_CUT_REASON } from "../src/process.ts";
 import { Store } from "../src/store.ts";
 import { escapedChild, faultyLog, hasSetsid, initRepo, tempDir } from "./helpers.ts";
 
@@ -271,6 +271,66 @@ describe("runTasks", () => {
     });
     expect(record.tasks[0]).toMatchObject({ status: "error" });
     expect(record.tasks[0]?.error).toMatch(/起動できません.*ENOENT/);
+  });
+
+  test("検証を起動できなければ、不合格として再試行せずに error にする", async () => {
+    const record = await runTasks(config([task("a", "echo a > a.txt", { verify: "true", retries: 1 })]), {
+      taskFile: "k.yaml",
+      runId: "run-1",
+      onEvent: (e) => {
+        // 検証を起動する直前に作業ディレクトリを消し、起動を失敗させる (cwd がないと spawn が ENOENT になる)
+        if (e.type !== "task.verifying") return;
+        rmSync(worktreePath(repo, "run-1", "a"), { recursive: true });
+      },
+    });
+    const t = record.tasks[0];
+    expect(t?.status).toBe("error");
+    expect(t?.attempts).toHaveLength(1);
+    expect(t?.attempts[0]?.error).toMatch(/^検証コマンドを起動できません: spawn .*ENOENT$/);
+  });
+
+  test("止められないまま時間切れになったエージェントは error にし、理由とログの状態を残す", async () => {
+    let pid = 0;
+    const real = process.kill.bind(process);
+    const eperm = () => Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    const group = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      if (pid && Math.abs(target) === pid) throw eperm();
+      return real(target, signal);
+    });
+    const child = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess) {
+      this.emit("error", eperm());
+      return false;
+    });
+    class PidStore extends Store {
+      override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+        if (args[3].pid && args[3].pid > 1) pid = args[3].pid;
+        super.updateAttempt(...args);
+      }
+    }
+    const store = new PidStore(path.join(await tempDir("db"), "kantoku.db"));
+    try {
+      const { record } = await run(
+        config([task("a", "echo a > a.txt; sleep 30", { timeoutMinutes: 0.01, verify: "true", retries: 1 })]),
+        { store },
+      );
+      const t = record.tasks[0];
+      expect(pid).toBeGreaterThan(1);
+      expect(t).toMatchObject({ status: "error", diff: { files: 1 } });
+      expect(t?.error).toBe(
+        `0.01 分以内に終わりませんでした。プロセスを止められません: プロセス (pid ${pid}) に SIGKILL を送れず (EPERM)、終わったことを確かめられません。出力を最後まで読めません: ${UNSTOPPED_CUT_REASON}`,
+      );
+      expect(t?.attempts).toHaveLength(1);
+      expect(t?.attempts[0]).toMatchObject({
+        timedOut: true,
+        error: t?.error,
+        agentLog: { state: "cut", reason: UNSTOPPED_CUT_REASON },
+      });
+    } finally {
+      group.mockRestore();
+      child.mockRestore();
+      store.close();
+      if (pid > 1) real(-pid, "SIGKILL");
+    }
   });
 
   test("同じブランチがすでにあれば、そのタスクは error にして他は続ける", async () => {

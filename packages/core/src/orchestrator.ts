@@ -388,7 +388,8 @@ function joinReasons(...reasons: (string | undefined)[]): string | undefined {
 }
 
 /**
- * プロセスの結果をそのまま信じられないときのエラー。プロセスを記録できなかったとき、出力を最後まで読めなかったとき、
+ * プロセスの結果をそのまま信じられないときのエラー。プロセスを記録できなかったとき、
+ * 止めたことを確かめられないプロセスが残ったとき、出力を最後まで読めなかったとき、
  * ログが欠けたことを記録できなかったとき。
  * ログの書き込みに失敗しただけ (logError) で、そのことを記録できていれば、出力は読めているので結果はそのまま使い、
  * ここには含めない。
@@ -402,6 +403,8 @@ function ioFailure(res: ProcessResult): string | undefined {
   const unrecorded = res.logRecordError !== undefined;
   return joinReasons(
     res.recordError ? `プロセスを記録できません: ${res.recordError}` : undefined,
+    // まだ動いていて、worktree への書き込みを続けているかもしれない
+    res.unstopped ? `プロセスを止められません: ${res.unstopped}` : undefined,
     // 読むのをやめた原因 (出力を開いたまま残った子) を書く
     cause ? `出力を最後まで読めません: ${cause}` : undefined,
     // ログの書き込みの失敗は、それだけで記録もできていれば試行の結果を変えないので、ここには出てこない。
@@ -837,16 +840,18 @@ class TaskRunner {
             )
           : await runProcess({ command: task.verify, args: [], shell: true }, procOpts(attempt, "verify"));
       // 失敗の理由はここで一度だけ決め、試行の履歴と最終の結果に同じものを使う。
-      // 記録の失敗と、出力を最後まで読めなかったことがいちばん優先で、次が中断、その次が残った子による不合格
+      // 起動や記録の失敗、止められないプロセス、出力を最後まで読めなかったことがいちばん優先で、次が中断、その次が残った子による不合格
       // 時間切れ (締切を過ぎて起動しなかったときを含む) と重なったら、その理由も残す
-      // 起動の失敗と重なったら、エージェントのときと同じく、それも残す
-      const verifyIoError = ioFailure(verifyRes)
-        ? joinReasons(
-            verifyRes.timedOut ? verifyTimeLimitReason : undefined,
-            verifyRes.spawnError ? `検証コマンドを起動できません: ${verifyRes.spawnError}` : undefined,
-            ioFailure(verifyRes),
-          )
-        : undefined;
+      // 起動できなかったときは検証していないので、エージェントのときと同じくエラーにする (不合格として再試行しない)
+      const verifyIoFailure = ioFailure(verifyRes);
+      const verifyIoError =
+        verifyIoFailure || verifyRes.spawnError
+          ? joinReasons(
+              verifyRes.timedOut ? verifyTimeLimitReason : undefined,
+              verifyRes.spawnError ? `検証コマンドを起動できません: ${verifyRes.spawnError}` : undefined,
+              verifyIoFailure,
+            )
+          : undefined;
       const verifyAborted = verifyRes.aborted || opts.signal?.aborted === true;
       const strayFailed =
         !verifyIoError &&

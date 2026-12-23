@@ -1,7 +1,7 @@
-import { type ChildProcess, type ChildProcessByStdio, spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { createWriteStream, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { finished, type Readable, Writable } from "node:stream";
+import { finished, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 
 /**
@@ -29,6 +29,9 @@ export interface LogIssue {
 
 /** 出力を開いたまま残った子がいて、読むのをやめたときの理由 */
 export const OUTPUT_CUT_REASON = "別のプロセスグループに移った子が出力を開いたまま残っています";
+
+/** 止められないプロセスが残ったまま、出力が閉じるのを待たずに読むのをやめたときの理由 (何が残ったかは unstopped に書く) */
+export const UNSTOPPED_CUT_REASON = "プロセスを止められず、出力が閉じるのを待つのをやめました";
 
 /** 読むのをやめたログ (cut) の理由。読むのをやめた原因を先に書き、ログの書き込みにも失敗していれば、それを続けて書く */
 export function cutLogReason(cause: string, logError?: string): string {
@@ -134,8 +137,13 @@ export interface ProcessResult {
   signal: NodeJS.Signals | null;
   timedOut: boolean;
   aborted: boolean;
-  /** 起動できなかったとき (コマンドが見つからない等) のエラー */
+  /** 起動できなかったとき (コマンドが見つからない、ファイル記述子が足りない等) のエラー。起動したあとの失敗は入れない */
   spawnError?: string;
+  /**
+   * シグナルを送れない (権限が違うなど) プロセスがいて、止めたことを確かめられないまま結果を返すときの説明。
+   * プロセスはまだ動いていて、作業ディレクトリへの書き込みを続けているかもしれない
+   */
+  unstopped?: string;
   /** stdout と stderr を合わせた出力の末尾 */
   tail: string;
   /**
@@ -159,12 +167,13 @@ export interface ProcessResult {
    */
   logRecordIssue?: LogIssue;
   /**
-   * 先頭のプロセスが終わったあと closeGraceMs 待っても出力が閉じず、読むのをやめたとき true。
+   * 先頭のプロセスが終わったあと closeGraceMs 待っても出力が閉じず、読むのをやめたとき true
+   * (先頭のプロセスを止められず、終わるのを待たずに読むのをやめたときも true)。
    * 出力の残りは失われているので、events や tail は最後までそろっていない。ログにもその先はない。
    * そのときログの書き込みも進んでいなければ、logError も付く
    */
   outputCut?: boolean;
-  /** outputCut のとき、読むのをやめた原因 (残った子が出力を開いている) */
+  /** outputCut のとき、読むのをやめた原因 (残った子が出力を開いている、プロセスを止められない) */
   outputCutReason?: string;
   /**
    * 先頭のプロセスが終わった時点で、同じプロセスグループにまだ子が残っていて、止めたとき true。
@@ -204,6 +213,66 @@ function groupExists(pgid: number): boolean {
 }
 
 /**
+ * pid (負ならグループ) にシグナルを送れるかを、シグナル 0 で確かめる。
+ * 送れない理由のコード (EPERM など) を返す。送れるときと、もういないとき (ESRCH) は undefined
+ */
+function signalError(pid: number): string | undefined {
+  try {
+    process.kill(pid, 0);
+    return undefined;
+  } catch (err) {
+    return failureCode(err);
+  }
+}
+
+/** シグナルを送れなかった理由のコード。もういない (ESRCH) なら undefined */
+function failureCode(err: unknown): string | undefined {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === "ESRCH" ? undefined : (code ?? "理由は不明");
+}
+
+/** /proc/<pid>/stat から読んだ、プロセスの状態とグループ。読めなければ undefined */
+function readStat(procRoot: string, pid: string): { state: string | undefined; pgid: number } | undefined {
+  let stat: string;
+  try {
+    stat = readFileSync(`${procRoot}/${pid}/stat`, "utf8");
+  } catch {
+    return undefined;
+  }
+  // 「pid (コマンド名) 状態 親pid グループ ...」。コマンド名には空白や ) が入りうるので、最後の ) の後ろを読む
+  const fields = stat
+    .slice(stat.lastIndexOf(")") + 1)
+    .trim()
+    .split(/\s+/);
+  return { state: fields[0], pgid: Number(fields[2]) };
+}
+
+/** 終わって回収を待っている状態か */
+const isDead = (state: string | undefined) => state === "Z" || state === "X";
+
+/**
+ * グループの動いているメンバーに、シグナルを送れないものがいれば、その理由のコードを返す。
+ * kill(-pgid) は 1 つにでも送れれば成功するので、送れなかったメンバーがいたことは、1 つずつ確かめないと分からない。
+ * /proc を読めなければ確かめられないので undefined を返す
+ */
+function deniedMember(pgid: number): string | undefined {
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return undefined;
+  }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const stat = readStat("/proc", name);
+    if (!stat || stat.pgid !== pgid || isDead(stat.state)) continue;
+    const code = signalError(Number(name));
+    if (code) return code;
+  }
+  return undefined;
+}
+
+/**
  * /proc を 1 回読んだ結果。グループのメンバーの pid、動いているものがあったか、
  * 一覧に載っていたのに読む前に消えたプロセスがあったか
  */
@@ -216,21 +285,14 @@ function scanGroup(
   let vanished = false;
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
-    let stat: string;
-    try {
-      stat = readFileSync(`${procRoot}/${name}/stat`, "utf8");
-    } catch {
+    const stat = readStat(procRoot, name);
+    if (!stat) {
       // 読む間に終わったプロセス。グループのメンバーで、消える前に子を作っていたかもしれない
       vanished = true;
       continue;
     }
-    // 「pid (コマンド名) 状態 親pid グループ ...」。コマンド名には空白や ) が入りうるので、最後の ) の後ろを読む
-    const fields = stat
-      .slice(stat.lastIndexOf(")") + 1)
-      .trim()
-      .split(/\s+/);
-    if (Number(fields[2]) !== pgid) continue;
-    if (fields[0] !== "Z" && fields[0] !== "X") return { live: true, pids, vanished };
+    if (stat.pgid !== pgid) continue;
+    if (!isDead(stat.state)) return { live: true, pids, vanished };
     pids.add(name);
   }
   return { live: false, pids, vanished };
@@ -393,18 +455,22 @@ export function processesUsingDirs(
   return result;
 }
 
-function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+/** プロセスグループにシグナルを送る。1 つにも送れなければ、理由のコードを返す (もういないときは undefined) */
+function killGroup(child: ChildProcess, signal: NodeJS.Signals): string | undefined {
   // 親が終了していても、グループに孫プロセスが残っていることがあるので終了状態は見ない
-  if (child.pid === undefined) return;
+  if (child.pid === undefined) return undefined;
   try {
     // detached で起動しているので、負の pid でプロセスグループ全体に送る
     process.kill(-child.pid, signal);
-  } catch {
+    return undefined;
+  } catch (err) {
     try {
-      child.kill(signal);
+      // 権限がなくて送れないと、Node は例外を投げずに child の error を出す
+      if (child.kill(signal)) return undefined;
     } catch {
-      // すでに終了している
+      // このシグナルを送れない。理由は、グループに送ったときのものを返す
     }
+    return failureCode(err);
   }
 }
 
@@ -496,11 +562,20 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let logRecordError: string | undefined;
     let logRecordIssue: LogIssue | undefined;
     let strayKilled = false;
+    let unstopped: string | undefined;
+    let abandonTimer: NodeJS.Timeout | undefined;
     // 先頭が終わってグループを止めたあとは、もうシグナルを送らない。
     // グループが空になると番号が再利用され、別のプロセスグループに届くおそれがある
     let groupStopped = false;
     const kill = (signal: NodeJS.Signals) => {
-      if (!groupStopped) killGroup(child, signal);
+      if (groupStopped) return;
+      const failed = killGroup(child, signal);
+      if (signal !== "SIGKILL" || exit || child.pid === undefined) return;
+      // 先頭のプロセスに SIGKILL を送れなければ、終わるのを待っても、いつ終わるか分からない (sudo など)。
+      // グループのほかのメンバーに送れただけのこともあるので、先頭に送れるかは別に確かめる。
+      // 子が止まったために先頭も終わることがあるので、しばらく待ってから打ち切る
+      const code = failed ?? signalError(child.pid);
+      if (code) abandonTimer ??= setTimeout(() => abandon(code), closeGraceMs);
     };
     let exit: Pick<ProcessResult, "exitCode" | "signal" | "spawnError"> | undefined;
 
@@ -556,7 +631,9 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       opts.onEvent?.(event);
     });
 
-    let child: ChildProcessByStdio<null, Readable, Readable>;
+    // ファイル記述子が足りない (EMFILE、ENFILE) と、spawn は例外を投げずに stdout と stderr のない子を返し、あとで error を出す
+    // (型の上では null だが、そのときの値は undefined)
+    let child: ChildProcess;
     try {
       child = spawn(spec.command, spec.shell ? [] : spec.args, {
         cwd: opts.cwd,
@@ -570,6 +647,12 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       log.destroy();
       throw e;
     }
+    // error は、起動の失敗のほかに、child.kill がシグナルを送れなかったときにも届く (Node の仕様)。
+    // pid があれば起動はできているので、終わったものとして扱わない (送れなかったことは killGroup の戻り値で扱う)。
+    // 受け手がないまま error が届くと kantoku ごと落ちるので、ほかの処理より先に、起動の直後に付ける
+    child.on("error", (err) => {
+      if (child.pid === undefined) finish({ exitCode: null, signal: null, spawnError: err.message });
+    });
     active.add(child);
     const stop = () => {
       kill("SIGTERM");
@@ -613,7 +696,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     // 文字の途中でチャンクが切れても化けないよう、stdout と stderr を別々に復号する
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
-    const streams = [child.stdout, child.stderr];
+    const streams = [child.stdout, child.stderr].filter((s) => s != null);
     // ログの書き込みが追いつかないときは、両方の読み込みを止めてメモリーに溜めない
     let draining = false;
     const write = (chunk: Buffer) => {
@@ -627,13 +710,13 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         });
       }
     };
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       write(chunk);
       const s = outDecoder.write(chunk);
       appendTail(s);
       lines.push(s);
     });
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       write(chunk);
       appendTail(errDecoder.write(chunk));
     });
@@ -645,6 +728,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         exitCode: exit.exitCode,
         signal: exit.signal,
         ...(exit.spawnError ? { spawnError: exit.spawnError } : {}),
+        ...(unstopped ? { unstopped } : {}),
         ...(logError ? { logError } : {}),
         ...(recordError ? { recordError } : {}),
         ...(logRecordError ? { logRecordError } : {}),
@@ -680,6 +764,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       if (closeTimer) clearTimeout(closeTimer);
+      if (abandonTimer) clearTimeout(abandonTimer);
       opts.signal?.removeEventListener("abort", onAbort);
       const rest = outDecoder.end();
       appendTail(rest + errDecoder.end());
@@ -717,12 +802,29 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       setTimeout(watchLog, closeGraceMs).unref();
     };
 
-    child.on("error", (err) => finish({ exitCode: null, signal: null, spawnError: err.message }));
+    /** 先頭のプロセスを止められない。終わるのを待たずに、止められなかったことを結果に入れて返す */
+    const abandon = (code: string) => {
+      if (exit) return;
+      unstopped = `プロセス (pid ${child.pid}) に SIGKILL を送れず (${code})、終わったことを確かめられません`;
+      // 結果を返したあとは、このグループにシグナルを送らない
+      groupStopped = true;
+      // 出力がもう閉じていれば、読み残しはない
+      if (streams.some((s) => !s.readableEnded)) cut(UNSTOPPED_CUT_REASON);
+      draining = false;
+      for (const s of streams) s.destroy();
+      // 残ったプロセスが終わるまで、kantoku が終われなくなるのを防ぐ
+      child.unref();
+      finish({ exitCode: null, signal: null });
+    };
+
     // 出力を受け継いだ孫プロセスが残ると、パイプが閉じず close が来ない。先頭が終わった時点でグループごと止める
     child.on("exit", (code, signal) => {
+      // 止められずに結果を返したあとで終わった。結果はもう変えられない
+      if (exit) return;
       // 先頭が終わったあとは時間切れにしない。出力を待つ間に上限を過ぎても、正常な終了を timeout にしない
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (abandonTimer) clearTimeout(abandonTimer);
       // 先頭が後始末をせずに終わり、まだ動いている子が残っていたことを記録してから止める。
       // 回収待ちのゾンビだけなら、止める処理は残っていないので数えない
       let state = child.pid === undefined ? "none" : groupState(child.pid);
@@ -735,7 +837,16 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       strayKilled = state === "live";
       // グループに 1 つもいなければ送らない。グループ番号はもう空いていて、別のグループに再利用されうる
       // (ゾンビでも残っていれば番号は使われたままなので、送っても別のグループには届かない)
-      if (state !== "none") kill("SIGKILL");
+      const failed = state === "none" ? undefined : killGroup(child, "SIGKILL");
+      // 権限の違う子 (sudo で起動したものなど) は止められずに残る。止めたことにせず、残ったことを結果に入れる。
+      // Linux のほかでは、回収待ちのゾンビだけのグループにも EPERM が返ることがあり、動いているとは言えないので、これまでどおり扱う
+      if (state === "live" && child.pid !== undefined && process.platform === "linux") {
+        const denied = failed ?? deniedMember(child.pid);
+        if (denied) {
+          unstopped = `先頭のプロセスが終わったあと、同じプロセスグループ (${child.pid}) に SIGKILL を送れない (${denied}) プロセスが残っていました`;
+        }
+        if (failed) strayKilled = false;
+      }
       groupStopped = true;
       // 止めたグループは、2 回目の Ctrl-C などでまとめて止める対象から外す
       active.delete(child);
@@ -743,6 +854,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       // 待ち続けると実行の枠を返せないので、しばらく待って閉じなければ読むのをやめて返す
       // ログの書き込みが進んでいるかを見るため、待ち始めた時点で書けていた量を覚えておく
       let written = log.bytesWritten;
+      const cause = unstopped ? UNSTOPPED_CUT_REASON : OUTPUT_CUT_REASON;
       const giveUp = () => {
         if (draining) {
           // ログの書き込み待ちで読むのを止めているだけなら、読み終わるまで待ち直す
@@ -758,14 +870,14 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
           // - ログの書き込みが進んでいない
           // どちらも理由に入れ、出力を読み切れていないので、読むのをやめたこと (cut) として 1 回で知らせる
           logError ??= stalledLog();
-          cut(OUTPUT_CUT_REASON);
+          cut(cause);
           draining = false;
           log.destroy();
           for (const s of streams) s.destroy();
           finish({ exitCode: code, signal });
           return;
         }
-        cut(OUTPUT_CUT_REASON);
+        cut(cause);
         for (const s of streams) s.destroy();
         finish({ exitCode: code, signal });
       };
