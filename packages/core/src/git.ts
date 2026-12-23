@@ -337,9 +337,11 @@ export async function filledSubmodules(worktree: string, env?: NodeJS.ProcessEnv
     GIT_LITERAL_PATHSPECS: "0",
   };
   const { stdout, stderr } = await gitOutput(worktree, args, { ...env, ...empty }, { encoding: "latin1" });
-  checkOpened(stderr);
   const files = stdout.split("\0");
-  return links.filter((link) => files.some((f) => f.startsWith(`${link}/`) && f !== `${link}/`)).map(nameOf);
+  const filled = links.filter((link) => files.some((f) => f.startsWith(`${link}/`) && f !== `${link}/`));
+  // 1 つでも見つかっていれば、開けないディレクトリがあっても、見つかったほうを伝える
+  if (!filled.length) checkOpened(stderr);
+  return filled.map(nameOf);
 }
 
 /** git status の 1 行。submodule は「S...」の 4 文字、ふつうのファイルは「N...」。raw は、パスのバイト列 (UTF-8 とは限らない) を latin1 で読んだもの */

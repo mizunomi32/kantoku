@@ -106,7 +106,7 @@ async function registrationReason(
       return SUBMODULE;
     case "submodule-files":
       return {
-        text: "初期化していない submodule の場所にファイルがあるので残します",
+        text: "リポジトリのない submodule の場所にファイルがあるので残します",
         detail: `${sanitizeLine(lost.path)}。git status には出ないファイルです。残したいものを worktree の外へ移してから --force を付けてください。--force は、確かめずに消します`,
       };
     case "staged":

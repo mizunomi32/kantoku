@@ -716,7 +716,7 @@ describe("記録と置き場所を、そのまま信じない", () => {
 });
 
 describe("リポジトリのない submodule の場所", () => {
-  const KEPT = "初期化していない submodule の場所にファイルがあるので残します";
+  const KEPT = "リポジトリのない submodule の場所にファイルがあるので残します";
   /** alpha のコミットに、初期化していない submodule を持たせる。name は、シェルの printf に渡す形 */
   const addLink = async (name = "sub") => {
     const dir = wt("alpha");
@@ -759,6 +759,23 @@ describe("リポジトリのない submodule の場所", () => {
     execFileSync("sh", ["-c", "cd s*; echo work > work"], { cwd: dir });
     await expectAlphaKept(KEPT);
     expect(existsSync(dir)).toBe(true);
+  });
+
+  test("場所の名前に改行があっても、1 行で伝える", async () => {
+    const dir = await addLink("a\\nb");
+    await writeFile(path.join(dir, "a\nb", "work"), "work");
+    await expectAlphaKept(`${KEPT}: ${relOf("alpha")}（a\\nb。`);
+  });
+
+  test("開けないディレクトリがあっても、ファイルの見つかった場所を伝える", async () => {
+    const dir = await addLink();
+    await writeFile(path.join(dir, "sub", "work"), "work");
+    const res = await withGit(
+      `case "$*" in *"--others"*) echo "warning: could not open directory 'sub/x/': Permission denied" >&2;; esac`,
+      () => clean(),
+    );
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain(`${KEPT}: ${relOf("alpha")}（sub。`);
   });
 
   test("GIT_LITERAL_PATHSPECS があっても見落とさない", async () => {
