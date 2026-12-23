@@ -111,8 +111,9 @@ test("改行で終わっていない最後の行は、試行が終わったら�
 test("続きを読んで足した行には付いていかない。追いかけて足された行には付いていく", async () => {
   const rows = (n: number) =>
     Array.from({ length: n }, (_, i) => ({ key: String(i), text: `行${i}`, lines: 1, continued: false }));
+  const onAtEnd = vi.fn();
   const view = (n: number, hasLater: boolean) => (
-    <LogLines handle={createRef()} rows={rows(n)} formatted={false} hasLater={hasLater} onAtEnd={() => {}} />
+    <LogLines handle={createRef()} rows={rows(n)} formatted={false} hasLater={hasLater} onAtEnd={onAtEnd} />
   );
   const { rerender } = render(view(0, true));
   rerender(view(100, true));
@@ -122,6 +123,8 @@ test("続きを読んで足した行には付いていかない。追いかけ�
   await new Promise(requestAnimationFrame);
   // 続きを読んだら、終わりまで着いた
   rerender(view(200, false));
+  // 位置は変わらず、scroll のイベントも届かないが、もう末尾ではない
+  expect(onAtEnd).toHaveBeenLastCalledWith(false);
   await new Promise(requestAnimationFrame);
   expect(body().scrollTop).toBe(scrollTop);
 

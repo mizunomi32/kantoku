@@ -149,7 +149,11 @@ export function LogLines({
   useLayoutEffect(() => {
     const key = rows.at(-1)?.key;
     // 頼まれた続きが足された。末尾へのスクロールがまだ済んでいないと、足した分の末尾まで進むので、やめる
-    if (hadLater.current && key !== lastKey.current) virtualizer.cancelScroll();
+    if (hadLater.current && key !== lastKey.current) {
+      virtualizer.cancelScroll();
+      // 位置が変わらなければ scroll のイベントは届かないので、末尾でなくなったことをここで伝える
+      setAtEnd(isAtEnd());
+    }
     lastKey.current = key;
     hadLater.current = hasLater;
   });
