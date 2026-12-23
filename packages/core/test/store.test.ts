@@ -481,6 +481,24 @@ describe("Store", () => {
     expect(code).toBe(0);
   });
 
+  test("getRun は、読み取りの途中でトランザクションが終わっていても、元のエラーを投げる", async () => {
+    class BrokenRead extends Store {
+      protected override afterRunRowRead(): void {
+        // I/O エラーなどで、SQLite が自分でトランザクションを終わらせたのと同じ状態にする
+        this.db.exec("ROLLBACK");
+        throw new Error("読み取りの失敗");
+      }
+    }
+    const file = path.join(await tempDir("store"), "kantoku.db");
+    seed(open(file), "run", "2026-12-20T10:00:00.000Z", 111);
+    const store = new BrokenRead(file);
+    try {
+      expect(() => store.getRun("run")).toThrow("読み取りの失敗");
+    } finally {
+      store.close();
+    }
+  });
+
   test("新しい DB で別のプロセスが書き込みのロックを持っていても、外れるまで待って開く", async () => {
     const dir = await tempDir("store");
     const file = path.join(dir, "kantoku.db");

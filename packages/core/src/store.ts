@@ -599,7 +599,8 @@ export class Store {
     try {
       return this.readRun(runId);
     } finally {
-      this.db.exec("COMMIT");
+      // 読み取りの失敗で SQLite がトランザクションを終わらせていたら、COMMIT のエラーで元のエラーを隠さない
+      if (this.db.isTransaction) this.db.exec("COMMIT");
     }
   }
 
