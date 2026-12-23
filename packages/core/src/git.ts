@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, appendFile, mkdir, readFile, realpath, rm } from "node:fs/promises";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -107,27 +107,6 @@ export async function removeWorktree(
   }
   // 削除する Git の確認も、status.showUntrackedFiles=no などの設定で追跡していないファイルを見落とさないようにする
   await git(repo, ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", dir]);
-}
-
-/**
- * dir が、いまも repo の worktree か。git worktree remove が途中で失敗すると、登録と .git だけが消えて
- * ディレクトリーが残ることがある。そこで git を動かすと、外側のリポジトリの状態を答えてしまう
- */
-export async function isWorktree(repo: string, dir: string): Promise<boolean> {
-  try {
-    await access(path.join(dir, ".git"));
-  } catch {
-    return false;
-  }
-  const real = await realpath(dir);
-  const list = await git(repo, ["worktree", "list", "--porcelain"]);
-  return list.split("\n").some((line) => line === `worktree ${real}` || line === `worktree ${dir}`);
-}
-
-/** worktree ではなくなって残ったディレクトリーを、中身ごと消す。登録だけが残っていれば、それも片付ける */
-export async function removeLeftoverWorktree(repo: string, dir: string): Promise<void> {
-  await rm(dir, { recursive: true, force: true });
-  await git(repo, ["worktree", "prune"]);
 }
 
 export async function deleteBranch(repo: string, branch: string): Promise<void> {
