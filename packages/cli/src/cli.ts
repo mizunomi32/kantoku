@@ -268,7 +268,8 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           text,
           ...(concurrency !== undefined ? { concurrency } : {}),
           detach: values.detach === true,
-          // 動いている daemon に任せるだけなら、ここでは何も作らないので、root でも断らない
+          // 動いている daemon に任せるだけなら、この CLI は何も作らないので、root でも断らない
+          // (daemon が root で動いていれば root のファイルができるが、それは daemon start で許したもの)
           io: refusal ? { ...io, keepStale: true } : io,
           localRefused: refusal !== undefined,
         });
