@@ -75,6 +75,12 @@ export interface RunRecord {
   pid?: number;
   /** executeRun が動かし始めた時刻 (Store.claimRun)。まだ誰も動かしていなければ無い */
   claimedAt?: string;
+  /**
+   * recoverInterrupted がこの実行を片付けた時刻。動かしていたプロセスが落ちたあとに閉じた実行で、
+   * 別のプロセスグループに移った子孫などが worktree を使い続けていないことまでは確かめていない。
+   * clean は、それを確かめられない環境では、この印のある実行を --force なしでは片付けない
+   */
+  recoveredAt?: string;
   tasks: TaskRecord[];
 }
 
@@ -143,6 +149,9 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE runs ADD COLUMN pid INTEGER;
   ALTER TABLE attempts ADD COLUMN pid INTEGER;
   ALTER TABLE runs ADD COLUMN claimed_at TEXT;
+  `,
+  `
+  ALTER TABLE runs ADD COLUMN recovered_at TEXT;
   `,
 ];
 
@@ -288,6 +297,9 @@ export class Store {
   /**
    * 途中で止まった実行を片付ける。状態が running のままで、そのプロセスがもう動いていない実行を
    * interrupted にし、終わっていないタスクと試行も閉じる。実際に閉じた実行の ID を返す。
+   * 閉じた実行には recoveredAt を入れる。ここで確かめるのは記録にある親と試行のプロセスグループだけで、
+   * 別のグループに移った子孫や、試行として記録していない Git の処理が残っていないことは確かめていない。
+   * 残っていないかは、worktree を消すとき (clean) に確かめる。
    * daemon の起動時に呼ぶ。次の実行には触れない (安全側に倒す)。
    * - 同じマシンの別のプロセス (kantoku run --local など) が動かしている実行
    * - pid のない実行。pid を記録する前の版の CLI が、まだ動かしているかもしれないため
@@ -305,7 +317,7 @@ export class Store {
     const childPids = this.db.prepare(
       "SELECT pid FROM attempts WHERE run_id = ? AND ended_at IS NULL AND pid IS NOT NULL",
     );
-    const closed: string[] = [];
+    const stopped: string[] = [];
     for (const r of running) {
       const runId = str(r.id) as string;
       const pid = num(r.pid);
@@ -313,8 +325,14 @@ export class Store {
       const children = (childPids.all(runId) as Row[]).map((a) => num(a.pid) as number);
       // 起動しかけで pid が分からないものは、動いているかもしれないので残す
       if (children.some((pgid) => pgid === PID_SPAWNING || isGroupAlive(pgid))) continue;
-      if (this.closeRun(runId, endedAt)) closed.push(runId);
+      stopped.push(runId);
     }
+    if (!stopped.length) return [];
+    // まとめて閉じる。途中で失敗したときに一部だけを閉じると、閉じた実行の ID を呼び出し側に返せない
+    let closed: string[] = [];
+    this.transaction(() => {
+      closed = stopped.filter((runId) => this.closeRunRows(runId, endedAt, true));
+    });
     return closed;
   }
 
@@ -342,28 +360,35 @@ export class Store {
 
   /**
    * 実行を interrupted で閉じる。終わっていないタスクは interrupted にし、終わっていない試行には終了時刻を入れる。
-   * running でない実行には何もしない。閉じたら true
+   * running でない実行には何もしない。閉じたら true。
+   * recovered は、動かしていたプロセスが落ちたあとに外から閉じるとき (recoverInterrupted) に付け、recoveredAt を入れる
    */
-  closeRun(runId: string, endedAt: string): boolean {
+  closeRun(runId: string, endedAt: string, opts: { recovered?: boolean } = {}): boolean {
     let closed = false;
     this.transaction(() => {
-      const run = this.db
-        .prepare(
-          "UPDATE runs SET status = 'interrupted', ended_at = :endedAt WHERE id = :runId AND status = 'running'",
-        )
-        .run({ runId, endedAt });
-      closed = Number(run.changes) > 0;
-      if (!closed) return;
-      this.db
-        .prepare("UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL")
-        .run({ runId, endedAt });
-      this.db
-        .prepare(
-          "UPDATE tasks SET status = 'interrupted' WHERE run_id = :runId AND status IN ('pending', 'running', 'verifying')",
-        )
-        .run({ runId });
+      closed = this.closeRunRows(runId, endedAt, opts.recovered === true);
     });
     return closed;
+  }
+
+  /** closeRun の本体。トランザクションの中で呼ぶ */
+  private closeRunRows(runId: string, endedAt: string, recovered: boolean): boolean {
+    const run = this.db
+      .prepare(
+        `UPDATE runs SET status = 'interrupted', ended_at = :endedAt, recovered_at = :recoveredAt
+         WHERE id = :runId AND status = 'running'`,
+      )
+      .run({ runId, endedAt, recoveredAt: recovered ? endedAt : null });
+    if (Number(run.changes) === 0) return false;
+    this.db
+      .prepare("UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL")
+      .run({ runId, endedAt });
+    this.db
+      .prepare(
+        "UPDATE tasks SET status = 'interrupted' WHERE run_id = :runId AND status IN ('pending', 'running', 'verifying')",
+      )
+      .run({ runId });
+    return true;
   }
 
   updateTask(
@@ -524,6 +549,7 @@ export class Store {
       endedAt: str(run.ended_at),
       pid: num(run.pid),
       claimedAt: str(run.claimed_at),
+      recoveredAt: str(run.recovered_at),
       tasks,
     });
   }

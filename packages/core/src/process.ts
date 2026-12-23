@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createWriteStream, readdirSync, readFileSync } from "node:fs";
+import { createWriteStream, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 /** 起動するプロセスの指定 */
@@ -170,6 +171,116 @@ export function groupState(
     seen = scan.pids;
   }
   return "live";
+}
+
+/**
+ * ディレクトリ (その中を含む) を使っているプロセスの pid を返す。
+ * 作業ディレクトリ (cwd) がその中にあるものと、その中のファイルを開いているものを、/proc から探す。自分自身は数えない。
+ * スレッドごとに確かめ、どれかが使っていれば、そのプロセスの pid を 1 度だけ返す。
+ * 親が落ちたあと、別のプロセスグループやセッションに移って残った子孫も、cwd を引き継いでいれば見つかる。
+ *
+ * /proc を読めない環境 (macOS など) では確かめられないので undefined を返す (「誰もいない」とは区別する)。
+ * 自分の cwd を /proc から読めないときも、/proc が Linux のものでないか壊れているので undefined にする。
+ *
+ * 見つけられないもの:
+ * - cwd をよそへ移し、ファイルも開かずに、絶対パスで書き込むプロセス
+ * - 開いているファイルの表をほかのスレッドと分け、同じ番号の並びで違うファイルを開いているスレッド (processesUsingDirs の説明)
+ * - 別のユーザーのプロセスなど、cwd や開いているファイルを読む権限のないもの (いないものとして扱う)
+ * - マウント名前空間が違い、同じディレクトリが別のパスに見えているプロセス (コンテナーの中など)
+ * - 調べたあとに始まったプロセス、調べている間にできた子 (ある時点の一覧であり、削除と同時には確かめられない)
+ */
+export function processesUsingDir(dir: string, procRoot = "/proc"): number[] | undefined {
+  return processesUsingDirs([dir], procRoot)?.get(dir);
+}
+
+/**
+ * processesUsingDir を、いくつものディレクトリについて /proc を 1 度読むだけで行う。
+ * 渡したディレクトリごとに、使っているプロセスの pid を返す (誰もいなければ空の配列)。確かめられない環境では undefined。
+ * /proc を読む量はプロセスとスレッドと開いているファイルの数で決まるので、ディレクトリごとに読み直さない
+ */
+export function processesUsingDirs(
+  dirs: readonly string[],
+  procRoot = "/proc",
+): Map<string, number[]> | undefined {
+  let entries: string[];
+  try {
+    entries = readdirSync(procRoot);
+    readlinkSync(`${procRoot}/${process.pid}/cwd`);
+  } catch {
+    return undefined;
+  }
+  // 同じディレクトリを 2 度渡されても、pid を 2 度返さない
+  const unique = [...new Set(dirs)];
+  // /proc のリンクは解決済みのパスを指すので、比べる側もシンボリックリンクを解決する
+  const reals = unique.map((dir) => {
+    try {
+      return realpathSync(dir);
+    } catch {
+      return path.resolve(dir);
+    }
+  });
+  /** hits に、target を中に含むディレクトリの番号を足す */
+  const match = (target: string, hits: Set<number>) => {
+    reals.forEach((real, i) => {
+      // ルートだけは、初めから区切りで終わっている
+      const prefix = real.endsWith(path.sep) ? real : `${real}${path.sep}`;
+      if (target === real || target.startsWith(prefix)) hits.add(i);
+    });
+  };
+  /** base (/proc/<pid> か /proc/<pid>/task/<tid>) の cwd を調べる */
+  const scanCwd = (base: string, hits: Set<number>) => {
+    try {
+      match(readlinkSync(`${base}/cwd`), hits);
+    } catch {
+      // 読む間に終わった、読む権限がない、先頭のスレッドだけが終わっている。開いているファイルは別に確かめる
+    }
+  };
+  /**
+   * base の開いているファイルを調べる。seen は、同じプロセスのほかのスレッドですでに調べた表の、番号の一覧。
+   * ふつうスレッドは 1 つの表を共有していて、スレッドごとに読み直すと、スレッドの数だけ同じリンクを読むことになる
+   * (数百スレッド × 数千ファイルで数秒かかる)。共有しているかは /proc から分からないので、番号の一覧が
+   * すでに調べたものと同じなら同じ表とみなして読まない。表を分けたスレッドが、ほかのスレッドと同じ番号の並びで
+   * 違うファイルを開いている場合だけは見落とす
+   */
+  const scanFds = (base: string, hits: Set<number>, seen: Set<string>) => {
+    let fds: string[];
+    try {
+      fds = readdirSync(`${base}/fd`);
+    } catch {
+      return;
+    }
+    const listing = fds.join(",");
+    if (seen.has(listing)) return;
+    seen.add(listing);
+    for (const fd of fds) {
+      try {
+        match(readlinkSync(`${base}/fd/${fd}`), hits);
+      } catch {
+        // 読む間に閉じられた
+      }
+    }
+  };
+  const result = new Map<string, number[]>(unique.map((dir) => [dir, []]));
+  for (const pid of entries) {
+    if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+    const hits = new Set<number>();
+    const seen = new Set<string>();
+    // スレッドごとに確かめる。先頭のスレッドだけが終わったプロセスは /proc/<pid>/cwd を読めず、/proc/<pid>/fd も空に見えるが、
+    // 残りのスレッドは task/<tid> の下で見える。スレッドは cwd も、開いているファイルの表も別々に持てる
+    let bases: string[];
+    try {
+      bases = readdirSync(`${procRoot}/${pid}/task`).map((tid) => `${procRoot}/${pid}/task/${tid}`);
+    } catch {
+      // task を読めなければ、プロセスの項目だけを見る
+      bases = [`${procRoot}/${pid}`];
+    }
+    for (const base of bases) {
+      scanCwd(base, hits);
+      scanFds(base, hits, seen);
+    }
+    for (const i of hits) result.get(unique[i] as string)?.push(Number(pid));
+  }
+  return result;
 }
 
 function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
