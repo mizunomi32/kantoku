@@ -72,6 +72,9 @@ export function useLive(runId: string | undefined, enabled: boolean): Live {
 /** イベントが届かないときに、読み直す間隔 */
 export const POLL_MS = 5000;
 
+/** 記録のない実行を探す間隔。記録ができる前に、画面を開いていることがある */
+export const MISSING_POLL_MS = 10_000;
+
 /**
  * 一定の間隔での読み直し (useQuery の refetchInterval)。イベントが届いている間は otherwise にする。
  * まだ 1 度も読めていないときは、待てば読めるかもしれない失敗のときだけ読み直す
@@ -81,7 +84,8 @@ export const pollInterval =
   // biome-ignore lint/suspicious/noExplicitAny: どの Query でも使う
   ({ state }: Query<any, Error, any, any>): number | false => {
     if (state.data === undefined) {
-      return state.error instanceof ApiFailure && state.error.status < 500 ? false : POLL_MS;
+      if (!(state.error instanceof ApiFailure) || state.error.status >= 500) return POLL_MS;
+      return state.error.code === "run_not_found" ? MISSING_POLL_MS : false;
     }
     return live === "live" || live === "connecting" ? otherwise : POLL_MS;
   };

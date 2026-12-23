@@ -2,6 +2,7 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { nextLive } from "../src/api/live.ts";
 import type { Run, Task } from "../src/api/records.ts";
 import { App } from "../src/app.tsx";
 import { taskViews } from "../src/pages/run-detail.tsx";
@@ -362,6 +363,8 @@ describe("詳細に出す内容", () => {
     expect(prompt.tabIndex).toBe(0);
     fireEvent.click(screen.getByRole("button", { name: "残りの 490,003 文字も表示する" }));
     expect(prompt.textContent).toMatch(/終わり$/);
+    // 押したボタンは消えるので、続きを読めるように本文に移す
+    expect(document.activeElement).toBe(prompt);
   });
 
   test("ブランチ名をコピーする。クリップボードを使えなければ、選択して伝える", async () => {
@@ -400,12 +403,76 @@ describe("詳細に出す内容", () => {
     expect(document.activeElement).toBe(filters.getByRole("button", { name: "実行中 0" }));
   });
 
-  test("記録がなければ、そう伝える。読み直しは続けない", async () => {
+  test("記録がなければ、そう伝えたまま、ゆっくり探し続ける。できたら、開き直さなくても出す", async () => {
     const daemon = fakeDaemon();
-    await open("/runs/nope");
+    await open("/runs/r1");
+    const back = screen.getByRole("link", { name: "実行の一覧" });
+    back.focus();
+    // 読んでいる途中も含めて、表示を変えない
+    const observer = new MutationObserver(() => {});
+    observer.observe(screen.getByRole("main"), { childList: true, characterData: true, subtree: true });
+    await advance(30_000);
+    expect(observer.takeRecords()).toEqual([]);
+    observer.disconnect();
     expect(screen.getByText("この実行の記録はありません")).toBeDefined();
+    expect(daemon.reads).toBeGreaterThanOrEqual(3);
+    expect(daemon.reads).toBeLessThanOrEqual(4);
+    daemon.runs = [record()];
+    await advance(10_000);
+    expect(screen.queryByText("この実行の記録はありません")).toBeNull();
+    expect(text()).toContain("完了");
+    expect(document.activeElement).toBe(back);
+  });
+
+  test("断られて読めないとき (400) は、読み直しを続けない", async () => {
+    let reads = 0;
+    stubFetch(({ url }) => {
+      if (url.includes("/api/health")) return Response.json(health);
+      reads += 1;
+      return apiFailure(400, "invalid_request");
+    });
+    await open("/runs/r1");
     await advance(60_000);
-    expect(daemon.reads).toBe(1);
+    expect(reads).toBe(1);
+  });
+
+  test("絞り込んでいても、フォーカスのあるタスクは消さない。フォーカスが離れたら、次の更新で消える", async () => {
+    const at = (a: Task["status"]) =>
+      record({ status: "running", endedAt: undefined, tasks: [task("a", { status: a }), task("b")] });
+    const daemon = fakeDaemon(at("running"));
+    await open("/runs/r1");
+    fireEvent.click(screen.getByRole("button", { name: "実行中 1" }));
+    const row = screen.getByRole("button", { name: "a" });
+    row.focus();
+    daemon.runs = [at("failed")];
+    daemon.send("task.finished", { type: "task.finished" });
+    await advance(3000);
+    expect(document.activeElement).toBe(row);
+    expect(document.querySelector(".task .status")?.textContent).toBe("検証失敗");
+    screen.getByRole("button", { name: "実行中 0" }).focus();
+    daemon.runs = [at("error")];
+    daemon.send("task.finished", { type: "task.finished" });
+    await advance(3000);
+    expect(screen.queryByRole("button", { name: "a" })).toBeNull();
+  });
+
+  test("ログが欠けていることは、開かなくても分かる", async () => {
+    const attempts = [{ attempt: 1, startedAt: START, endedAt: START, verifyLog: { state: "cut" as const } }];
+    fakeDaemon(record({ tasks: [task("a", { attempts }), task("b")] }));
+    await open("/runs/r1");
+    expect(screen.getAllByText("欠けているかもしれないログがあります")).toHaveLength(1);
+  });
+
+  test("動いている実行の、待っているタスクは、まだ始まっていないと伝える", async () => {
+    fakeDaemon(
+      record({
+        status: "running",
+        endedAt: undefined,
+        tasks: [task("a", { status: "pending", attempts: [] })],
+      }),
+    );
+    await open("/runs/r1");
+    expect(text()).toContain("まだ始まっていません");
   });
 });
 
@@ -439,6 +506,34 @@ describe("詳細の更新", () => {
     await open("/runs/r1");
     expect(screen.getByRole("link", { name: "エージェントのログ（試行 1）" })).toBeDefined();
     expect(text()).not.toContain("終了コード");
+  });
+
+  test("終わったことは 1 度だけ読み上げ、タスクごとの変化は読み上げない", async () => {
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1");
+    const announced = () => document.querySelector("main > [role=status]")?.textContent;
+    expect(announced()).toBe("");
+    daemon.runs = [{ ...running(), tasks: [task("a", { status: "failed" }), task("b")] }];
+    daemon.send("task.finished", { type: "task.finished" });
+    await advance(2000);
+    expect(announced()).toBe("");
+    daemon.runs = [record({ tasks: [task("a", { status: "failed" }), task("b")] })];
+    daemon.send("run.finished", { type: "run.finished" });
+    await advance(2000);
+    expect(announced()).toBe("実行が終わりました（完了、1 / 2 成功）");
+  });
+
+  test("初めから終わっている実行では、終わったことを読み上げない", async () => {
+    fakeDaemon(record());
+    await open("/runs/r1");
+    expect(document.querySelector("main > [role=status]")?.textContent).toBe("");
+  });
+
+  test.each(["/", "/runs/r1"])("イベントを受け取れなくなったら、読み上げでも伝える: %s", async (path) => {
+    const daemon = fakeDaemon(running());
+    daemon.refuseEvents = () => apiFailure(400, "invalid_request");
+    await open(path);
+    expect(document.querySelector("main > [role=status]")?.textContent).toContain("イベントを受け取れない");
   });
 
   test("reset が届いたら、取り直す", async () => {
@@ -508,6 +603,14 @@ describe("詳細の更新", () => {
   });
 });
 
+test("1 度切れただけでは、つながらないことにしない", () => {
+  const waiting = (failures: number) =>
+    ({ kind: "waiting", reason: "error", failures, error: new Error("x") }) as const;
+  expect(nextLive("live", waiting(1))).toBe("live");
+  expect(nextLive("live", waiting(2))).toBe("lost");
+  expect(nextLive("lost", { kind: "open" })).toBe("live");
+});
+
 describe("詳細とログの行き来", () => {
   const running = () =>
     record({ status: "running", endedAt: undefined, tasks: [task("a", { status: "running" }), task("b")] });
@@ -537,6 +640,51 @@ describe("詳細とログの行き来", () => {
     expect(openStreams(daemon)).toEqual({ events: 1, logs: 0 });
     expect(document.activeElement).toBe(screen.getByRole("link", { name: link }));
     expect(screen.queryByRole("button", { name: "b" })).toBeNull();
+  });
+
+  test("ログの画面で種類を切り替えてから戻っても、押したタスクのリンクにフォーカスを置く", async () => {
+    fakeDaemon(running());
+    const router = await open("/runs/r1");
+    toggle("a");
+    fireEvent.click(screen.getByRole("link", { name: link }));
+    await advance(100);
+    fireEvent.click(screen.getByRole("link", { name: "検証" }));
+    await advance(100);
+    expect(router.state.location.search).toMatchObject({ kind: "verify" });
+    act(() => router.history.back());
+    await advance(100);
+    expect(document.activeElement).toBe(screen.getByRole("link", { name: link }));
+  });
+
+  test("戻ったとき、押したリンクが画面の外にあれば、本文にフォーカスを置く", async () => {
+    fakeDaemon(running());
+    const router = await open("/runs/r1");
+    toggle("a");
+    fireEvent.click(screen.getByRole("link", { name: link }));
+    await advance(100);
+    const rect = { top: 5000, bottom: 5020 } as DOMRect;
+    const spy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(rect);
+    act(() => router.history.back());
+    await advance(100);
+    spy.mockRestore();
+    expect(document.activeElement).toBe(screen.getByRole("main"));
+  });
+
+  test("戻ったら、見ていたスクロールの位置に戻す", async () => {
+    fakeDaemon(running());
+    const scrollTo = vi.fn();
+    vi.stubGlobal("scrollTo", scrollTo);
+    const router = await open("/");
+    vi.stubGlobal("scrollY", 700);
+    window.dispatchEvent(new Event("scroll"));
+    document.dispatchEvent(new Event("scroll"));
+    await advance(200);
+    fireEvent.click(screen.getByRole("link", { name: "r1" }));
+    await advance(200);
+    scrollTo.mockClear();
+    act(() => router.history.back());
+    await advance(200);
+    expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 700 }));
   });
 
   test("ログの画面も、イベントごとには取り直さない", async () => {

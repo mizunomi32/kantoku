@@ -1,4 +1,4 @@
-import { TASK_STATUS_LABEL } from "@kantoku/shared";
+import { RUN_STATUS_LABEL, TASK_STATUS_LABEL } from "@kantoku/shared";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -8,9 +8,9 @@ import type { Run } from "../api/records.ts";
 import { ApiText } from "../components/api-text.tsx";
 import { CopyText } from "../components/copy-text.tsx";
 import { ErrorNotice, Loading } from "../components/feedback.tsx";
-import { LiveStatus } from "../components/live-status.tsx";
+import { Announcement, LiveStatus, lostText } from "../components/live-status.tsx";
 import { Page } from "../components/page.tsx";
-import { RunStatusLabel, TaskStatusLabel } from "../components/record-status.tsx";
+import { RunStatusLabel, recordLabel, TaskStatusLabel } from "../components/record-status.tsx";
 import { RunActions } from "../components/run-actions.tsx";
 import { RunUnavailable } from "../components/run-unavailable.tsx";
 import { TaskItem } from "../components/task-item.tsx";
@@ -22,11 +22,17 @@ import { shellCommand } from "../text/shell.ts";
 /** 1 つの実行。runId が変わったら、key で作り直す */
 export function RunDetailPage({ runId }: { runId: string }) {
   const { run, live, error, refetch } = useRun(runId);
+  const [wasRunning, setWasRunning] = useState(false);
+  const running = run?.status === "running";
+  if (running && !wasRunning) setWasRunning(true);
   return (
     <Page title={`実行 ${runId}`}>
       <p className="back">
         <Link to="/">実行の一覧</Link>
       </p>
+      <Announcement>
+        {running ? lostText(live) : run && wasRunning && `実行が終わりました（${runSummary(run)}）`}
+      </Announcement>
       {!run && error && <RunUnavailable error={error} onRetry={refetch} />}
       {!run && !error && <Loading />}
       {run && (
@@ -54,6 +60,9 @@ export function RunDetailPage({ runId }: { runId: string }) {
     </Page>
   );
 }
+
+const runSummary = (run: Run) =>
+  `${recordLabel(RUN_STATUS_LABEL, run.status)}、${run.tasks.filter((t) => t.status === "passed").length} / ${run.tasks.length} 成功`;
 
 function RunFacts({ run }: { run: Run }) {
   const { data: health } = useQuery(healthQuery);
@@ -148,9 +157,12 @@ function Tasks({ run }: { run: Run }) {
     const order = Object.keys(TASK_STATUS_LABEL);
     return [...counts].sort(([a], [b]) => order.indexOf(a) - order.indexOf(b));
   }, [run.tasks, filter]);
-  // 読んでいる途中のタスクは、状態が変わっても消さない
+  // 読んでいる途中のタスクと、フォーカスのあるタスクは、状態が変わっても消さない
+  const focused = document.activeElement?.closest<HTMLElement>("[data-task]")?.dataset.task;
   const shown =
-    filter === undefined ? run.tasks : run.tasks.filter((t) => t.status === filter || open.has(t.id));
+    filter === undefined
+      ? run.tasks
+      : run.tasks.filter((t) => t.status === filter || open.has(t.id) || t.id === focused);
   return (
     <>
       <h2>タスク</h2>

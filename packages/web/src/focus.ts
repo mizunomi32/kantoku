@@ -12,10 +12,15 @@ export function moveFocusOnNavigation(router: AnyRouter): void {
     // 押したリンクが枠にあれば、消えていない
     if (document.activeElement !== document.body && document.activeElement !== main) return;
     const back = toLocation.state.__TSR_index < fromLocation.state.__TSR_index;
-    const link = [...((back && main?.querySelectorAll("a")) || [])].find((a) => {
+    const visible = [...((back && main?.querySelectorAll("a")) || [])].filter((a) => {
       const { top, bottom } = a.getBoundingClientRect();
-      return a.getAttribute("href") === fromLocation.href && top >= 0 && bottom <= window.innerHeight;
+      return top >= 0 && bottom <= window.innerHeight;
     });
+    // ログの画面で試行や種類を切り替えていると、? より後ろは、押したリンクと違う
+    const path = (href: string | null) => href?.split("?")[0];
+    const link =
+      visible.find((a) => a.getAttribute("href") === fromLocation.href) ??
+      visible.find((a) => path(a.getAttribute("href")) === path(fromLocation.href));
     (link ?? main)?.focus({ preventScroll: true });
   });
 }

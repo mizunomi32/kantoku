@@ -7,7 +7,7 @@ import type { RunSummary } from "../api/records.ts";
 import { useSteadyError } from "../api/steady-error.ts";
 import { ApiText } from "../components/api-text.tsx";
 import { Empty, ErrorNotice, Loading } from "../components/feedback.tsx";
-import { LiveStatus } from "../components/live-status.tsx";
+import { Announcement, LiveStatus, lostText } from "../components/live-status.tsx";
 import { Page } from "../components/page.tsx";
 import { RunStatusLabel } from "../components/record-status.tsx";
 import { DateTime, Elapsed, FreshContext } from "../components/time.tsx";
@@ -29,6 +29,7 @@ export function RunsPage() {
   const runs = query.data?.runs;
   return (
     <Page title="実行の一覧">
+      <Announcement>{lostText(live)}</Announcement>
       {!runs && error && (
         <ErrorNotice title="実行の一覧を読めませんでした" error={error} onRetry={query.refetch} />
       )}

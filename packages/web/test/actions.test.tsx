@@ -140,9 +140,34 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+test.each([
+  ["再実行", record(), "再実行…", "2 件のタスクを動かす", "再実行が始まったか、分かりません", 50_000],
+  ["取り消し", running(), "実行を止める…", "実行を止める", "取り消しが届いたか、分かりません", 15_000],
+] as const)(
+  "%s の応答がいつまでも来なくても（接続の空き待ちなど）、時間を切って伝える",
+  async (_, run, opener, confirm, title, ms) => {
+    const daemon = fakeDaemon(run);
+    daemon.intercept = () => new Promise(() => {});
+    // 本物の AbortSignal.timeout は、止めた時計では進まない
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((after) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("", "TimeoutError")), after);
+      return controller.signal;
+    });
+    await open();
+    await ask(opener);
+    press(confirm);
+    await advance(ms);
+    const { textContent } = screen.getByRole("alert");
+    expect(textContent).toContain(title);
+    expect(textContent).toContain("時間内に応答がありませんでした");
+  },
+);
 
 describe("再実行", () => {
   test("費用と、動かすタスクを確かめてから、成功しなかったものだけを動かし、新しい実行に移る", async () => {

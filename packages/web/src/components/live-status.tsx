@@ -2,11 +2,26 @@ import type { ReactNode } from "react";
 import type { Live } from "../api/live.ts";
 import { ErrorNotice } from "./feedback.tsx";
 
+const LOST = "イベントを受け取れないので、5 秒ごとに読み直しています";
 const LIVE_TEXT: Partial<Record<Live, string>> = {
   live: "変化があると、自動で更新します",
-  lost: "イベントを受け取れないので、5 秒ごとに読み直しています",
-  failed: "イベントを受け取れないので、5 秒ごとに読み直しています",
+  lost: LOST,
+  failed: LOST,
 };
+
+export const lostText = (live: Live) => (live === "lost" || live === "failed" ? LOST : undefined);
+
+/**
+ * 読み上げだけで伝える、画面の大きな変化 (実行の終わりなど)。文が変わったときに読まれるように、空でも置いておく。
+ * タスクごとの変化は、数が多いので読ませない
+ */
+export function Announcement({ children }: { children: ReactNode }) {
+  return (
+    <p className="visually-hidden" role="status">
+      {children}
+    </p>
+  );
+}
 
 /**
  * 表示している内容が、いまの状態かどうか。止まったときも、最後に読めた内容は残したまま、その上に出す。

@@ -102,8 +102,11 @@ const reruns = new States<RerunState>((runId) => {
 });
 const cancels = new States<CancelState>();
 
-/** 1 回の要求で、応答を待つ時間。CLI と同じ */
-const RERUN_TIMEOUT_MS = 15_000;
+/**
+ * 1 回の要求で、応答を待つ時間。CLI と同じ。ブラウザの接続の空きを待つ時間も含むので、
+ * ほかの窓が接続を使い切っていても、いつまでも待たずに失敗を伝える
+ */
+const TIMEOUT_MS = 15_000;
 export const RERUN_RETRY_MS = 1000;
 /** 自動で送る回数。CLI と同じ */
 export const RERUN_ATTEMPTS = 3;
@@ -123,7 +126,7 @@ async function postRerun(runId: string, { key, tasks }: RerunRequest): Promise<s
   const { runId: started } = await call(
     api.runs[":runId"].rerun.$post(
       { param: { runId: encodeURIComponent(runId) }, json: tasks ? { tasks } : {} },
-      { headers: { "Idempotency-Key": key }, init: { signal: AbortSignal.timeout(RERUN_TIMEOUT_MS) } },
+      { headers: { "Idempotency-Key": key }, init: { signal: AbortSignal.timeout(TIMEOUT_MS) } },
     ),
     (b) => typeof b.runId === "string" && b.runId !== "",
   );
@@ -204,7 +207,10 @@ export async function cancelRun(runId: string): Promise<void> {
   cancels.set(runId, { kind: "sending" });
   try {
     await call(
-      api.runs[":runId"].cancel.$post({ param: { runId: encodeURIComponent(runId) } }),
+      api.runs[":runId"].cancel.$post(
+        { param: { runId: encodeURIComponent(runId) } },
+        { init: { signal: AbortSignal.timeout(TIMEOUT_MS) } },
+      ),
       (b) => typeof b.runId === "string",
     );
     cancels.set(runId, { kind: "stopping" });

@@ -412,7 +412,7 @@ h4 {
   overflow-wrap: anywhere;
 }
 
-.task-row + .task-warn {
+.task > .task-warn {
   padding-left: 1.4rem;
 }
 
@@ -554,6 +554,19 @@ dialog h2 {
   margin-top: 1.25rem;
 }
 
+/* 横に並べる列が入りきらない幅。列の幅の合計より、十分に広いところで切り替える */
+@media (max-width: 52rem) {
+  .run {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .runs .row-link,
+  .runs .muted {
+    flex-basis: 100%;
+  }
+}
+
 @media (max-width: 30rem) {
   main {
     padding: 1.25rem 1rem 3rem;
@@ -582,13 +595,6 @@ dialog h2 {
     margin-top: 0;
   }
 
-  .run {
-    display: flex;
-    flex-wrap: wrap;
-  }
-
-  .runs .row-link,
-  .runs .muted,
   .task-row h3 {
     flex-basis: 100%;
   }

@@ -10,6 +10,9 @@ import { TaskStatusLabel } from "./record-status.tsx";
 import { TaskLogLink } from "./task-log-link.tsx";
 import { DateTime, Elapsed } from "./time.tsx";
 
+const isLossy = (log: Attempt["agentLog"]): boolean =>
+  log !== undefined && Object.hasOwn(LOG_STATE_LABEL, log.state);
+
 /** 折りたたんだ行に出すエラーの長さ。続きは、開くと読める */
 const ERROR_PREVIEW_CHARS = 200;
 
@@ -33,7 +36,7 @@ export const TaskItem = memo(function TaskItem({
   const cost = taskCost(task);
   const active = runRunning && isUnfinished(task.status);
   return (
-    <li className="task">
+    <li className="task" data-task={task.id}>
       <div className="task-row">
         <h3>
           <button
@@ -74,6 +77,9 @@ export const TaskItem = memo(function TaskItem({
       )}
       {!open && task.attempts.some((a) => a.unstopped !== undefined) && (
         <p className="task-warn">止められなかったプロセスがあります</p>
+      )}
+      {!open && task.attempts.some((a) => isLossy(a.agentLog) || isLossy(a.verifyLog)) && (
+        <p className="task-warn">欠けているかもしれないログがあります</p>
       )}
       {open && (
         <div className="task-detail" id={detailId}>
@@ -235,7 +241,7 @@ function AttemptItem({
       </p>
       {(["agent", "verify"] as const).map((kind) => {
         const log = kind === "agent" ? a.agentLog : a.verifyLog;
-        if (!log || !Object.hasOwn(LOG_STATE_LABEL, log.state)) return null;
+        if (!log || !isLossy(log)) return null;
         return (
           <p key={kind} className="task-warn">
             {LOG_KIND_LABEL[kind]}のログは{LOG_STATE_LABEL[log.state as keyof typeof LOG_STATE_LABEL]}
