@@ -312,6 +312,79 @@ describe("runTasks", () => {
     expect(t?.attempts[0]?.error).toMatch(/^検証コマンドを起動できません: spawn .*ENOENT$/);
   });
 
+  describe("再試行のエージェントが失敗したときの差分", () => {
+    const worktree = () => worktreePath(repo, "run-1", "a");
+    /** 1 回目は変更して検証に落ち、2 回目は起動の前に beforeRetry を呼ぶ。missing なら 2 回目は起動できない */
+    const retry = async (beforeRetry: () => void, missing: boolean, store?: Store) => {
+      const record = await runTasks(config([task("a", "echo a > a.txt", { verify: "false", retries: 1 })]), {
+        taskFile: "k.yaml",
+        runId: "run-1",
+        ...(store ? { store } : {}),
+        adapters: {
+          ...adapters,
+          command: {
+            ...adapters.command,
+            command: (ctx) =>
+              missing && ctx.attempt === 2
+                ? { command: "/no/such/agent", args: [], shell: false }
+                : adapters.command.command(ctx),
+          },
+        },
+        onEvent: (e) => {
+          if (e.type === "task.attempt" && e.attempt === 2) beforeRetry();
+        },
+      });
+      const t = record.tasks[0];
+      expect(t?.status).toBe("error");
+      expect(t?.attempts).toHaveLength(2);
+      expect(t?.attempts[1]?.endedAt).toBeDefined();
+      return t;
+    };
+    /** worktree の .git を壊し、git を失敗させる */
+    const breakGit = () => writeFileSync(path.join(worktree(), ".git"), "broken\n");
+
+    test("入出力のエラーで終わり、git も失敗したら、前の試行で数えた差分を残す", async () => {
+      class NoRetryPid extends Store {
+        override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+          if (args[2] === 2 && (args[3].pid ?? 0) > 0) throw new Error("pid を書けない");
+          super.updateAttempt(...args);
+        }
+      }
+      const store = new NoRetryPid(path.join(await tempDir("db"), "kantoku.db"));
+      try {
+        const t = await retry(breakGit, false, store);
+        expect(t?.error).toMatch(
+          /^プロセスを記録できません: pid を書けない。変更のコミットか差分の集計に失敗しました: git /,
+        );
+        expect(t?.diff).toEqual({ files: 1, insertions: 1, deletions: 0, commits: 1 });
+      } finally {
+        store.close();
+      }
+    });
+
+    test("起動できず、git も失敗したら、両方の理由を書き、前の試行で数えた差分を残す", async () => {
+      const t = await retry(breakGit, true);
+      expect(t?.error).toMatch(
+        /^エージェントを起動できません: spawn .*ENOENT。変更のコミットか差分の集計に失敗しました: git /,
+      );
+      expect(t?.diff).toEqual({ files: 1, insertions: 1, deletions: 0, commits: 1 });
+    });
+
+    test("起動できなくても、git が動けば数え直し、kantoku がしていないコミットも含める", async () => {
+      const t = await retry(() => {
+        writeFileSync(path.join(worktree(), "b.txt"), "b\n");
+        for (const args of [
+          ["add", "b.txt"],
+          ["commit", "-qm", "b"],
+        ]) {
+          expect(spawnSync("git", args, { cwd: worktree() }).status).toBe(0);
+        }
+      }, true);
+      expect(t?.error).toMatch(/^エージェントを起動できません: spawn .*ENOENT$/);
+      expect(t?.diff).toEqual({ files: 2, insertions: 2, deletions: 0, commits: 2 });
+    });
+  });
+
   test("引数が長すぎて起動できないときも、エージェントと検証のどちらを起動できなかったかを書く", async () => {
     // Linux の 1 つの引数の上限 (128 KiB) も、macOS の全体の上限 (1 MiB) も超える
     const long = `true ${"x".repeat(2 * 1024 * 1024)}`;

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { MAX_LOG_REASON_CHARS, MIGRATIONS, normalizeLogReason, PID_SPAWNING, Store } from "../src/store.ts";
 import { tempDir } from "./helpers.ts";
 
@@ -521,6 +521,79 @@ describe("Store", () => {
     expect(store.db.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(store.db.prepare("PRAGMA user_version").get()).toEqual({ user_version: MIGRATIONS.length });
     expect((await exited)[0]).toBe(0);
+  });
+
+  test("WAL への切り替えは、途中でロックの種類が変わっても 5 秒を上限にし、終わったら busy_timeout を 5 秒にする", () => {
+    // 時計を差し替え、実際には待たずに確かめる。別の接続が、4.5 秒までは IMMEDIATE (すぐに SQLITE_BUSY)、
+    // そのあとは until まで EXCLUSIVE (busy_timeout まで待つ) のロックを持っているものとして振る舞う
+    const openLocked = (until: number) => {
+      let clock = 0;
+      const exec = DatabaseSync.prototype.exec;
+      const spies = [
+        vi.spyOn(performance, "now").mockImplementation(() => clock),
+        vi.spyOn(Atomics, "wait").mockImplementation((_array, _index, _value, ms) => {
+          clock += ms ?? 0;
+          return "timed-out";
+        }),
+        vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (this: DatabaseSync, sql) {
+          if (sql.includes("journal_mode") && clock < until) {
+            const { timeout } = this.prepare("PRAGMA busy_timeout").get() as { timeout: number };
+            if (clock >= 4500) clock = Math.min(clock + timeout, until);
+            if (clock < until) throw Object.assign(new Error("database is locked"), { errcode: 5 });
+          }
+          exec.call(this, sql);
+        }),
+      ];
+      try {
+        return { store: open(), elapsed: clock };
+      } catch (error) {
+        return { error, elapsed: clock };
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+    };
+
+    const locked = openLocked(Number.POSITIVE_INFINITY);
+    expect(locked.error).toMatchObject({ message: "database is locked" });
+    expect(locked.elapsed).toBeGreaterThanOrEqual(5000);
+    expect(locked.elapsed).toBeLessThan(5100);
+
+    // 期限の前にロックが外れれば開ける
+    const { store } = openLocked(4900);
+    expect(store?.db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+  });
+
+  test("開く途中で失敗したら、DB を閉じて元のエラーを投げる", async () => {
+    const file = path.join(await tempDir("store"), "kantoku.db");
+    // 版は 0 なのにテーブルがあるので、移行に失敗する
+    const raw = new DatabaseSync(file);
+    raw.exec("CREATE TABLE runs (id TEXT)");
+    raw.close();
+
+    const exec = vi.spyOn(DatabaseSync.prototype, "exec");
+    try {
+      expect(() => new Store(file)).toThrow("table runs already exists");
+      expect((exec.mock.contexts[0] as DatabaseSync).isOpen).toBe(false);
+    } finally {
+      exec.mockRestore();
+    }
+  });
+
+  test("ROLLBACK そのものが失敗しても、元のエラーを投げる", () => {
+    const store = open();
+    seed(store);
+    const real = store.db.exec.bind(store.db);
+    const exec = vi.spyOn(store.db, "exec").mockImplementation((sql) => {
+      if (sql === "ROLLBACK") throw new Error("ROLLBACK の失敗");
+      real(sql);
+    });
+    try {
+      // 同じ ID の実行は登録できない
+      expect(() => seed(store)).toThrow("UNIQUE constraint failed: runs.id");
+      expect(exec).toHaveBeenCalledWith("ROLLBACK");
+    } finally {
+      exec.mockRestore();
+    }
   });
 
   test("版 3 の DB を開くと recovered_at を足し、前からある実行はそのまま読める", async () => {
