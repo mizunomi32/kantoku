@@ -610,7 +610,7 @@ describe("status --watch（daemon あり）", () => {
       expect(res.code).toBe(0);
       expect(res.stdout.endsWith(`\n${formatRun(record(), { now: NOW })}\n`)).toBe(true);
       expect(res.stderr).toBe(
-        `daemon.json の接続先（${host}）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます\n`,
+        `daemon.json の接続先（${host}）はループバックの IP アドレスではないので、ここからはつなぎません。記録とログを直接読みます\n`,
       );
       expect(res.stderr).not.toContain(FAKE_TOKEN);
     },
@@ -643,7 +643,11 @@ describe("status --watch（daemon あり）", () => {
         urls.push(String(input));
         return daemon.fetch(input, init);
       }) as typeof fetch;
-      const res = await startCli(repo, ["status", "--watch"], { fetch: spy, timing: NEVER_POLL }).done;
+      const res = await startCli(repo, ["status", "--watch"], {
+        fetch: spy,
+        timing: NEVER_POLL,
+        daemon: { interfaces: () => ["127.0.0.1", "::1"] },
+      }).done;
       expect(res).toMatchObject({ code: 0, stderr: "" });
       expect(urls).toEqual([`${origin}/api/health`, `${origin}${EVENTS}`, `${origin}${STATE}`]);
     },
@@ -661,7 +665,7 @@ describe("status --watch（daemon あり）", () => {
     const daemon = await fakeDaemon(repo, () => undefined, "evil\u001b]0;title\u0007\nhost");
     const res = await untilNote(daemon.fetch);
     expect(res.stderr).toBe(
-      "daemon.json の接続先（evil\\x1b]0;title\\x07\\nhost）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます\n",
+      "daemon.json の接続先（evil\\x1b]0;title\\x07\\nhost）はループバックの IP アドレスではないので、ここからはつなぎません。記録とログを直接読みます\n",
     );
   });
 
