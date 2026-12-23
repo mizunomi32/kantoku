@@ -280,6 +280,37 @@ const readIfPresent = (file: string) =>
     throw e;
   });
 
+/** 元のコミットの作者を引き継ぐときに、コミットに渡す環境変数と設定 */
+interface Author {
+  env: NodeJS.ProcessEnv;
+  config: string[];
+}
+
+/**
+ * 途中の cherry-pick をコミットして終えるときの作者。git commit と同じく、名前、メール、日時を元のコミットのものにする
+ * (コミットした人は kantoku のまま)。元のコミットを読めないか、作者が空などで Git が受け付けなければ undefined。
+ * 作者のために作業のコミットをやめないよう、そのときは kantoku を作者にする
+ */
+async function pickedAuthor(worktree: string, gitDir: string): Promise<Author | undefined> {
+  const picked = (
+    await readFile(path.join(gitDir, "CHERRY_PICK_HEAD"), "utf8").catch(() => undefined)
+  )?.trim();
+  if (!picked || !/^[0-9a-f]{40,64}$/.test(picked)) return undefined;
+  // 元のコミットの文字コードによらず UTF-8 で受け取り、UTF-8 のコミットにする (環境変数は UTF-8 で渡る)
+  const config = ["-c", "i18n.commitEncoding=UTF-8"];
+  try {
+    const where = worktreeEnv(worktree, gitDir);
+    const format = ["--no-show-signature", "--encoding=UTF-8", "--date=raw", "--format=%an%x00%ae%x00%ad"];
+    const log = await git(worktree, ["log", "-1", "--no-color", ...format, picked, "--"], where);
+    const [name = "", email = "", date = ""] = log.split("\0");
+    const env = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: `@${date}` };
+    await git(worktree, [...config, "var", "GIT_AUTHOR_IDENT"], { ...where, ...env });
+    return { env, config };
+  } catch {
+    return undefined;
+  }
+}
+
 export interface CommitOptions {
   /** worktree の登録。省略すると cwd から探す */
   gitDir?: string;
@@ -321,12 +352,18 @@ export async function commitAll(
     if (!(await status())) return false;
     throw new Error("変更をコミットに入れられません (submodule の中だけの変更など)");
   }
-  const commit = await run(
+  // git commit と同じく、merge の途中なら merge のほうを終える
+  const author = merging.length ? undefined : await pickedAuthor(worktree, gitDir);
+  const args = [
     "commit-tree",
     ...(sign === "true" ? ["-S"] : []),
     ...[parent, ...merging].flatMap((p) => ["-p", p]),
     ...["-m", message, tree],
-  );
+  ];
+  const commit = await git(worktree, [...KANTOKU_CONFIG, ...(author?.config ?? []), ...args], {
+    ...worktreeEnv(worktree, gitDir),
+    ...author?.env,
+  });
   await opts.check?.();
   // --no-deref がないと、直前に別名へ替えられたときに、指す先のブランチを動かす
   await run("update-ref", "--no-deref", "-m", `commit: ${message}`, ref, commit, parent);

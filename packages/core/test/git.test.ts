@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -110,6 +110,92 @@ describe("git", () => {
     await writeFile(path.join(repo, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     await writeFile(path.join(repo, "a.txt"), "a\n");
     expect(await commitAll(repo, "with hook")).toBe(true);
+  });
+
+  describe("途中の操作を終えるコミットの作者", () => {
+    /** side のコミットを message の作者で作り、main とぶつけて、operation を途中で止める */
+    const stopped = async (operation: string[], author: Record<string, string>, config: string[] = []) => {
+      const repo = await initRepo();
+      const put = async (text: string, env: Record<string, string> = {}) => {
+        await writeFile(path.join(repo, "f"), text);
+        await git(repo, ["add", "f"]);
+        await git(repo, [...config, "commit", "-q", "-m", "f"], env);
+      };
+      await put("base\n");
+      await git(repo, ["checkout", "-q", "-b", "side"]);
+      await put("side\n", author);
+      await git(repo, ["checkout", "-q", "main"]);
+      await put("main\n");
+      await expect(git(repo, operation)).rejects.toThrow();
+      await writeFile(path.join(repo, "f"), "resolved\n");
+      return repo;
+    };
+    const who = async (repo: string) =>
+      (await git(repo, ["log", "-1", "--encoding=UTF-8", "--date=raw", "--format=%an|%ae|%ad|%cn|%s"])).split(
+        "|",
+      );
+    const author = {
+      GIT_AUTHOR_NAME: '日本 O\'Neil "x" $(id) %an',
+      GIT_AUTHOR_EMAIL: "o@example.com",
+      GIT_AUTHOR_DATE: "@1600000000 +0930",
+    };
+    const DATE = "1600000000 +0930";
+
+    test("cherry-pick は、元のコミットの作者と日時を引き継ぐ", async () => {
+      const repo = await stopped(["cherry-pick", "side"], author);
+      expect(await commitAll(repo, "m")).toBe(true);
+      expect(await who(repo)).toEqual([author.GIT_AUTHOR_NAME, "o@example.com", DATE, "kantoku", "m"]);
+      expect(await git(repo, ["status", "--porcelain"])).toBe("");
+    });
+
+    test("元のコミットが UTF-8 でなくても、名前を読み違えない", async () => {
+      const latin = ["-c", "i18n.commitEncoding=ISO-8859-1"];
+      const repo = await stopped(["cherry-pick", "side"], { ...author, GIT_AUTHOR_NAME: "x" }, latin);
+      // ISO-8859-1 の é を名前に持つコミットに差し替える
+      const raw = (await git(repo, ["cat-file", "commit", "CHERRY_PICK_HEAD"])).replace(
+        /^author x /m,
+        "author Ren\u00e9 ",
+      );
+      const file = path.join(repo, "raw");
+      await writeFile(file, Buffer.from(`${raw}\n`, "latin1"));
+      const picked = await git(repo, ["hash-object", "-t", "commit", "-w", file]);
+      await rm(file);
+      await writeFile(path.join(repo, ".git", "CHERRY_PICK_HEAD"), `${picked}\n`);
+      await git(repo, ["config", "i18n.commitEncoding", "ISO-8859-1"]);
+      await commitAll(repo, "m");
+      expect((await who(repo)).slice(0, 3)).toEqual(["Ren\u00e9", "o@example.com", DATE]);
+    });
+
+    test.each([
+      ["読めない", "1".repeat(40)],
+      ["コミットの名前ではない", "--all"],
+    ])("元のコミットが%sときは、kantoku の名前でコミットする", async (_, content) => {
+      const repo = await stopped(["cherry-pick", "side"], author);
+      await writeFile(path.join(repo, ".git", "CHERRY_PICK_HEAD"), `${content}\n`);
+      expect(await commitAll(repo, "m")).toBe(true);
+      expect((await who(repo))[0]).toBe("kantoku");
+    });
+
+    test("名前が空の作者は Git が受け付けないので、kantoku の名前でコミットする", async () => {
+      const repo = await stopped(["cherry-pick", "side"], { ...author, GIT_AUTHOR_NAME: "x" });
+      const raw = await git(repo, ["cat-file", "commit", "CHERRY_PICK_HEAD"]);
+      const file = path.join(repo, "raw");
+      await writeFile(file, `${raw.replace(/^author x /m, "author ")}\n`);
+      const picked = await git(repo, ["hash-object", "--literally", "-t", "commit", "-w", file]);
+      await rm(file);
+      await writeFile(path.join(repo, ".git", "CHERRY_PICK_HEAD"), `${picked}\n`);
+      expect(await commitAll(repo, "m")).toBe(true);
+      expect((await who(repo))[0]).toBe("kantoku");
+    });
+
+    test.each([
+      ["revert", ["revert", "--no-edit", "HEAD~1"]],
+      ["merge", ["merge", "side"]],
+    ])("%s は、kantoku の名前でコミットする", async (_, operation) => {
+      const repo = await stopped(operation, author);
+      expect(await commitAll(repo, "m")).toBe(true);
+      expect((await who(repo)).slice(0, 2)).toEqual(["kantoku", "kantoku@users.noreply.github.com"]);
+    });
   });
 
   test("exclude への追加は一度だけ行う", async () => {
