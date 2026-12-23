@@ -256,6 +256,18 @@ function compact<T extends object>(o: T): T {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 }
 
+/** ほかの接続のロックが外れるのを待つ上限 (ミリ秒) */
+const BUSY_TIMEOUT_MS = 5000;
+/** WAL への切り替えをやり直す間隔 (ミリ秒) */
+const WAL_RETRY_INTERVAL_MS = 20;
+const SQLITE_BUSY = 5;
+
+/** SQLITE_BUSY か。errcode には拡張コード (SQLITE_BUSY_RECOVERY など) も入るので、下位 8 ビットで見る */
+function isBusy(e: unknown): boolean {
+  const errcode = (e as { errcode?: unknown } | null)?.errcode;
+  return typeof errcode === "number" && (errcode & 0xff) === SQLITE_BUSY;
+}
+
 /** 実行の記録を SQLite に保存する。1 つのリポジトリにつき 1 つのファイル */
 export class Store {
   readonly file: string;
@@ -267,7 +279,8 @@ export class Store {
     this.db = new DatabaseSync(file);
     // 実行中に別のプロセス (kantoku status など) から読めるようにする
     // busy_timeout を先に設定する。journal_mode の切り替えも、ほかの接続が閉じる際のチェックポイントと競合しうるため
-    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+    this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON;`);
+    this.enableWal();
     this.migrate();
   }
 
@@ -278,6 +291,26 @@ export class Store {
 
   close(): void {
     this.db.close();
+  }
+
+  /**
+   * WAL モードに切り替える。まだ WAL でない DB (新しい DB など) では、読み取りのロックを持ったまま
+   * 書き込みのロックを取りに行く。このとき別の接続が書き込みのロックを持っていると、SQLite は
+   * busy_timeout を使わず、すぐに SQLITE_BUSY を返す。失敗した時点で読み取りのロックは外れるので、
+   * 少し待ってやり直す
+   */
+  private enableWal(): void {
+    const deadline = performance.now() + BUSY_TIMEOUT_MS;
+    for (;;) {
+      try {
+        this.db.exec("PRAGMA journal_mode = WAL");
+        return;
+      } catch (e) {
+        if (!isBusy(e) || performance.now() >= deadline) throw e;
+      }
+      // コンストラクターの中なので、同期で待つ
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, WAL_RETRY_INTERVAL_MS);
+    }
   }
 
   private version(): number {
@@ -302,7 +335,9 @@ export class Store {
       fn();
       this.db.exec("COMMIT");
     } catch (e) {
-      this.db.exec("ROLLBACK");
+      // ディスクの不足 (SQLITE_FULL) などでは、SQLite が先に自分でロールバックしている。
+      // そこで ROLLBACK すると失敗し、元のエラーが隠れてしまう
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw e;
     }
   }
@@ -563,7 +598,8 @@ export class Store {
     try {
       return this.readRun(runId);
     } finally {
-      this.db.exec("COMMIT");
+      // 読み取りの失敗で SQLite がトランザクションを終わらせていたら、COMMIT のエラーで元のエラーを隠さない
+      if (this.db.isTransaction) this.db.exec("COMMIT");
     }
   }
 

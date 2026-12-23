@@ -191,6 +191,8 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - DB の移行は、書き込みのロックを取ってから版を読み直して行う。CLI と daemon が同時に古い DB を開いても、移行は 1 度だけ行われる
 - 移行したあとの DB を、この版より前の kantoku で使わない（切り戻さない）。前の版の `clean` は `running` でない実行の worktree をコミットしていない変更ごと消すので、`recoverInterrupted` が `interrupted` にした実行の作業を失う（worktree を使っているプロセスも確かめない）。どうしても戻すときは、先に `.kantoku/worktrees` の中を退避する
 - DB は WAL モードで `busy_timeout` を 5 秒にしている。別のプロセスが書き込んでいる間も読め、書き込みはロックが外れるまで待つ
+- まだ WAL でない DB（新しい DB など）を WAL に切り替えるときは、別の接続が書き込みのロックを持っていると、SQLite は `busy_timeout` を使わずにすぐ `SQLITE_BUSY` を返す。複数のプロセスが新しい DB を同時に開いても失敗しないように、`Store` は切り替えを 5 秒を上限にやり直す
+- トランザクションが失敗したときは、まだ続いているときだけ `ROLLBACK` し、元のエラーを投げる。ディスクの不足（`SQLITE_FULL`）などでは、SQLite が先に自分でロールバックしているため
 - 試行のログは `.kantoku/runs/<runId>/<taskId>/attempt-N.agent.log` と `attempt-N.verify.log`。パスは `attemptLogPath` で得る
 - ログがどこまでそろっているかは、試行の記録に、エージェントのログ（`agentLog`）と検証のログ（`verifyLog`）で別々に残す。どちらも `{ state, reason? }` で、`state` は次のどれか。項目そのものが無ければ「分からない」
   - `complete`: 書き出しを最後まで終えて閉じた。プロセスの出力は、すべてログにある

@@ -274,6 +274,30 @@ describe("Store", () => {
       expect(recover().sort()).toEqual(["first", "second"]);
     });
 
+    test("ディスクが足りずに失敗したら、元のエラーを投げ、どの実行も片付けない", () => {
+      const store = open();
+      for (let i = 0; i < 300; i++) seed(store, `run-${i}`, "2026-12-20T10:00:00.000Z", 111);
+      // これ以上ファイルを大きくできないようにして、SQLITE_FULL を起こす
+      const { page_count: pages } = store.db.prepare("PRAGMA page_count").get() as { page_count: number };
+      store.db.exec(`PRAGMA max_page_count = ${pages}`);
+
+      let error: unknown;
+      try {
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        );
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toMatchObject({ errcode: 13, message: "database or disk is full" });
+      expect(store.db.isTransaction).toBe(false);
+      expect(store.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE status = 'running'").get()).toEqual({
+        n: 300,
+      });
+    });
+
     test("プロセスがもう動いていない実行と、その終わっていないタスク・試行を interrupted にする", () => {
       const store = open();
       seed(store, "dead", "2026-12-20T10:00:00.000Z", 111);
@@ -455,6 +479,48 @@ describe("Store", () => {
     expect(store.getRun("run-1")).toMatchObject({ concurrency: 9 });
     const [code] = await once(child, "exit");
     expect(code).toBe(0);
+  });
+
+  test("getRun は、読み取りの途中でトランザクションが終わっていても、元のエラーを投げる", async () => {
+    class BrokenRead extends Store {
+      protected override afterRunRowRead(): void {
+        // I/O エラーなどで、SQLite が自分でトランザクションを終わらせたのと同じ状態にする
+        this.db.exec("ROLLBACK");
+        throw new Error("読み取りの失敗");
+      }
+    }
+    const file = path.join(await tempDir("store"), "kantoku.db");
+    seed(open(file), "run", "2026-12-20T10:00:00.000Z", 111);
+    const store = new BrokenRead(file);
+    try {
+      expect(() => store.getRun("run")).toThrow("読み取りの失敗");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("新しい DB で別のプロセスが書き込みのロックを持っていても、外れるまで待って開く", async () => {
+    const dir = await tempDir("store");
+    const file = path.join(dir, "kantoku.db");
+    // まだ WAL でない空の DB で、別のプロセスが書き込みのロックを 500ms 持つ
+    // (2 つのプロセスが同時に WAL へ切り替えるときに、先に進んだほうが持つのと同じロック)
+    const script = `
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec("BEGIN IMMEDIATE");
+      process.stdout.write("locked\\n");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      db.exec("COMMIT");
+      db.close();
+    `;
+    const child = spawn(process.execPath, ["-e", script, file], { stdio: ["ignore", "pipe", "inherit"] });
+    const exited = once(child, "exit");
+    await once(child.stdout, "data");
+
+    const store = open(file);
+    expect(store.db.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+    expect(store.db.prepare("PRAGMA user_version").get()).toEqual({ user_version: MIGRATIONS.length });
+    expect((await exited)[0]).toBe(0);
   });
 
   test("版 3 の DB を開くと recovered_at を足し、前からある実行はそのまま読める", async () => {
