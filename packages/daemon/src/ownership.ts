@@ -390,8 +390,8 @@ export async function clearDaemonFile(
     }
     if (lock) {
       try {
-        await removeDaemonFile(repo, info);
-        return "cleared";
+        // 上で確かめてからロックを取るまでに、変わっていることもある
+        return (await removeDaemonFile(repo, info)) ? "cleared" : "changed";
       } finally {
         lock.release();
       }
