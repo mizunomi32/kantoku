@@ -848,7 +848,10 @@ describe("submodule の中を変えたとき", () => {
     ["初期化していない", "true"],
     ["初期化しただけ", init],
     ["無視するファイルだけができた", `${init}; echo x > sub/x.o`],
-    ["中でコミットした", `${init}; cd sub; git config user.name t; git config user.email t@example.com; ${commit("s")}; cd ..`],
+    [
+      "中でコミットした",
+      `${init}; cd sub; git config user.name t; git config user.email t@example.com; ${commit("s")}; cd ..`,
+    ],
     [
       "取り出しただけで変更とみなされるファイルがある",
       `${init}; touch -d 2001-01-01 sub/crlf; git -C sub status --short | grep -q crlf`,
