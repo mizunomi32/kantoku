@@ -8,6 +8,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  statSync,
   write,
   writev,
 } from "node:fs";
@@ -247,6 +248,9 @@ export const MAX_LINE_CHARS = 1024 * 1024;
 /** 先頭から保持するイベントの数。セッション ID などは最初のイベントに入っている */
 const HEAD_EVENTS = 20;
 
+/** 出力が閉じるのを待つ期限が来たあとに、もう届いている出力を読む回数の上限 */
+const MAX_LATE_ROUNDS = 100;
+
 /** グループに誰もいなくなったかを確かめる間隔 (ミリ秒) */
 const GONE_POLL_MS = 20;
 
@@ -296,13 +300,15 @@ interface ProcStat {
   session: number;
 }
 
-/** /proc/<pid>/stat を読む。読めないか、もう消えていれば undefined */
-function readStat(procRoot: string, pid: string): ProcStat | undefined {
+/** /proc/<pid>/stat を読む。もう消えていれば undefined。読めなければ (記述子の不足、権限など) 例外 */
+function readStatOrThrow(procRoot: string, pid: string): ProcStat | undefined {
   let stat: string;
   try {
     stat = readFileSync(`${procRoot}/${pid}/stat`, "utf8");
-  } catch {
-    return undefined;
+  } catch (e) {
+    const { code } = e as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ESRCH") return undefined;
+    throw e;
   }
   // 「pid (コマンド名) 状態 親pid グループ セッション ...」。コマンド名には空白や ) が入りうるので、最後の ) の後ろを読む
   const fields = stat
@@ -315,23 +321,45 @@ function readStat(procRoot: string, pid: string): ProcStat | undefined {
   return { state: fields[0], pgid, session };
 }
 
+/** /proc/<pid>/stat を読む。読めないか、もう消えていれば undefined */
+function readStat(procRoot: string, pid: string): ProcStat | undefined {
+  try {
+    return readStatOrThrow(procRoot, pid);
+  } catch {
+    return undefined;
+  }
+}
+
 /** 終わって回収を待っている状態か */
 const isDead = (state: string | undefined) => state === "Z" || state === "X";
 
+/** stat の dev を、/proc/self/mountinfo と同じ「メジャー:マイナー」にする (Linux の並び方) */
+function deviceNumber(dev: bigint): string {
+  const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
+  const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
+  return `${major}:${minor}`;
+}
+
 /**
  * /proc が、ほかの利用者のプロセスを見せない設定 (hidepid) か。
- * 見せないだけで、グループにいるかもしれないことは分からないので、見えたものだけで「残っていない」と決めてはいけない
+ * 見せないだけで、グループにいるかもしれないことは分からないので、見えたものだけで「残っていない」と決めてはいけない。
+ * /proc がない環境のほかで、設定を確かめられなければ (記述子の不足など)、隠しているかもしれないものとする
  */
 function hidesProcesses(procRoot = "/proc"): boolean {
-  let mounts: string;
+  let mounts: string[];
+  let device: string;
   try {
-    mounts = readFileSync(`${procRoot}/self/mountinfo`, "utf8");
-  } catch {
-    return false;
+    mounts = readFileSync(`${procRoot}/self/mountinfo`, "utf8").split("\n");
+    device = deviceNumber(statSync(procRoot, { bigint: true }).dev);
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ENOENT";
   }
-  // 「... マウント先 オプション ... - proc 元 オプション」。重ねてマウントしていれば、あとのものが見えている
-  const proc = mounts.split("\n").findLast((line) => line.split(" ")[4] === "/proc");
-  return /[ ,]hidepid=(?!0\b|off\b)/.test(proc?.split(" - ")[1] ?? "");
+  // 「ID 親 メジャー:マイナー ルート マウント先 ... - proc 元 オプション」。
+  // 重ねたり移したりしたマウントでは、いま見えているものは順番から決まらないので、デバイスの番号で選ぶ
+  const proc =
+    mounts.find((line) => line.split(" ")[2] === device) ??
+    mounts.findLast((line) => line.split(" ")[4] === "/proc");
+  return proc === undefined || /[ ,]hidepid=(?!0\b|off\b)/.test(proc.split(" - ")[1] ?? "");
 }
 
 /** プロセスが開いているファイル記述子の数と、その上限 */
@@ -355,18 +383,12 @@ export function descriptorUse(pid: number | "self" = "self", procRoot = "/proc")
 /**
  * グループの動いているメンバーに、シグナルを送れないものがいれば、その理由のコードを返す。
  * kill(-pgid) は 1 つにでも送れれば成功するので、送れなかったメンバーがいたことは、1 つずつ確かめないと分からない。
- * /proc を読めなければ確かめられないので undefined を返す
+ * /proc を読めず、確かめられなければ (記述子の不足など) 例外
  */
 function deniedMember(pgid: number): string | undefined {
-  let entries: string[];
-  try {
-    entries = readdirSync("/proc");
-  } catch {
-    return undefined;
-  }
-  for (const name of entries) {
+  for (const name of readdirSync("/proc")) {
     if (!/^\d+$/.test(name)) continue;
-    const stat = readStat("/proc", name);
+    const stat = readStatOrThrow("/proc", name);
     if (!stat || stat.pgid !== pgid || isDead(stat.state)) continue;
     const code = signalError(Number(name));
     if (code) return code;
@@ -376,7 +398,7 @@ function deniedMember(pgid: number): string | undefined {
 
 /**
  * /proc を 1 回読んだ結果。グループのメンバーの pid、動いているものがあったか、
- * 一覧に載っていたのに読む前に消えた、メンバーだったかもしれないプロセスがあったか。
+ * 動いていたメンバーが、読む前に消えるか、グループを出たかもしれないか (その前に、一覧にない子を作っていたかもしれない)。
  * sessions は、これまでに読んだプロセスのセッションで、読んだものを足す
  */
 function scanGroup(
@@ -384,9 +406,11 @@ function scanGroup(
   entries: string[],
   procRoot: string,
   sessions: Map<string, number>,
-): { live: boolean; pids: Set<string>; vanished: boolean } {
+): { live: boolean; pids: Set<string>; unsure: boolean } {
   const pids = new Set<string>();
   const vanished: string[] = [];
+  /** グループの外にいたもの。known は、前に読んだときのセッション */
+  const outside: { name: string; session: number; known: number | undefined }[] = [];
   let session: number | undefined;
   const numbers = entries.filter((name) => /^\d+$/.test(name));
   // まだ読んでいないものから読む。始まってすぐ終わるプロセスを、消える前に読めるように
@@ -399,9 +423,13 @@ function scanGroup(
       vanished.push(name);
       continue;
     }
+    const known = sessions.get(name);
     sessions.set(name, stat.session);
-    if (stat.pgid !== pgid) continue;
-    if (!isDead(stat.state)) return { live: true, pids, vanished: false };
+    if (stat.pgid !== pgid) {
+      outside.push({ name, session: stat.session, known });
+      continue;
+    }
+    if (!isDead(stat.state)) return { live: true, pids, unsure: false };
     pids.add(name);
     session = stat.session;
   }
@@ -410,10 +438,17 @@ function scanGroup(
     pids,
     // 前に、グループとは別のセッションにいるのを読めたものは、メンバーではない。グループは 1 つのセッションの中にあり、
     // 一度出たセッションには (子も) 戻れない。同じセッションにいたものは、そのあとでグループに入ったかもしれないので数える
-    vanished: vanished.some((name) => {
-      const known = sessions.get(name);
-      return known === undefined || known === session;
-    }),
+    unsure:
+      vanished.some((name) => {
+        const known = sessions.get(name);
+        return known === undefined || known === session;
+      }) ||
+      // メンバーは、読まれる前に、同じセッションの別のグループか、自分を先頭にした新しいセッションへ移れる
+      outside.some((p) =>
+        p.known === undefined
+          ? p.session === session || p.session === Number(p.name)
+          : p.known === session && p.session !== session,
+      ),
   };
 }
 
@@ -438,10 +473,11 @@ const MAX_GROUP_SCANS = 30;
  * 前回になかったメンバーが現れたら、その間に動いていたものがいたので、もう一度読み直す。
  * 読む間に消えたプロセスがあった回も、消える前に子を作ったメンバーだったかもしれないので、もう一度読み直す
  * (別のセッションにいるのを前に読めていれば、メンバーではないので数えない)。
- * 新しいメンバーも消えたプロセスもなくゾンビだけなら、最後に読み始めた時点で動いているものはいない。
- * その回に載ったプロセスは、別のセッションのもののほかはどれも読めて、メンバーはどれも前の回でゾンビとして読んだもので、
- * ゾンビは子を作れず、グループの新しいメンバーはメンバーからしか生まれないため。
- * 残る例外は、読んだあとに pid が再利用され、同じ番号の別のプロセスが同じグループに入る場合だけ。
+ * 初めて読んだプロセスが、グループの外の、同じセッションか、自分を先頭にしたセッションにいた回も、
+ * 読む前にグループを出たメンバーだったかもしれないので、もう一度読み直す。
+ * どれもなくゾンビだけなら、最後に読み始めた時点で動いていたものはいないとみなす。
+ * 見落としうるのは、読んだあとに pid が再利用され、同じ番号の別のプロセスが同じグループに入ったときと、
+ * 同じセッションの別のグループにいたのを読んだプロセスが、読む合間にグループに入り、子を作ってまた出たとき。
  * afterScan はテスト用で、読み終えるたびに呼ばれる
  */
 export function groupState(
@@ -463,7 +499,7 @@ export function groupState(
     if (scan.live) return "live";
     // 1 つも見つからなければ、ゾンビもいないので読み直さない (一覧にない子は呼び出し側が kill で確かめる)
     if (scan.pids.size === 0) return "none";
-    if (!scan.vanished && seen?.size && [...scan.pids].every((pid) => seen?.has(pid))) {
+    if (!scan.unsure && seen?.size && [...scan.pids].every((pid) => seen?.has(pid))) {
       return hidesProcesses(procRoot) ? "unknown" : "zombies";
     }
     seen = scan.pids;
@@ -885,18 +921,26 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       watchWrites();
     };
     child.stdout?.on("data", (chunk: Buffer) => {
+      received += chunk.length;
       writeLog(chunk);
       const s = outDecoder.write(chunk);
       appendTail(s);
       lines.push(s);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
+      received += chunk.length;
       writeLog(chunk);
       appendTail(errDecoder.write(chunk));
     });
 
     /** グループに誰も残っていないことを、まだ確かめている */
     let confirming = false;
+    /** 確かめ終わるのを待っている、出力を読むのをやめる処理 */
+    let afterConfirm: (() => void) | undefined;
+    /** ログを書き終えて閉じたか、失敗した */
+    let logFinished = false;
+    /** 届いた出力のバイト数 */
+    let received = 0;
     /**
      * /proc に見えないプロセスがいるかもしれないとき、SIGKILL を送ったグループに誰もいなくなるのを待つ。
      * kill(-pgid) は 1 つにでも送れれば成功するので、止めた子が回収されるまでは、送れないものがいても分からない。
@@ -915,9 +959,10 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
           const code = signalError(-pgid);
           unstopped = code
             ? strandedReason(pgid, code)
-            : `先頭のプロセスが終わったあと、同じプロセスグループ (${pgid}) に残ったものが、すべて止まったかを確かめられません (/proc が、ほかの利用者のプロセスを隠しています)`;
+            : `先頭のプロセスが終わったあと、同じプロセスグループ (${pgid}) に残ったものが、すべて止まったかを確かめられません (/proc が、ほかの利用者のプロセスを隠しているか、読めません)`;
         }
         confirming = false;
+        afterConfirm?.();
         done();
       };
       check();
@@ -984,6 +1029,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       // 書き終えて閉じ終わるまで待つ。end のコールバックだけを待つと、最後の書き出しの失敗は error より先に
       // コールバックへ届き、閉じるとき (close) の失敗は書き終えた後に届くので、どちらも結果に入らない
       finished(log, (err) => {
+        logFinished = true;
         if (err) lost(reasonOf(err, "ログを書き込めませんでした"));
         done();
       });
@@ -992,7 +1038,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       // 待ち続けると実行の枠を返せない。closeGraceMs の間まったく進まなければ、ログを書けなかったものとして返す
       let written = log.bytesWritten;
       const watchLog = () => {
-        if (settled) return;
+        // 書き終えていれば、結果を返していなくても (グループを確かめている間など)、もう進まないのがふつう
+        if (settled || logFinished) return;
         if (log.bytesWritten !== written) {
           written = log.bytesWritten;
           setTimeout(watchLog, closeGraceMs).unref();
@@ -1045,14 +1092,20 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       const failed = state === "none" ? undefined : killGroup(child, "SIGKILL");
       // 権限の違う子 (sudo で起動したものなど) は止められずに残る。止めたことにせず、残ったことを結果に入れる。
       // Linux のほかでは、回収待ちのゾンビだけのグループにも EPERM が返ることがあり、動いているとは言えないので、これまでどおり扱う
+      let unread = false;
       if (state === "live" && child.pid !== undefined && process.platform === "linux") {
-        const denied = failed ?? deniedMember(child.pid);
+        let denied = failed;
+        try {
+          denied ??= deniedMember(child.pid);
+        } catch {
+          unread = true;
+        }
         if (denied) {
           unstopped = strandedReason(child.pid, denied);
         }
         if (failed) strayKilled = false;
       }
-      if (state !== "none" && !unstopped && child.pid !== undefined && hidesProcesses()) {
+      if (state !== "none" && !unstopped && child.pid !== undefined && (unread || hidesProcesses())) {
         confirmGone(child.pid);
       }
       groupStopped = true;
@@ -1064,7 +1117,12 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       let written = log.bytesWritten;
       const giveUp = () => {
         // 出力はもう最後まで読めている。閉じた知らせ (close) がこのあとに届く
-        if (streams.every((s) => s.readableEnded)) return;
+        if (exit || streams.every((s) => s.readableEnded)) return;
+        // 止められないものが残っているかで、理由が変わる
+        if (confirming) {
+          afterConfirm = giveUp;
+          return;
+        }
         const cause = unstopped ? UNSTOPPED_CUT_REASON : OUTPUT_CUT_REASON;
         if (draining) {
           // ログの書き込み待ちで読むのを止めているだけなら、読み終わるまで待ち直す
@@ -1091,10 +1149,18 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         for (const s of streams) s.destroy();
         finish({ exitCode: code, signal });
       };
-      // 期限を過ぎていても、もう届いている出力と、閉じた知らせを先に処理させる
+      // 期限を過ぎていても、もう届いている出力と、閉じた知らせを先に処理させる。1 回に読めるのは一部で、閉じたことは
+      // 読み終えた次の回に分かるので、出力が届いている間は続ける。書き続けるものが残っていても終わるよう、回数を限る
       const waitClose = () => {
         closeTimer = setTimeout(() => {
-          closeCheck = setImmediate(giveUp);
+          let rounds = 0;
+          let before = received;
+          const next = () => {
+            if (received === before || ++rounds >= MAX_LATE_ROUNDS) return giveUp();
+            before = received;
+            closeCheck = setImmediate(next);
+          };
+          closeCheck = setImmediate(next);
         }, closeGraceMs);
       };
       waitClose();

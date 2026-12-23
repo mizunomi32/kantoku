@@ -9,6 +9,7 @@ import fs, {
   readFileSync,
   rmSync,
   stat,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -251,6 +252,36 @@ describe("runProcess", () => {
       expect(mounted("rw,gid=10,hidepid=1")).toBe("unknown");
       expect(mounted("rw,hidepid=0")).toBe("zombies");
       expect(mounted("rw")).toBe("zombies");
+    });
+
+    test("マウントの順番でなく、いま見えている /proc の設定を見る", () => {
+      const { dev } = statSync(root, { bigint: true });
+      const visible = `${((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n)}:${(dev & 0xffn) | ((dev >> 12n) & 0xffffff00n)}`;
+      const mounted = (seen: string, last: string) => {
+        mkdirSync(path.join(root, "self"), { recursive: true });
+        writeFileSync(
+          path.join(root, "self", "mountinfo"),
+          `3 1 ${visible} / /proc rw - proc proc ${seen}\n2 1 0:99999 / /proc rw - proc proc ${last}\n`,
+        );
+        return groupState(4242, root);
+      };
+      expect(mounted("rw,hidepid=2", "rw")).toBe("unknown");
+      expect(mounted("rw", "rw,hidepid=2")).toBe("zombies");
+    });
+
+    test("設定を読めなければ、隠しているかもしれないものとする", () => {
+      // ディレクトリなので、あるのに読めない (EISDIR)
+      mkdirSync(path.join(root, "self", "mountinfo"), { recursive: true });
+      expect(groupState(4242, root)).toBe("unknown");
+    });
+
+    test("読む前にグループを出たかもしれないものがいれば、その間に作られた子を探して読み直す", () => {
+      // 20 は 1 回目のあとに一覧へ載り、読まれる前に、子の 21 を作って新しいセッションへ移った
+      const step = (count: number) => {
+        if (count === 1) proc(20, "20 (setsid) S 1 20 20 0 -1");
+        if (count === 2) proc(21, "21 (sleep) S 20 4242 4242 0 -1");
+      };
+      expect(groupState(4242, root, step)).toBe("live");
     });
 
     test("落ち着く前に、消えたものの作った子が見つかれば、動いているとする", () => {
@@ -1268,7 +1299,13 @@ describe("シグナルを送れないプロセス", () => {
     "/proc がほかの利用者のプロセスを隠す設定 (hidepid) のとき",
     () => {
       /** probe は、SIGKILL のあとの kill(-pgid, 0) の n 回目に返すエラー。undefined なら成功 (まだ誰かいる) */
-      const run = async (closeGraceMs: number, probe: (n: number) => string | undefined) => {
+      const run = async (
+        closeGraceMs: number,
+        probe: (n: number) => string | undefined,
+        script = "sleep 30 > /dev/null 2>&1 & echo done",
+        mountinfo = (): string => "2 1 0:5 / /proc rw - proc proc rw,hidepid=2\n",
+        stat?: () => never,
+      ) => {
         let pgid = 0;
         let count = 0;
         let killed = false;
@@ -1283,16 +1320,15 @@ describe("シグナルを送れないプロセス", () => {
           return true;
         });
         const real = fs.readFileSync;
-        const read = vi
-          .spyOn(fs, "readFileSync")
-          .mockImplementation(((...args: Parameters<typeof real>) =>
-            args[0] === "/proc/self/mountinfo"
-              ? "2 1 0:5 / /proc rw - proc proc rw,hidepid=2\n"
-              : real(...args)) as typeof real);
+        const read = vi.spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof real>) => {
+          if (args[0] === "/proc/self/mountinfo") return mountinfo();
+          if (stat && /^\/proc\/\d+\/stat$/.test(String(args[0]))) stat();
+          return real(...args);
+        }) as typeof real);
         syncBuiltinESMExports();
         try {
           return await runProcess(
-            sh("sleep 30 > /dev/null 2>&1 & echo done"),
+            sh(script),
             opts({
               closeGraceMs,
               onSpawn: (p) => {
@@ -1313,11 +1349,60 @@ describe("シグナルを送れないプロセス", () => {
         const res = await run(300, (n) => (n > 3 ? "EPERM" : undefined));
         expect(res).toMatchObject({ exitCode: 0, tail: "done\n", strayKilled: true });
         expect(res.unstopped).toContain("SIGKILL を送れない (EPERM) プロセスが残っていました");
+        // 確かめている間に、書き終えたログを、進まないものとして失敗にしない
+        expect(res.logError).toBeUndefined();
       });
+
+      test("設定を読めないとき (記述子の不足など) も、隠れて残ったものがいるかもしれないとする", async () => {
+        const res = await run(
+          300,
+          () => "EPERM",
+          undefined,
+          () => {
+            throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+          },
+        );
+        expect(res.unstopped).toContain("SIGKILL を送れない (EPERM) プロセスが残っていました");
+      });
+
+      test("隠さない設定でも、メンバーを読めなければ、残ったものがいないかを確かめる", async () => {
+        const res = await run(
+          300,
+          () => "EPERM",
+          undefined,
+          () => "2 1 0:5 / /proc rw - proc proc rw\n",
+          () => {
+            throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+          },
+        );
+        expect(res.unstopped).toContain("SIGKILL を送れない (EPERM) プロセスが残っていました");
+      });
+
+      test.skipIf(!hasSetsid)(
+        "残ったものが出力を開いたままなら、確かめ終わってから、止められなかったことを理由にする",
+        async () => {
+          const pidFile = path.join(dir, "holder.pid");
+          try {
+            // 出力を持つのは別のセッションの子で代える。グループに残ったものは、kill の答えで代える
+            const res = await run(
+              300,
+              () => "EPERM",
+              `${escapedChild(pidFile)}; sleep 30 > /dev/null 2>&1 & while [ ! -s ${pidFile} ]; do sleep 0.02; done`,
+            );
+            expect(res.unstopped).toContain("プロセスが残っていました");
+            expect(res.outputCutReason).toBe(UNSTOPPED_CUT_REASON);
+          } finally {
+            // 空のファイルを pid 0 (自分のグループ) と読まない
+            const holder = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+            if (holder > 1) process.kill(holder, "SIGKILL");
+          }
+        },
+      );
 
       test("回収されないままなら、隠れて残ったものがいるかもしれないので、止めたことにしない", async () => {
         const res = await run(300, () => undefined);
         expect(res.unstopped).toContain("すべて止まったかを確かめられません");
+        expect(res.logError).toBeUndefined();
       });
 
       test("グループに誰もいなくなったと分かれば、止められたものとして返す", async () => {
@@ -1355,8 +1440,8 @@ describe("シグナルを送れないプロセス", () => {
     });
 
     test.skipIf(!hasSetsid)("もう閉じていた出力を、読むのをやめたことにしない", async () => {
-      // 先頭が終わったあと、別のセッションに移った子が 2 行を書いて終わる
-      const child = `while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; echo "{\\"pid\\":$$}"; echo last`;
+      // 先頭が終わったあと、別のセッションに移った子が 2 行を、別々に読まれるよう間をあけて書いて終わる
+      const child = `while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; echo "{\\"pid\\":$$}"; sleep 0.1; echo last`;
       const pidFile = path.join(dir, "moved");
       const res = await runProcess(
         sh(
