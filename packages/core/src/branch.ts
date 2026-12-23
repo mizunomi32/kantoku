@@ -328,6 +328,58 @@ export class TaskBranch {
     return left;
   }
 
+  /**
+   * 索引が HEAD (head) より前のコミットのままなら、例外を投げる。git add -A の前に呼ぶ。
+   * ブランチがほかの worktree から動かされると、この worktree の索引とファイルは置いていかれ、コミットするとその変更を取り消す。
+   * HEAD の reflog の最後と head の違いは、手がかりにしかならない (reflog は消せるし、動かされたあとに索引を合わせ直すこともできる)。
+   * 2 つのコミットで違うパスのうち、索引が前のコミットのままのものがあるかで決める
+   */
+  private async checkIndex(head: string): Promise<void> {
+    const logged = await this.lastLogged();
+    if (!logged || logged === head) return;
+    const refuse = async (reason: string): Promise<never> => {
+      throw new MisplacedWorkError(
+        `${reason}変更をコミットしていません。worktree の外からブランチが動かされたのかもしれません。${await this.place()}`,
+        head,
+      );
+    };
+    /** パスごとの、前のコミットでの版 (モードとオブジェクト)。なかったものは undefined */
+    const before = new Map<string, string | undefined>();
+    try {
+      const args = ["diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", logged, head];
+      const fields = (await this.git("--no-replace-objects", ...args)).split("\0");
+      for (let i = 0; i + 1 < fields.length; i += 2) {
+        const [mode = "", , object] = (fields[i] as string).slice(1).split(" ");
+        before.set(fields[i + 1] as string, NO_COMMIT.test(mode) ? undefined : `${mode} ${object}`);
+      }
+    } catch {
+      // 前のコミットがもうない。索引が head と同じなら、置いていかれていないと言える
+      const synced = await this.git("diff-index", "--cached", "--quiet", head).then(
+        () => true,
+        () => false,
+      );
+      if (synced) return;
+      return refuse(
+        `HEAD の reflog の最後のコミット ${short(logged)} を読めず、索引が HEAD (${short(head)}) に合っているかを確かめられないため、`,
+      );
+    }
+    if (!before.size) return;
+    const index = new Map<string, string>();
+    for (const line of (await this.git("ls-files", "-s", "-z")).split("\0")) {
+      const [, mode, object, stage, name] = /^(\d+) ([0-9a-f]+) (\d)\t(.*)$/s.exec(line) ?? [];
+      if (name === undefined) continue;
+      // ぶつかっているパスは、こちらの側 (2) で比べる。こちらの側になくても、索引にはある
+      if (stage === "0" || stage === "2") index.set(name, `${mode} ${object}`);
+      else if (!index.has(name)) index.set(name, "");
+    }
+    const stale = [...before].filter(([name, version]) => index.get(name) === version).map(([name]) => name);
+    if (!stale.length) return;
+    const more = stale.length > 1 ? ` など ${stale.length} 件` : "";
+    return refuse(
+      `worktree の索引に、HEAD (${short(head)}) のものではなく、前のコミット ${short(logged)} のままのファイル (${stale[0]}${more}) があり、コミットするとその間の変更を取り消してしまうため、`,
+    );
+  }
+
   /** HEAD がタスクのブランチになく、ブランチも進められない。何も動かさずに (HEAD がブランチになければコミットはして)、場所を伝える */
   private async misplaced(on: string | undefined, message: string): Promise<never> {
     let left = "コミットしていない変更があれば、worktree に残しています";
@@ -335,6 +387,7 @@ export class TaskBranch {
     if (on === undefined) {
       try {
         const parent = await this.head();
+        if (parent) await this.checkIndex(parent);
         await commitAll(this.worktree, message, {
           gitDir: this.gitDir,
           ref: "HEAD",
@@ -430,6 +483,8 @@ export class TaskBranch {
       if (tip === undefined || head === undefined || !(await contains(this.repo, head, tip))) {
         return this.misplaced(on, message);
       }
+      // HEAD を付け替えると、reflog の最後が head になって、手がかりがなくなる
+      await this.checkIndex(head);
       await this.checkUnused();
       await this.attach(tip, head);
     } else if (tip === undefined || head === undefined) {
@@ -438,19 +493,14 @@ export class TaskBranch {
         `タスクのブランチ ${this.branch} が消されているため、変更をコミットしていません。${last ? `最後のコミットは ${short(last)} です。` : ""}${await this.place()}`,
         last ?? null,
       );
+    } else {
+      await this.checkIndex(head);
     }
-    const logged = on === this.ref ? await this.lastLogged() : undefined;
     const committed = await commitAll(this.worktree, message, {
       gitDir: this.gitDir,
       ref: this.ref,
       parent: head,
       check: async () => {
-        if (logged && logged !== head) {
-          throw new MisplacedWorkError(
-            `タスクのブランチ ${this.branch} が、worktree の外から ${short(head)} に動かされています。worktree のファイルは前のコミットのもので、コミットすると作業を取り消してしまうため、変更をコミットしていません。${await this.place()}`,
-            head,
-          );
-        }
         if ((await this.headRef()) !== this.ref) {
           throw new MisplacedWorkError(
             `コミットする間に、ほかのプロセスが HEAD をタスクのブランチ ${this.branch} から移しました。変更はコミットしていません。${await this.place()}`,

@@ -248,6 +248,70 @@ describe("進められなければ、何も動かさずに、作業のある場�
   });
 });
 
+describe("reflog の最後が HEAD と違うときは、索引を見て、置いていかれたかを決める", () => {
+  /** ref を、ほかの worktree で change をコミットしたものに動かす */
+  const outside = (change: string, ref = REF) =>
+    `git worktree add -q --detach ../other; (cd ../other; ${change}; git add -A; git commit -qm outside; git update-ref ${ref} HEAD)`;
+  /** worktree の HEAD の reflog の最後を、object にする */
+  const logged = (object: string) =>
+    `L=$(git rev-parse --git-path logs/HEAD); echo "$(git rev-parse HEAD) ${object} t <t@e> 0 +0000" >> "$L"`;
+  const GONE = "1".repeat(40);
+
+  test.each([
+    ["git restore で合わせ直した", `${outside("echo x > x")}; git restore -s HEAD -SW .`],
+    [
+      "git read-tree で合わせ直した",
+      `${outside("echo x > x; git rm -q README.md")}; git read-tree -u --reset HEAD`,
+    ],
+    [
+      "コミットが reflog に残らなかった",
+      `L=$(git rev-parse --git-path logs/HEAD); cp "$L" ../log; ${commit("x")}; cp ../log "$L"; rm ../log`,
+    ],
+    [
+      "reflog を古いところまで消して、gc もした",
+      `echo old > x; git add x; git commit -qm old; echo x > x; git commit -q -a --amend -m x; git reflog expire --expire-unreachable=now --all; git gc -q --prune=now`,
+    ],
+    ["reflog の最後のコミットが、もうない", `${commit("x")}; ${logged(GONE)}`],
+  ])("%sのなら、続きをコミットする", async (_, agent) => {
+    const t = await run(`${agent}; echo y > y`);
+    expect(t.error).toBeUndefined();
+    expect(t.status).toBe("passed");
+    expect(await files(BRANCH)).toEqual(["x", "y"]);
+  });
+
+  test.each([
+    ["足した", "echo x > x", "x"],
+    ["消した", "rm README.md", "README.md"],
+    ["書き換えた", "echo x > README.md", "README.md"],
+    ["実行できるようにした", "chmod +x README.md", "README.md"],
+  ])("ほかの worktree で%sファイルが索引に入っていなければ、取り消さない", async (_, change, name) => {
+    const t = await run(`${outside(`echo z > z; ${change}`)}; git restore -s HEAD -SW z; echo y > y`);
+    expect(t.status).toBe("error");
+    expect(t.error).toContain(`前のコミット ${(await rev("main")).slice(0, 12)} のままのファイル (${name})`);
+    expect(t.commit).toBe(await rev(BRANCH));
+    expect(await git(repo, ["log", "--format=%s", "-1", BRANCH])).toBe("outside");
+    expect(existsSync(path.join(worktree(), "y"))).toBe(true);
+  });
+
+  test("前のコミットを読めず、索引も HEAD と違えば、確かめられないと伝えてコミットしない", async () => {
+    const t = await run(`${commit("x")}; ${logged(GONE)}; echo y > y; git add y`);
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("合っているかを確かめられない");
+    expect(await files(BRANCH)).toEqual(["x"]);
+  });
+
+  test.each([
+    ["続きの作業があっても", "; echo y > y"],
+    ["ほかに作業がなくても", ""],
+  ])("HEAD のある別のブランチが動かされていたら、%s、取り消すコミットをしない", async (_, more) => {
+    const t = await run(`git checkout -q -b feature; ${outside("echo x > x", "refs/heads/feature")}${more}`);
+    expect(t).toMatchObject({ status: "error", commit: await rev("feature"), diff: { files: 1 } });
+    expect(t.error).toContain("のままのファイル (x)");
+    expect(await rev(BRANCH)).toBe(await rev("main"));
+    expect(await files("feature")).toEqual(["x"]);
+  });
+});
+
 describe("やめたか、手で終えた cherry-pick の記録だけが残っていても、エラーにしない", () => {
   beforeEach(async () => {
     for (const name of ["side", "side2", "side3"]) {
@@ -487,7 +551,7 @@ describe("確かめている間に、ほかのプロセスが動かしたとき"
       { verify: "true" },
     );
     expect(t).toMatchObject({ status: "error", diff: { files: 1 }, commit: await rev(BRANCH) });
-    expect(t.error).toContain("worktree の外から");
+    expect(t.error).toContain("のままのファイル (x)");
     expect(await files(BRANCH)).toEqual(["x"]);
   });
 
