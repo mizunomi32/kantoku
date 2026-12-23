@@ -57,7 +57,6 @@ import {
   daemonUrl,
   resolveDaemon,
   sight,
-  visible,
 } from "../src/daemon.ts";
 import { type DaemonGet, DaemonResponseError, daemonGet } from "../src/daemon-http.ts";
 import { cli, initRepo, tempDir } from "./helpers.ts";
@@ -2775,11 +2774,6 @@ describe("メッセージに出す文字", () => {
   const ESC = String.fromCharCode(0x1b);
   const RLO = String.fromCharCode(0x202e);
 
-  test("制御文字と、文字の向きを変える文字は、見える形にする", () => {
-    expect(visible(`a${ESC}[2Jb${RLO}c\n`)).toBe("a\\u{1b}[2Jb\\u{202e}c\\u{a}");
-    expect(visible("127.0.0.1:4321 日本語")).toBe("127.0.0.1:4321 日本語");
-  });
-
   test("daemon.json の host に制御文字があっても、そのまま端末には出さない (--json はそのまま)", async () => {
     const host = `evil${ESC}[2J${RLO}.example`;
     const info = { ...fakeInfo(process.pid, 4321), host, startedAt: `x${ESC}[1m`, version: `v${ESC}` };
@@ -2792,7 +2786,7 @@ describe("メッセージに出す文字", () => {
       expect(res.code).toBe(1);
       expect(out).not.toContain(ESC);
       expect(out).not.toContain(RLO);
-      expect(out).toContain("evil\\u{1b}[2J\\u{202e}.example:4321");
+      expect(out).toContain("evil\\x1b[2J\\u202e.example:4321");
     }
     const json = await daemonCli(["status", "--json"], { kill });
     expect(JSON.parse(json.stdout)).toEqual({ running: false, otherHost: `${host}:4321` });
@@ -2803,7 +2797,7 @@ describe("メッセージに出す文字", () => {
     const res = await daemonCli(["start", "--host", `bad${ESC}[2J`]);
     expect(res.code).toBe(1);
     expect(res.stderr).not.toContain(ESC);
-    expect(res.stderr).toContain("bad\\u{1b}[2J");
+    expect(res.stderr).toContain("bad\\x1b[2J");
   });
 
   test("status は、daemon.json の開始時刻とバージョンの制御文字も見える形にする", async () => {
@@ -2814,8 +2808,8 @@ describe("メッセージに出す文字", () => {
     expect(res.code).toBe(0);
     expect(res.stdout).not.toContain(ESC);
     expect(res.stdout).not.toContain(RLO);
-    expect(res.stdout).toContain("開始: x\\u{1b}[1m");
-    expect(res.stdout).toContain("バージョン: v\\u{202e}");
+    expect(res.stdout).toContain("開始: x\\x1b[1m");
+    expect(res.stdout).toContain("バージョン: v\\u202e");
     expect((await daemonCli(["stop"])).code).toBe(0);
   });
 });

@@ -56,7 +56,7 @@ export const DEFAULT_RECONNECT_MS = 1000;
 /** daemon との接続が、この回数だけ続けて失敗したら、DB やファイルを直接読む */
 export const DEFAULT_MAX_FAILURES = 3;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
-/** daemon はイベントの SSE に 15 秒ごとに接続を保つ行を送る。3 回分届かなければ、切れたものとして扱う */
+/** daemon は SSE に 15 秒ごとに接続を保つ行を送る。3 回分届かなければ、切れたものとして扱う */
 export const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
 
 /** SSE で、決めた時間のあいだ何も届かなかった (接続を保つ行も来ない) */
@@ -310,9 +310,14 @@ export async function readApiError(
 /**
  * SSE の応答を 1 件ずつ読む。接続が閉じたら終わる。途中で切れたときは、読み出しのエラーをそのまま投げる。
  * idleMs を指定すると、そのあいだ 1 バイトも届かなければ (接続を保つコメント行も届く分に数える) IdleTimeoutError を投げる。
+ * onData は、何か届くたびに呼ぶ (接続を保つコメント行だけのときも)。
  * 読むのをやめるときは、呼び出し側が要求の signal を中断する
  */
-export async function* readSse(res: Response, idleMs?: number): AsyncGenerator<SseMessage, void, void> {
+export async function* readSse(
+  res: Response,
+  idleMs?: number,
+  onData?: () => void,
+): AsyncGenerator<SseMessage, void, void> {
   if (!res.body) return;
   const reader = res.body.getReader();
   const read = (): ReturnType<typeof reader.read> => {
@@ -340,6 +345,7 @@ export async function* readSse(res: Response, idleMs?: number): AsyncGenerator<S
     for (;;) {
       const { done, value } = await read();
       if (done) return;
+      onData?.();
       buffer += decoder.decode(value, { stream: true });
       for (;;) {
         const m = /\r\n|\n|\r/.exec(buffer);
