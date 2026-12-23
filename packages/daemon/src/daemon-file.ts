@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readlinkSync } from "node:fs";
 import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { kantokuDir, processAlive } from "@kantoku/core";
@@ -19,7 +19,48 @@ export interface DaemonInfo {
    * pid の数字が同じでも、これが違えば別のプロセスと分かる。/proc がない環境 (macOS など) と、これを入れる前の版が書いた daemon.json にはない
    */
   startTime?: string;
+  /**
+   * daemon の pid の名前空間 (/proc/self/ns/pid のリンク先。"pid:[4026531836]" の形)。
+   * これが読む側と違えば、読む側からは daemon のプロセスが見えない (同じ番号の pid は別のプロセス)。ない条件は startTime と同じ
+   */
+  pidNs?: string;
+  /** daemon を起動したときの、マシンの起動ごとの ID (/proc/sys/kernel/random/boot_id)。これが違えば、daemon のプロセスはもうない。ない条件は startTime と同じ */
+  bootId?: string;
   version: string;
+}
+
+/** プロセスを見分けるための、そのプロセス自身の情報。読めなかったものは入らない */
+export interface ProcessIdentity {
+  startTime?: string;
+  pidNs?: string;
+  bootId?: string;
+  /**
+   * /proc が、このプロセスの pid の名前空間のものか (/proc/self がこのプロセスの pid を指すか)。
+   * false なら、/proc/<pid> は別の名前空間のプロセスを指すので、ほかのプロセスの確認には使えない
+   */
+  procTrusted: boolean;
+}
+
+function attempt<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch {
+    return undefined;
+  }
+}
+
+/** このプロセスの開始時刻・pid の名前空間・マシンの起動 ID。/proc がなければどれも入らない */
+export function ownIdentity(): ProcessIdentity {
+  const startTime = ownStartTime();
+  // /proc/self は、/proc が別の名前空間のものでも、読んでいるプロセス自身を指す。その ns/pid は本当の名前空間
+  const pidNs = attempt(() => readlinkSync("/proc/self/ns/pid"));
+  const bootId = attempt(() => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()) || undefined;
+  return {
+    ...(startTime !== undefined ? { startTime } : {}),
+    ...(pidNs !== undefined ? { pidNs } : {}),
+    ...(bootId !== undefined ? { bootId } : {}),
+    procTrusted: attempt(() => readlinkSync("/proc/self")) === String(process.pid),
+  };
 }
 
 /** /proc/<pid>/stat の中身から、プロセスの開始時刻 (22 番目の欄) を取り出す。読み取れなければ undefined */
@@ -72,6 +113,8 @@ function isDaemonInfo(v: unknown): v is DaemonInfo {
     (o.readToken === undefined || typeof o.readToken === "string") &&
     typeof o.startedAt === "string" &&
     (o.startTime === undefined || typeof o.startTime === "string") &&
+    (o.pidNs === undefined || typeof o.pidNs === "string") &&
+    (o.bootId === undefined || typeof o.bootId === "string") &&
     typeof o.version === "string"
   );
 }

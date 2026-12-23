@@ -11,6 +11,8 @@ import {
   DaemonAlreadyRunningError,
   type DaemonInfo,
   DEFAULT_HOST,
+  ownIdentity,
+  type ProcessIdentity,
   parseStartTime,
   readDaemonFile,
   removeDaemonFile,
@@ -48,6 +50,8 @@ export interface DaemonHooks {
   get?: DaemonGet;
   /** プロセスの確認 (シグナル 0) とシグナルの送信に使う（既定: process.kill） */
   kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  /** この CLI のプロセスの pid の名前空間・マシンの起動 ID と、/proc を信用できるか（既定: /proc から読む） */
+  self?: () => ProcessIdentity;
   /** /proc/<pid>/stat の中身。そのプロセスがない、または /proc を読めなければ undefined（既定: ファイルを読む） */
   procStat?: (pid: number) => string | undefined;
   /** バックグラウンドのプロセスを起動した直後に呼ぶ */
@@ -185,7 +189,9 @@ async function probe(target: Target, io: DaemonIo, timeoutMs = HEALTH_TIMEOUT_MS
     } catch (e) {
       if (io.signal?.aborted) return "unknown";
       if (addressMissing(e)) return "missing";
-      return refused(e) || e instanceof DaemonResponseError ? "no" : "unknown";
+      // HTTP として読めない応答 (別のサービスが待ち受けている) も、daemon ではない応答
+      const garbled = String((e as NodeJS.ErrnoException)?.code ?? "").startsWith("HPE_");
+      return refused(e) || garbled || e instanceof DaemonResponseError ? "no" : "unknown";
     }
   };
   const first = await ask(target.url);
@@ -409,9 +415,15 @@ const killOf = (io: DaemonIo): Kill => {
   };
 };
 
-/** /proc/<pid>/stat の中身。そのプロセスがない、または /proc を読めなければ undefined */
+const selfOf = (io: DaemonIo): ProcessIdentity => (io.daemon?.self ?? ownIdentity)();
+
+/**
+ * /proc/<pid>/stat の中身。そのプロセスがない、/proc を読めない、または /proc がこの CLI の pid の名前空間のものでなければ undefined
+ * (別の名前空間の /proc では、同じ番号は別のプロセスを指す)
+ */
 function procStat(io: DaemonIo, pid: number): string | undefined {
   if (io.daemon?.procStat) return io.daemon.procStat(pid);
+  if (!selfOf(io).procTrusted) return undefined;
   try {
     return readFileSync(`/proc/${pid}/stat`, "utf8");
   } catch {
@@ -437,18 +449,28 @@ function alive(io: DaemonIo, pid: number): boolean {
 }
 
 /**
- * この CLI から見える pid のプロセスが、daemon.json を書いたプロセスか。pid の数字だけでは分からない
- * (daemon が落ちたあとに同じ pid を別のプロセスが使っている、daemon が別の pid の名前空間で動いている) ので、
- * daemon が書き残した開始時刻を /proc と比べる。
- * - true: 同じ (その daemon のプロセス)
- * - false: 違う、またはそのプロセスがない。その pid には、確認 (シグナル 0) も含めてシグナルを送らない
- * - undefined: daemon.json に開始時刻がなく、比べられない (前の版や、/proc のない環境が書いたもの)
+ * daemon.json を書いたプロセスが、この CLI からどう見えるか。pid の数字だけでは分からないので、daemon が書き残したものを比べる。
+ * - "gone": マシンの起動 ID が違う。そのプロセスは、もうない (再起動の前のもの)
+ * - "hidden": pid の名前空間が違う、または /proc がこの CLI の名前空間のものではない。そのプロセスは、ここからは見えない。
+ *   同じ番号の pid は別のプロセスなので、確認 (シグナル 0) も含めてシグナルを送らない。つながらなくても、止まっているとは言えない
+ * - "same": 同じ名前空間で、/proc の開始時刻も同じ。その daemon のプロセス
+ * - "other": 同じ名前空間 (または名前空間の記録がない) で、開始時刻が違う、またはプロセスがない。その pid にはシグナルを送らない
+ * - "unknown": daemon.json に比べるものがない (前の版や、/proc のない環境が書いたもの)。pid の有無と応答で判断する
  */
-function sameProcess(io: DaemonIo, info: DaemonInfo): boolean | undefined {
-  if (info.startTime === undefined) return undefined;
+type Sight = "gone" | "hidden" | "same" | "other" | "unknown";
+
+function sight(io: DaemonIo, info: DaemonInfo): Sight {
+  const self = selfOf(io);
+  if (info.bootId !== undefined && self.bootId !== undefined && info.bootId !== self.bootId) return "gone";
+  if (info.pidNs !== undefined && info.pidNs !== self.pidNs) return "hidden";
+  if (info.startTime === undefined) return "unknown";
+  if (!self.procTrusted) return "hidden";
   const stat = procStat(io, info.pid);
-  return stat !== undefined && parseStartTime(stat) === info.startTime;
+  return stat !== undefined && parseStartTime(stat) === info.startTime ? "same" : "other";
 }
+
+/** pid にシグナルを送ってよい見え方か (その daemon のプロセスか、比べるものがない) */
+const signalable = (see: Sight) => see === "same" || see === "unknown";
 
 type RemoteReason = "other" | "zone" | "name";
 
@@ -472,7 +494,7 @@ type Located =
    */
   | { kind: "unseen"; info: DaemonInfo; target: Target; url: string }
   /** この CLI から見えるプロセスとしては確かめられず、応答からも、動いていないとは言い切れなかった。ファイルは残す */
-  | { kind: "unsure"; info: DaemonInfo; target: Target };
+  | { kind: "unsure"; info: DaemonInfo; target: Target; why: "hidden" | "init" | "unknown" };
 
 /**
  * daemon.json を読み、その daemon が動いているかを調べる。動いていないと分かったファイルは片付ける。
@@ -489,18 +511,28 @@ async function locate(repo: string, io: DaemonIo): Promise<Located> {
   const host = checkHost(info.host, io);
   if (host.kind !== "local") return { kind: "remote", info, reason: host.kind };
   const target = targetOf(info, host.connect);
-  if (info.pid !== 1) {
-    const same = sameProcess(io, info);
-    if (same !== false && alive(io, info.pid))
-      return { kind: "alive", info, target, confirmed: same === true };
+  const see = sight(io, info);
+  if (see === "gone") {
+    // マシンが起動し直している。確かめるまでもなく、そのプロセスはもうない
+    await removeInfo(repo, info.pid);
+    return { kind: "stale", pid: info.pid };
+  }
+  if (info.pid !== 1 && signalable(see) && alive(io, info.pid)) {
+    return { kind: "alive", info, target, confirmed: see === "same" };
   }
   const answer = await probe(target, io);
   if (io.signal?.aborted) return { kind: "aborted" };
   if (typeof answer === "object") return { kind: "unseen", info, target, url: answer.url };
-  // PID 1 の daemon は、届かなくても止まっているとは言えない (コンテナの中のループバックで待ち受ける daemon には、外からは届かない)
-  if (info.pid === 1 || answer === "unknown") return { kind: "unsure", info, target };
-  await removeInfo(repo, info.pid);
-  return { kind: "stale", pid: info.pid };
+  // 「そこにいない」という応答で止まっていると言えるのは、その daemon がこの CLI と同じ場所で動いていたと分かるときだけ。
+  // 見えない場所 (別のコンテナ) の daemon は、届かなくても動いているかもしれない (コンテナの中のループバックで待ち受ける daemon には、外からは届かない)。
+  // 名前空間の記録がない PID 1 の daemon も、コンテナの中のものかもしれない
+  const here = see !== "hidden" && !(info.pid === 1 && see !== "other");
+  if (answer === "no" && here) {
+    await removeInfo(repo, info.pid);
+    return { kind: "stale", pid: info.pid };
+  }
+  const why = see === "hidden" ? "hidden" : info.pid === 1 && see === "unknown" ? "init" : "unknown";
+  return { kind: "unsure", info, target, why };
 }
 
 const REMOTE_REASON: Record<RemoteReason, (info: DaemonInfo) => string> = {
@@ -521,11 +553,15 @@ const initSilentNote = (target: Target) =>
   "  PID 1 のプロセスは確かめないので、動いているかどうかは分かりません。ファイルは残しています。\n" +
   "  もう動いていなければ、.kantoku/daemon.json を消してください（コンテナを再起動したときは、新しい daemon が自分で置き換えます）\n";
 
-const unsureNote = (info: DaemonInfo, target: Target) =>
-  info.pid === 1
-    ? initSilentNote(target)
-    : `.kantoku/daemon.json の daemon (pid ${info.pid}) は、この CLI から見えるプロセスとしては確かめられず、${target.url} も時間内に応答しませんでした。\n` +
-      "  動いているかどうかは分かりません。ファイルは残しています。もう動いていなければ、.kantoku/daemon.json を消してください\n";
+const unsureNote = (found: Extract<Located, { kind: "unsure" }>) =>
+  found.why === "init"
+    ? initSilentNote(found.target)
+    : found.why === "hidden"
+      ? `.kantoku/daemon.json の daemon (pid ${found.info.pid}) は、この CLI からは見えない場所（別のコンテナなど、別の pid の名前空間）で起動されたもので、${found.target.url} も応答しません。\n` +
+        "  届かないだけで動いているかもしれないので、何も止めず、ファイルも残しています。\n" +
+        "  その daemon を動かしたコンテナが動いているかを確かめ、もう動いていなければ .kantoku/daemon.json を消してください\n"
+      : `.kantoku/daemon.json の daemon (pid ${found.info.pid}) は、この CLI から見えるプロセスとしては確かめられず、${found.target.url} の応答も確かめられませんでした。\n` +
+        "  動いているかどうかは分かりません。ファイルは残しています。もう動いていなければ、.kantoku/daemon.json を消してください\n";
 
 /** 応答はするが、この CLI からは止められない daemon の説明 */
 const unseenNote = (info: DaemonInfo, url: string) =>
@@ -534,7 +570,7 @@ const unseenNote = (info: DaemonInfo, url: string) =>
       "  CLI が同じコンテナの中で動いているとは確かめられず、PID 1 へのシグナルはホストの init に届き得るためです。\n" +
       "  コンテナを止めるか、コンテナの外から daemon のプロセスに SIGTERM を送ってください\n"
     : `この daemon (${url}) は応答していますが、そのプロセス (pid ${info.pid}) は、この CLI から見えるものではないので、CLI からは止められません。\n` +
-      `  ここから見える pid ${info.pid} は別のプロセスか、存在しません（開始時刻が daemon.json と違います）。daemon は別のコンテナ（pid の名前空間）で動いています。\n` +
+      `  ここから見える pid ${info.pid} は別のプロセスか、存在しません。daemon は別のコンテナ（pid の名前空間）で動いています。\n` +
       "  daemon を動かしているコンテナの中で kantoku daemon stop を実行するか、そのコンテナを止めてください\n";
 
 /** pid のプロセスはあるが、daemon として応答しないときの説明。confirmed は、開始時刻でその daemon のプロセスと確かめたか */
@@ -597,11 +633,11 @@ async function clearForStart(
       return running(found.info, found.url);
     case "unsure":
       say(
-        found.info.pid === 1
+        found.why === "init"
           ? `エラー: .kantoku/daemon.json は PID 1 の daemon を指していますが、${found.target.url} が応答しません。\n` +
               "  PID 1 として動いている daemon（おそらくコンテナの中）が、このリポジトリを担当しているかもしれないので、起動しません。\n" +
               "  その daemon がもう動いていなければ、.kantoku/daemon.json を消してから、もう一度起動してください\n"
-          : `エラー: ${unsureNote(found.info, found.target)}`,
+          : `エラー: ${unsureNote(found)}  動いている daemon かもしれないので、起動しません\n`,
       );
       return { code: 1 };
     case "alive": {
@@ -702,18 +738,27 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
   const say = (text: string) => io.stderr(logLine(text.trimEnd()));
   // daemon.json の pid がこのプロセス自身なら、前の代のもの (コンテナを再起動すると、daemon は前と同じ pid になる。
   // PID 1 でも、docker run --init などの下の pid 2 以降でも)。このプロセスはまだ daemon を始めていないので、このプロセスのものではない。
-  // ただし、ネットワークだけを共有する別のコンテナの daemon が、同じ pid で動いていることがある。それは応答するので、応答しないときだけ片付ける。
+  // ただし、別のコンテナの daemon が、同じ pid で動いていることがある。届くなら応答するので、「そこにいない」と分かったときだけ片付ける。
+  // 再起動したコンテナと、届かない別のコンテナの daemon は、中からは見分けられない (どちらも、別の名前空間の同じ pid で、つながらない)。
+  // クラッシュのあとに自分で起動し直せることを優先して片付ける (互いに届かないコンテナで 1 つのリポジトリを共有する使い方には対応しない)。
   // ほかのマシンのアドレスを指すファイルは、下の確認が、ほかのホストのファイルとして断る
   const own = await readInfo(repo);
   const ownHost = own?.pid === process.pid ? checkHost(own.host, io) : undefined;
-  if (own && ownHost?.kind === "local") {
-    const answer = await probe(targetOf(own, ownHost.connect), io);
+  if (own && ownHost?.kind === "local" && sight(io, own) !== "gone") {
+    const ownTarget = targetOf(own, ownHost.connect);
+    const answer = await probe(ownTarget, io);
     if (io.signal?.aborted) return 130;
-    if (typeof answer !== "object") {
+    if (answer === "no") {
       await removeInfo(repo, process.pid);
       say(
         `.kantoku/daemon.json の pid (${process.pid}) はこのプロセス自身なので、前に動いていた daemon が残したものとして片付けました\n`,
       );
+    } else if (answer === "unknown") {
+      say(
+        `エラー: .kantoku/daemon.json の pid (${process.pid}) はこのプロセスと同じですが、その daemon (${ownTarget.url}) の応答を確かめられないので、起動しません。\n` +
+          "  同じ pid の daemon が別のコンテナで動いているかもしれません。動いていなければ、.kantoku/daemon.json を消してから、もう一度起動してください\n",
+      );
+      return 1;
     }
   }
   const requested = checkRequestedHost(opts.host ?? DEFAULT_HOST, io, say);
@@ -944,7 +989,7 @@ async function stop(repo: string, io: DaemonIo): Promise<number> {
       io.stderr(`エラー: ${unseenNote(found.info, found.url)}`);
       return 1;
     case "unsure":
-      io.stderr(`エラー: ${unsureNote(found.info, found.target)}`);
+      io.stderr(`エラー: ${unsureNote(found)}`);
       return 1;
     default:
   }
@@ -985,9 +1030,10 @@ async function stop(repo: string, io: DaemonIo): Promise<number> {
   // (止まりかけて HTTP を閉じた daemon にも、2 度目の stop で強制終了の合図を送れる)
 
   /** まだ、その daemon のプロセスが動いているか */
-  const running = () => alive(io, info.pid) && sameProcess(io, info) !== false;
+  // 待っている間に pid が別のプロセスに使われることがある。先に見え方を確かめ、その daemon でなくなっていたら、確認のシグナルも送らない
+  const running = () => signalable(sight(io, info)) && alive(io, info.pid);
   try {
-    if (sameProcess(io, info) !== false) kill(info.pid, "SIGTERM");
+    if (signalable(sight(io, info))) kill(info.pid, "SIGTERM");
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "EPERM") {
@@ -1050,7 +1096,7 @@ async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
   if (found.kind === "unsure") {
     return {
       status: { running: false, unverified: true, pid: info.pid, url: target.url },
-      text: unsureNote(info, target),
+      text: unsureNote(found),
     };
   }
   const base = {

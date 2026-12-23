@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readlinkSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Store } from "@kantoku/core";
@@ -8,6 +8,7 @@ import {
   DaemonAlreadyRunningError,
   daemonFilePath,
   findRunningDaemon,
+  ownIdentity,
   ownStartTime,
   parseStartTime,
   readDaemonFile,
@@ -117,6 +118,27 @@ describe("startDaemon", () => {
       expect((await readDaemonFile(repo))?.startTime).toBe(own);
     },
   );
+
+  test.skipIf(process.platform !== "linux")(
+    "daemon.json に、pid の名前空間とマシンの起動 ID を残す",
+    async () => {
+      const d = await start();
+      expect(d.info.pidNs).toBe(readlinkSync("/proc/self/ns/pid"));
+      expect(d.info.pidNs).toMatch(/^pid:\[\d+\]$/);
+      expect(d.info.bootId).toBe(readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim());
+      expect(await readDaemonFile(repo)).toEqual(d.info);
+      expect(ownIdentity()).toMatchObject({ pidNs: d.info.pidNs, bootId: d.info.bootId, procTrusted: true });
+    },
+  );
+
+  test.each(["pidNs", "bootId"])("%s が文字列でない daemon.json は、壊れたものとして扱う", async (key) => {
+    const old = { pid: process.pid, host: "127.0.0.1", port: 1, token: "x", startedAt: "", version: "0" };
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await writeFile(daemonFilePath(repo), JSON.stringify({ ...old, [key]: 5 }));
+    expect(await readDaemonFile(repo)).toBeUndefined();
+    await writeFile(daemonFilePath(repo), JSON.stringify({ ...old, [key]: "x" }));
+    expect(await readDaemonFile(repo)).toMatchObject({ [key]: "x" });
+  });
 
   test("開始時刻は、コマンド名に空白や括弧があっても 22 番目の欄から読む", () => {
     const rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21";

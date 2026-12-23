@@ -130,6 +130,14 @@ async function openStore(repo: string): Promise<Store | undefined> {
   return (await exists(file)) ? new Store(file) : undefined;
 }
 
+/** Ctrl-C を受けたときに出す文。エージェントを動かさないコマンド (daemon) では、エージェントを止めているとは言わない */
+export function interruptNote(args: string[]): string {
+  const command = args.find((arg) => !arg.startsWith("-"));
+  return command === "daemon"
+    ? "中断します…（もう一度 Ctrl-C で強制終了）"
+    : "中断します。実行中のエージェントを止めています…（もう一度 Ctrl-C で強制終了）";
+}
+
 export async function main(argv: string[], io: Io): Promise<number> {
   try {
     return await dispatch(argv, io);
