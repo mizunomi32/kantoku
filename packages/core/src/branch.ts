@@ -10,7 +10,14 @@ import {
   resolveCommit,
   worktreeEnv,
 } from "./git.ts";
-import { adminRoot, checkLink, isMissing, listWorktrees, operationInProgress } from "./worktree.ts";
+import {
+  adminRoot,
+  checkLink,
+  isMissing,
+  listWorktrees,
+  operationInProgress,
+  pathPresent,
+} from "./worktree.ts";
 
 /** 作業を残した結果。git が失敗しても例外にせず、problem に理由を入れる */
 export interface SavedWork {
@@ -124,19 +131,30 @@ export class TaskBranch {
       const work = misplaced ? e.work : undefined;
       const tip = await this.tip().catch(() => undefined);
       const head = await this.head();
-      // worktree を使えないときのブランチは、ベースのままなら、このタスクの作業があるとは言えない
-      const left = tip === this.baseCommit ? undefined : tip;
-      commit = work === null ? undefined : (work ?? head ?? left ?? this.known);
-      if (commit === undefined) {
+      // ベースのコミットは、このタスクの作業ではない
+      const own = (c: string | null | undefined) => (c === null || c === this.baseCommit ? undefined : c);
+      commit = work === undefined ? (own(head) ?? own(tip) ?? this.known) : own(work);
+      if (work === undefined) {
+        const unusable = misplaced || head === undefined;
+        if (commit === undefined) {
+          // 登録がなくなっていれば、ブランチのない HEAD にコミットしていたかもしれないので、ないとは言えない
+          const none = head === this.baseCommit && tip === this.baseCommit;
+          const unknown = "作業のあるコミットを特定できません";
+          problems.push(none ? "タスクのブランチにコミットした作業はありません" : unknown);
+        } else if (unusable) {
+          // worktree か登録がなくなったか、替わっている。コミットした分が残っている場所を伝える
+          const onBranch = tip && (await contains(this.repo, tip, commit).catch(() => false));
+          const where = onBranch ? `タスクのブランチ ${this.branch}` : "リポジトリ";
+          problems.push(`コミット ${short(commit)} までの作業は、${where} に残っています`);
+        }
+        if ((unusable || commit === undefined) && (await pathPresent(this.worktree).catch(() => true))) {
+          problems.push(`コミットしていない変更があれば、worktree ${this.worktree} に残っています`);
+        }
+      } else if (work === null) {
         problems.push("作業のあるコミットを特定できません");
-      } else if (work === undefined && (misplaced || head === undefined)) {
-        // worktree か登録がなくなったか、替わっている。コミットした分が残っている場所を伝える
-        const onBranch = tip && (await contains(this.repo, tip, commit).catch(() => false));
-        const where = onBranch ? `タスクのブランチ ${this.branch}` : "リポジトリ";
-        problems.push(`コミット ${short(commit)} までの作業は、${where} に残っています`);
       }
       // 検証が HEAD をほかの所へ移しただけなら、HEAD にあるのはエージェントの作業ではない
-      const { must } = opts;
+      const must = own(opts.must);
       if (must && !(commit && (await contains(this.repo, commit, must).catch(() => false)))) commit = must;
     }
     if (commit !== undefined) {
@@ -425,7 +443,7 @@ export class TaskBranch {
       state = `タスクのブランチ ${this.branch} がなくなっています (消されたか、名前を変えられた)。HEAD は${at} にあります`;
     } else if (await contains(this.repo, tip, head)) {
       work = tip;
-      state = `HEAD が、タスクのブランチ ${this.branch} (${short(tip)}) より前の、${at} に移っています。ブランチの作業は残っています`;
+      state = `HEAD が、タスクのブランチ ${this.branch} (${short(tip)}) より前の、${at} に移っています${tip === this.baseCommit ? "" : "。ブランチの作業は残っています"}`;
     } else {
       state = `HEAD が、タスクのブランチ ${this.branch} (${short(tip)}) と枝分かれした、${at} に移っています。このコミットはタスクのブランチに入っていません`;
     }

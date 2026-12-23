@@ -237,6 +237,34 @@ describe("進められなければ、何も動かさずに、作業のある場�
     expect(t.error).toContain("特定できません");
   });
 
+  test.each([
+    [".git をなくした", "echo x > x; rm .git"],
+    ["別のリポジトリに替えた", "echo x > x; rm .git; git init -q .; git add -A; git commit -qm x"],
+    ["索引をロックしたままにした", 'echo x > x; touch "$(git rev-parse --git-dir)/index.lock"'],
+  ])("%sとき、ベースのコミットを作業として記録せず、変更が worktree にあると伝える", async (_, agent) => {
+    const t = await run(agent);
+    expect(t.status).toBe("error");
+    expect(t.commit).toBeUndefined();
+    expect(t.diff).toBeUndefined();
+    expect(t.error).toContain("タスクのブランチにコミットした作業はありません");
+    expect(t.error).toContain(`コミットしていない変更があれば、worktree ${worktree()} に残っています`);
+    expect(t.error).not.toContain((await rev("main")).slice(0, 12));
+    expect(await readFile(path.join(worktree(), "x"), "utf8")).toBe("x\n");
+  });
+
+  test("変更をコミットできず、検証の前にも作業がなければ、ベースのコミットを記録しない", async () => {
+    const t = await run("true", { verify: "echo x > x; rm .git" });
+    expect(t.status).toBe("error");
+    expect(t.commit).toBeUndefined();
+    expect(t.error).toContain("worktree ");
+  });
+
+  test("コミットした作業があれば、.git がなくなっても、残りの変更が worktree にあると伝える", async () => {
+    const t = await run(`${commit("x")}; ${note("x")}; echo y > y; rm .git`);
+    expect(t).toMatchObject({ status: "error", diff: { files: 1 }, commit: await noted("x") });
+    expect(t.error).toContain(`コミットしていない変更があれば、worktree ${worktree()} に残っています`);
+  });
+
   test("時間切れなどの理由は、作業の場所より先に書く", async () => {
     // どこまで進んだところで止められるかによらないよう、エージェントが動く前に HEAD を移しておく
     const t = await run("sleep 30", { timeoutMinutes: 0.01 }, (e) => {

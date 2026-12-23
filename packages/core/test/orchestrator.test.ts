@@ -617,8 +617,9 @@ describe("runTasks", () => {
     expect(
       t?.error?.startsWith(`${error}。worktree ${worktreePath(repo, "run-1", "a")} を使えないため、`),
     ).toBe(true);
-    // コミットはできていないが、差分は worktree の .git を使わずに数えられる
-    expect(t?.diff).toEqual({ files: 0, insertions: 0, deletions: 0, commits: 0 });
+    // コミットできなかった変更があるので、変更がなかったとは記録しない
+    expect(t?.diff).toBeUndefined();
+    expect(t?.commit).toBeUndefined();
     expect(t?.attempts[0]?.error).toBe(error);
     expect(t?.attempts[0]?.endedAt).toBeDefined();
   });
