@@ -29,3 +29,11 @@ export const healthQuery = queryOptions({
   queryKey: ["health"],
   queryFn: ({ signal }) => call(api.health.$get({}, { init: { signal } })),
 });
+
+/** 1 つの実行の記録 */
+export const runQuery = (runId: string) =>
+  queryOptions({
+    queryKey: ["runs", runId],
+    queryFn: ({ signal }) =>
+      call(api.runs[":runId"].$get({ param: { runId: encodeURIComponent(runId) } }, { init: { signal } })),
+  });
