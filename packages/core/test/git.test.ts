@@ -1,5 +1,6 @@
-import { access, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { beforeEach, describe, expect, test } from "vitest";
 import {
   addWorktree,
@@ -145,5 +146,23 @@ describe("git", () => {
     await writeFile(path.join(wt, "late.txt"), "late\n");
     await expect(removeWorktree(repo, wt)).rejects.toThrow();
     expect(await readFile(path.join(wt, "late.txt"), "utf8")).toBe("late\n");
+  });
+
+  test("ほかの worktree の登録が作りかけでも、書き終わるのを待って worktree を作る", async () => {
+    const base = await resolveCommit(repo, "HEAD");
+    const dir = await tempDir("wt");
+    // git worktree add が、登録の commondir を開いてから中身を書くまでの間の様子
+    const half = path.join(repo, ".git", "worktrees", "half");
+    await mkdir(half, { recursive: true });
+    await writeFile(path.join(half, "gitdir"), `${path.join(dir, "half", ".git")}\n`);
+    await writeFile(path.join(half, "HEAD"), `${base}\n`);
+    await writeFile(path.join(half, "commondir"), "");
+    await expect(git(repo, ["worktree", "list"])).rejects.toThrow("commondir");
+    const written = setTimeout(100).then(() => writeFile(path.join(half, "commondir"), "../..\n"));
+    await addWorktree(repo, path.join(dir, "a"), "kantoku/r/a", base);
+    await written;
+    expect(await git(path.join(dir, "a"), ["branch", "--show-current"])).toBe("kantoku/r/a");
+    // ほかの理由の失敗は、やり直さずに返す
+    await expect(addWorktree(repo, path.join(dir, "b"), "kantoku/r/a", base)).rejects.toThrow(GitError);
   });
 });

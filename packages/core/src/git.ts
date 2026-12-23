@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -72,9 +73,47 @@ export async function ensureExcluded(repo: string, entry: string): Promise<void>
   await appendFile(excludeFile, `${prefix}${entry}\n`);
 }
 
+/** 作りかけの登録を読んだときに、やり直す回数と間隔 (ミリ秒) */
+const HALF_MADE_RETRIES = 40;
+const HALF_MADE_INTERVAL_MS = 50;
+
+/**
+ * リポジトリのすべての worktree の登録 (.git/worktrees/<名前>) を読む git の操作を行う。
+ * Git はこのためのロックを取らないので、同時に作っている worktree の、作りかけの登録を読むと
+ * 「failed to read .git/worktrees/<名前>/commondir」で失敗する。相手はすぐに書き終えるので、この失敗だけは
+ * 少し待ってやり直す
+ */
+export async function readingWorktrees<T>(operation: () => Promise<T>): Promise<T> {
+  for (let tries = 0; ; tries++) {
+    try {
+      return await operation();
+    } catch (e) {
+      const halfMade = e instanceof GitError && /worktrees\/[^/\n]+\/commondir/.test(e.message);
+      if (!halfMade || tries >= HALF_MADE_RETRIES) throw e;
+    }
+    await setTimeout(HALF_MADE_INTERVAL_MS);
+  }
+}
+
+/** ブランチがあるか。git branch --list と違い、worktree の登録は読まない */
+export async function branchExists(repo: string, branch: string): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
+  return (await git(repo, ["for-each-ref", "--format=%(refname)", ref])).split("\n").includes(ref);
+}
+
+/**
+ * 新しいブランチの worktree を作る。
+ * いくつものタスクが同時に呼ぶ。1 つずつ作るようにはしない (時間のかかるチェックアウトや post-checkout フックが
+ * ほかのタスクまで待たせるうえ、別のプロセスとの重なりは防げないため)
+ */
 export async function addWorktree(repo: string, dir: string, branch: string, commit: string): Promise<void> {
   await mkdir(path.dirname(dir), { recursive: true });
-  await git(repo, ["worktree", "add", "-b", branch, "--", dir, commit]);
+  const existed = await branchExists(repo, branch);
+  await readingWorktrees(async () => {
+    // 作りかけの登録での失敗は、Git が worktree を作り始める前に起きる。ブランチだけは、先に作っていることがある
+    const made = !existed && (await branchExists(repo, branch));
+    await git(repo, ["worktree", "add", ...(made ? ["--", dir, branch] : ["-b", branch, "--", dir, commit])]);
+  });
 }
 
 /**
