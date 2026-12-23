@@ -483,7 +483,8 @@ describe("daemon の API", () => {
       for (const { socket } of unread) socket.resume();
       const open = () => [...unread, ...silent].filter((c) => !c.closed).length;
       await vi.waitFor(() => expect(open()).toBeLessThanOrEqual(4), { timeout: 10_000 });
-      expect(unread.every((c) => c.closed)).toBe(true);
+      // 切れたことが伝わる順番は決まっていない
+      await vi.waitFor(() => expect(unread.every((c) => c.closed)).toBe(true), { timeout: 10_000 });
     });
 
     test("すべてを許すトークンの応答の途中と、SSE の接続は、上限を超えても切らない", async () => {
