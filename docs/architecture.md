@@ -229,6 +229,13 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   3. 動いている実行を止めて `interrupted` にする
   4. HTTP サーバーを閉じ、`daemon.json` を消す
   - 止めている間にもう一度シグナルが来たら、プロセスの中のエージェントと検証すべてに SIGKILL を送る。シグナルはプロセス全体のものなので、1 プロセスに 1 つの daemon を前提とする
+- **CLI**（`kantoku daemon start / stop / status`）
+  - CLI は `.kantoku/daemon.json` と HTTP の API（`GET /api/health`、`status` では `GET /api/runs` も）だけで daemon とやり取りする。応答は、`daemon.json` の pid と `/api/health` の pid が一致したときだけ、その daemon のものとみなす
+  - `start` は、同じ CLI を `daemon start --foreground` で、別のセッション（`detached`）の子プロセスとして起動する。出力は `.kantoku/daemon.log`（0600、追記）に入れる。子プロセスが書いた `daemon.json` ができ、`/api/health` が応答するまで待つ（既定 15 秒）。応答がなければ子プロセスを止めて（SIGTERM、5 秒後に SIGKILL）エラーにする。子プロセスが先に終わったときは待たずに、ログの最後を添えてエラーにする
+  - `start --foreground` は `startDaemon` をその場で動かし、`stopOnSignals` で止める。止め終わったら終了コード 0、2 度目のシグナルで強制終了したときと停止に失敗したときは 1
+  - `stop` は `daemon.json` の pid に SIGTERM を送り、プロセスがなくなるまで待つ（既定 30 秒）。時間内に終わらなければエラーにし、SIGKILL は送らない（エージェントのプロセスを残さないため。もう一度 `stop` すれば、daemon が 2 度目のシグナルとしてエージェントを強制終了する）
+  - `status` は、動いているか、接続先、実行中の実行（`GET /api/runs` の `running` のもの）を出す。トークンは出さない。プロセスはあるが応答しないときは、そう伝えて終了コード 1
+  - `daemon.json` の pid のプロセスがもうなければ、止まっているものとして扱い、`status` と `stop` がファイルを片付ける（`start` は置き換える）
 
 ### 開発環境の決めごと
 

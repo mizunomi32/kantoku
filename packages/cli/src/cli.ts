@@ -14,6 +14,8 @@ import {
   Store,
   VERSION,
 } from "@kantoku/core";
+import { DEFAULT_HOST, DEFAULT_MAX_AGENTS } from "@kantoku/daemon";
+import { type DaemonHooks, daemonStart, daemonStatus, daemonStop } from "./daemon.ts";
 import { formatEvent, formatRun, formatRunList, formatTable } from "./format.ts";
 
 export interface Io {
@@ -23,6 +25,10 @@ export interface Io {
   cwd: string;
   /** Ctrl-C などで中断するためのシグナル */
   signal?: AbortSignal;
+  /** 呼び出し側が掛けている SIGINT / SIGTERM の処理を外す。フォアグラウンドの daemon が自分で受けるため */
+  releaseSignals?: () => void;
+  /** daemon のコマンドの待ち時間などの調整。テストや組み込みのためのもの */
+  daemon?: DaemonHooks;
 }
 
 export const HELP = `kantoku ${VERSION} — コーディングエージェントを git worktree で並列に動かすオーケストレーター
@@ -33,21 +39,28 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   kantoku status [runId]           実行の結果を表示する（runId を省略すると最新）
   kantoku list                     過去の実行を一覧する
   kantoku clean <runId>            実行で作った worktree を片付ける
+  kantoku daemon start             daemon（実行を管理し、API を配信する常駐プロセス）を起動する
+  kantoku daemon stop              daemon を止める（動いている実行は中断する）
+  kantoku daemon status            daemon が動いているか、接続先、実行中の実行を表示する
 
 オプション:
   -j, --concurrency <n>   run: 同時に動かすエージェントの数（タスクファイルの値を上書き）
   --dry-run               run: 実行せずに計画だけ表示する
-  --repo <dir>            status / list / clean: 対象のリポジトリ（既定: カレントディレクトリ）
-  --json                  status: JSON で出力する
+  --repo <dir>            status / list / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
+  --json                  status / daemon status: JSON で出力する
   -n, --limit <n>         list: 表示する件数（既定: 20）
   --delete-branches       clean: ブランチも削除する
   --force                 clean: 実行中の記録や、コミットしていない変更があっても片付ける
+  --foreground            daemon start: バックグラウンドにせず、その場で動かす（systemd など向け）
+  --host <host>           daemon start: 待ち受けるアドレス（既定: ${DEFAULT_HOST}）
+  --port <n>              daemon start: 待ち受けるポート（既定: 空いているポート）
+  --max-agents <n>        daemon start: 同時に動かすエージェントの上限（既定: ${DEFAULT_MAX_AGENTS}）
   -h, --help              このヘルプを表示する
   -v, --version           バージョンを表示する
 
 終了コード:
   0  成功（run はすべてのタスクが成功）
-  1  エラー（設定の誤り、git の失敗など）
+  1  エラー（設定の誤り、git の失敗など）。daemon status は daemon が動いていないとき
   2  run で成功しなかったタスクがある
 `;
 
@@ -100,6 +113,13 @@ function positiveInt(value: string | undefined, name: string): number | undefine
   return n;
 }
 
+function portNumber(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!/^\d+$/.test(value) || n > 65535) throw new UsageError("--port は 0〜65535 の整数で指定してください");
+  return n;
+}
+
 function timestamp(): string {
   return new Date().toTimeString().slice(0, 8);
 }
@@ -144,6 +164,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       limit: { type: "string", short: "n" },
       "delete-branches": { type: "boolean" },
       force: { type: "boolean" },
+      foreground: { type: "boolean" },
+      host: { type: "string" },
+      port: { type: "string" },
+      "max-agents": { type: "string" },
     },
   });
   const [command, arg, ...rest] = positionals;
@@ -292,6 +316,36 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         return kept ? 1 : 0;
       } finally {
         store?.close();
+      }
+    }
+
+    case "daemon": {
+      switch (arg) {
+        case "start": {
+          const port = portNumber(values.port);
+          const maxAgents = positiveInt(values["max-agents"], "--max-agents");
+          if (values.host === "") throw new UsageError("--host を指定してください");
+          return daemonStart(
+            await targetRepo(),
+            {
+              foreground: values.foreground === true,
+              ...(values.host !== undefined ? { host: values.host } : {}),
+              ...(port !== undefined ? { port } : {}),
+              ...(maxAgents !== undefined ? { maxAgents } : {}),
+            },
+            io,
+          );
+        }
+        case "stop":
+          return daemonStop(await targetRepo(), io);
+        case "status":
+          return daemonStatus(await targetRepo(), values.json === true, io);
+        default:
+          throw new UsageError(
+            arg
+              ? `不明なコマンドです: daemon ${arg}`
+              : "start / stop / status のどれかを指定してください: kantoku daemon <start|stop|status>",
+          );
       }
     }
 

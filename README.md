@@ -3,7 +3,7 @@
 **kantoku（監督）** は、Claude Code や Codex などのコーディングエージェントを Linux サーバー上で並列に動かし、まとめて管理するためのオーケストレーターです。
 
 > [!NOTE]
-> 現在は MVP（CLI だけの最小限の版）です。API サーバーと Web UI はこれから作ります。方針は [docs/architecture.md](docs/architecture.md) にまとめています。
+> 現在は MVP（CLI が中心の最小限の版）です。daemon と読み取りの API まであり、Web UI はこれから作ります。方針は [docs/architecture.md](docs/architecture.md) にまとめています。
 
 ## 目指すもの
 
@@ -98,8 +98,46 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 | `kantoku status [runId]` | 実行の結果を表示する（省略すると最新）。`--json` で JSON を出す                                                            |
 | `kantoku list`           | 過去の実行を一覧する                                                                                                       |
 | `kantoku clean <runId>`  | worktree を片付ける。`--delete-branches` でブランチも消す。コミットしていない変更がある worktree は `--force` なしでは残す |
+| `kantoku daemon start`   | daemon をバックグラウンドで起動する。`--foreground` でその場で動かす。`--host`、`--port`、`--max-agents` を指定できる      |
+| `kantoku daemon stop`    | daemon を止める。動いている実行は中断する                                                                                  |
+| `kantoku daemon status`  | daemon が動いているか、接続先、実行中の実行を表示する。`--json` で JSON を出す                                             |
 
 実行中に Ctrl-C を押すと、動いているエージェントを止めます。それまでの変更はブランチに残ります。
+
+### daemon
+
+daemon は、1 つのリポジトリを担当する常駐プロセスです。実行の状態とログを HTTP の API で配信します（いまの API は読み取りだけです。実行は `kantoku run` で始めます）。
+
+```bash
+kantoku daemon start
+```
+
+```
+daemon を起動しました: http://127.0.0.1:41873（pid 12345）
+ログ: .kantoku/daemon.log
+```
+
+- 既定では `127.0.0.1` の空いているポートで待ち受けます。`--port` と `--host` で変えられます。通信は暗号化しないので、ループバック以外で待ち受けるときは SSH のトンネルなど保護された経路を使ってください
+- `--max-agents` は、実行をまたいで同時に動かすエージェントの上限です（既定 3）
+- `start` は、daemon が応答するのを確かめてから終わります。15 秒たっても応答しなければ、起動したプロセスを止めてエラーにします。原因は `.kantoku/daemon.log` を見てください
+- API を呼ぶには、`.kantoku/daemon.json` のトークンを `Authorization: Bearer <token>` で渡します
+- `kantoku daemon status` は、動いていて応答すれば終了コード 0、そうでなければ 1 で終わります。daemon が落ちて `daemon.json` だけが残っているときは、止まっているものとして扱い、ファイルを片付けます
+- `kantoku daemon stop` は SIGTERM を送り、daemon が終わるまで待ちます（最長 30 秒）。daemon は動いている実行を中断してから終わります。時間内に終わらなかったときにもう一度 `stop` を実行すると、daemon は動いているエージェントを強制終了して終わります
+
+systemd などに管理させるときは、`--foreground` でその場で動かします。ログは標準出力と標準エラー出力に出ます。SIGTERM で実行を止めて、終了コード 0 で終わります。user unit の例（`~/.config/systemd/user/kantoku.service`。パスは環境に合わせてください）:
+
+```ini
+[Unit]
+Description=kantoku daemon
+
+[Service]
+ExecStart=/usr/local/bin/kantoku daemon start --foreground --repo %h/src/my-project
+Restart=on-failure
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
+```
 
 ### タスクファイル
 
@@ -123,11 +161,13 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 
 すべて対象リポジトリの `.kantoku/` に置きます。`.kantoku/` は自動で `.git/info/exclude` に追加するので、リポジトリの管理対象には入りません。
 
-| 場所                                      | 内容                             |
-| ----------------------------------------- | -------------------------------- |
-| `.kantoku/kantoku.db`                     | 実行の履歴（SQLite）             |
-| `.kantoku/worktrees/<実行ID>/<タスクID>/` | タスクごとの worktree            |
-| `.kantoku/runs/<実行ID>/<タスクID>/`      | エージェントと検証コマンドのログ |
+| 場所                                      | 内容                                                                              |
+| ----------------------------------------- | --------------------------------------------------------------------------------- |
+| `.kantoku/kantoku.db`                     | 実行の履歴（SQLite）                                                              |
+| `.kantoku/worktrees/<実行ID>/<タスクID>/` | タスクごとの worktree                                                             |
+| `.kantoku/runs/<実行ID>/<タスクID>/`      | エージェントと検証コマンドのログ                                                  |
+| `.kantoku/daemon.json`                    | 動いている daemon の接続情報（pid、アドレス、ポート、トークン）。本人だけが読める |
+| `.kantoku/daemon.log`                     | バックグラウンドで起動した daemon の出力                                          |
 
 ## 技術スタック
 

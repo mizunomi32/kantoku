@@ -212,6 +212,9 @@ importers:
       '@kantoku/core':
         specifier: workspace:*
         version: link:../core
+      '@kantoku/daemon':
+        specifier: workspace:*
+        version: link:../daemon
 
   packages/core:
     dependencies:
