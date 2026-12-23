@@ -146,7 +146,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       logError: (e) => log(`API でエラーが起きました: ${(e as Error)?.stack ?? e}`),
     });
     const httpServer = createAdaptorServer({
-      fetch: async (req, env) => ((await opened) ? app.fetch(req, env) : new Response(null, { status: 503 })),
+      fetch: async (req, env) =>
+        (await opened)
+          ? app.fetch(req, env)
+          : Response.json(
+              { error: { code: "daemon_start_failed", message: "daemon の起動に失敗しました" } },
+              { status: 503 },
+            ),
     }) as Server;
     server = httpServer;
     const address = await listen(httpServer, opts.port ?? 0, host);

@@ -91,15 +91,24 @@ describe("公開してから復旧が終わるまで", () => {
       const res = fetch(`${url}/api/runs`, {
         method: "POST",
         headers: { ...auth, "content-type": "application/json" },
-        body: JSON.stringify({ tasks: [{ id: "a", prompt: "x", agent: "command" }] }),
+        // 起動に成功していれば受け付けられる本文
+        body: JSON.stringify({
+          config: "agents: { command: { run: 'true' } }\ntasks: [{ id: a, prompt: x, agent: command }]\n",
+        }),
       }).then(
-        (r) => r.status,
+        async (r) => ({ status: r.status, body: await r.json() }),
         () => "切断",
       );
       expect(await pending(res)).toBe(true);
       release();
       await expect(starting).rejects.toThrow("db broken");
-      expect([503, "切断"]).toContain(await res);
+      const answer = await res;
+      if (answer !== "切断") {
+        expect(answer).toEqual({
+          status: 503,
+          body: { error: { code: "daemon_start_failed", message: expect.any(String) } },
+        });
+      }
       expect(create).not.toHaveBeenCalled();
     } finally {
       recover.mockRestore();

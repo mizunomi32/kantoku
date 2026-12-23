@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { access, readFile, rm, writeFile } from "node:fs/promises";
+import { access, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { loadConfig, Store, VERSION } from "@kantoku/core";
 import { beforeEach, describe, expect, test } from "vitest";
 import { TEMPLATE } from "../src/cli.ts";
-import { cli, cliWith, deadPid, git, initRepo } from "./helpers.ts";
+import { cli, cliWith, deadPid, git, initRepo, tempDir } from "./helpers.ts";
 
 let repo: string;
 beforeEach(async () => {
@@ -312,6 +312,31 @@ describe("run", () => {
     expect(await git(repo, ["branch", "--list", `kantoku/${runId}/alpha`])).not.toBe("");
     expect(clean.stdout).toContain(`worktree を削除: .kantoku/worktrees/${runId}/beta`);
     expect(await git(repo, ["branch", "--list", `kantoku/${runId}/beta`])).toBe("");
+  });
+
+  test("clean は、変更の有無を確かめられない worktree でも、使っているプロセスを伝える", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    const rel = `.kantoku/worktrees/${runId}/alpha`;
+    await writeFile(path.join(repo, rel, ".git"), "broken");
+    const clean = await cliWith(scan([4242]), repo, "clean", runId);
+    expect(clean.code).toBe(1);
+    expect(clean.stderr).toContain(`変更の有無を確かめられないので残します: ${rel}（`);
+    expect(clean.stderr).toContain(`使っているプロセスがあるので残します: ${rel}（pid 4242。`);
+  });
+
+  test("clean は、変更の有無を確かめられない worktree を残したとき、worktree の登録を消さない", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    await writeFile(path.join(repo, ".kantoku", "worktrees", runId, "alpha", ".git"), "broken");
+    // いまは見えない場所にある worktree (外したディスクなど)。git worktree prune は、この登録を消してしまう
+    const away = path.join(await tempDir("away"), "wt");
+    await git(repo, ["worktree", "add", "--detach", away]);
+    await rename(away, `${away}.moved`);
+    expect((await cliWith(scan([]), repo, "clean", runId)).code).toBe(1);
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).toContain(away);
   });
 
   test("clean は、プロセスを確かめられない環境では、復旧で閉じた実行だけを --force なしでは消さない", async () => {

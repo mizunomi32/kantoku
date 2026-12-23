@@ -259,17 +259,16 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         // (--force では確かめない)
         const dirty = new Map<string, boolean>();
         // .git が壊れているなどで、変更の有無を確かめられない worktree。ほかの worktree の片付けは続ける
-        const unreadable = new Set<string>();
+        const unreadable = new Map<string, string>();
         for (const t of record.tasks) {
           if (!t.created || !(await exists(t.worktree))) continue;
+          let changed = false;
           try {
-            dirty.set(t.worktree, !values.force && (await hasUncommittedChanges(t.worktree)));
+            changed = !values.force && (await hasUncommittedChanges(t.worktree));
           } catch (e) {
-            unreadable.add(t.worktree);
-            io.stderr(
-              `変更の有無を確かめられないので残します: ${path.relative(repo, t.worktree)}（${e instanceof Error ? e.message : String(e)}）\n`,
-            );
+            unreadable.set(t.worktree, e instanceof Error ? e.message : String(e));
           }
+          dirty.set(t.worktree, changed);
         }
         // 親が落ちたあとに残ったエージェントの子孫などが、まだ worktree で動いていることがある。
         // 消し始める直前に確かめる (ある時点の確認なので、このあとに始まるプロセスまでは防げない)。
@@ -287,10 +286,6 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
             if (await exists(t.worktree)) {
               io.stdout(`kantoku が作ったものではないので残します: ${path.relative(repo, t.worktree)}\n`);
             }
-            continue;
-          }
-          if (unreadable.has(t.worktree)) {
-            kept = true;
             continue;
           }
           // 上で調べたときにあったものだけを扱う
@@ -316,6 +311,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
                   `コミットしていない変更があるので残します: ${rel}${suspect ? "" : "（消すときは --force を付けてください）"}\n`,
                 );
               }
+              const unreadableReason = unreadable.get(t.worktree);
+              if (unreadableReason !== undefined) {
+                io.stderr(`変更の有無を確かめられないので残します: ${rel}（${unreadableReason}）\n`);
+              }
               if (users.length) {
                 io.stderr(
                   `使っているプロセスがあるので残します: ${rel}（pid ${users.join(", ")}。先にプロセスを止めてから、やり直してください。--force はプロセスを止めずに worktree を消します。プロセスは書き込みを続けるかもしれず、コミットしていない変更も確かめずに消します）\n`,
@@ -325,7 +324,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
                   `プロセスが残っていないことを確かめられないので残します: ${rel}（動かしていたプロセスが落ちたあとに閉じた実行です。エージェントや検証のプロセスが止まっていることを確かめてから --force を付けてください。--force はコミットしていない変更も確かめずに消します）\n`,
                 );
               }
-              if (dirty.get(t.worktree) || suspect) {
+              if (dirty.get(t.worktree) || unreadableReason !== undefined || suspect) {
                 kept = true;
                 continue;
               }
@@ -350,7 +349,8 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
             }
           }
         }
-        await git(repo, ["worktree", "prune"]);
+        // prune は、中を読めない worktree の登録 (index や HEAD を含む) も消す。残すと伝えたものを使えなくしないよう、行わない
+        if (!unreadable.size) await git(repo, ["worktree", "prune"]);
         if (!values["delete-branches"]) {
           io.stdout("ブランチは残しています。消すときは --delete-branches を付けてください\n");
         }
