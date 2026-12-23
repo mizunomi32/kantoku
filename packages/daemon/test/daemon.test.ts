@@ -498,4 +498,30 @@ describe("実行中のまま残る記録", () => {
       expect(notice).toContain("kantoku close");
     },
   );
+
+  test.skipIf(process.platform !== "linux")(
+    "起動すると、マシンの再起動の前に、同じ pid・同じ開始時刻で動いていた daemon の実行を片付ける",
+    async () => {
+      await (await start()).stop();
+      const { dev, ino } = await stat(path.join(repo, ".kantoku", "daemon.lock"), { bigint: true });
+      const own = ownIdentity();
+      const store = Store.forRepo(repo);
+      for (const [id, lock] of [
+        ["before", `${dev}:${ino}`],
+        // このプロセスの中で、daemon とは別に動いているかもしれない
+        ["unlocked", null],
+      ] as const) {
+        seedOrphan(id, process.pid);
+        store.db
+          .prepare(
+            "UPDATE runs SET pid_start_time = ?, pid_ns = ?, boot_id = 'old', time_ns = ?, daemon_lock = ? WHERE id = ?",
+          )
+          .run(own.startTime ?? null, own.pidNs ?? null, own.timeNs ?? null, lock, id);
+      }
+      store.close();
+      const d = await start();
+      expect(d.store.getRun("before")?.status).toBe("interrupted");
+      expect(d.store.getRun("unlocked")?.status).toBe("running");
+    },
+  );
 });

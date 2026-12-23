@@ -157,6 +157,33 @@ describe("sightExecutor", () => {
     });
   });
 
+  describe("マシンを再起動したあとの、同じ pid・同じ開始時刻の daemon (仮想マシンの PID 1)", () => {
+    // 記録は前の代のもの。新しい daemon 自身が、同じ pid で動いていて、開始時刻まで同じ
+    const run = { pid: 1, executor: { ...mark, bootId: "boot-b", daemonLock: "8:42" } };
+    const procs = { 1: stat(1, "100") };
+    const view = { self: { ...self, startTime: "100" }, pid: 1, heldLock: "8:42" };
+    test("自分自身の pid で、同じ daemon.lock をいま持っていれば、前の代はもういない。残ったエージェントは別に確かめる", () => {
+      expect(look(run, procs, view)).toEqual({ state: "dead", namespaceGone: false, signaled: [] });
+      // /proc がなくても、自分の pid は分かる
+      expect(look(run, {}, view).state).toBe("dead");
+    });
+    test.each<[string, object, object]>([
+      ["自分の pid ではない", {}, { pid: 7 }],
+      ["ロックを持っていない (close など、daemon でないもの)", {}, { heldLock: undefined }],
+      ["ロックのファイルが違う", {}, { heldLock: "8:43" }],
+      ["daemon が動かした実行ではない (ロックの記録がない)", { daemonLock: undefined }, {}],
+      ["pid の名前空間が違う", { pidNs: "pid:[2]" }, {}],
+      ["pid の名前空間の記録がない", { pidNs: undefined }, {}],
+    ])("%s なら、いまのまま分からないとする", (_, over, viewOver) => {
+      const executor = JSON.parse(JSON.stringify({ ...run.executor, ...over })) as ExecutorMark;
+      expect(look({ pid: 1, executor }, procs, { ...view, ...viewOver }).state).toBe("unsure");
+    });
+    test("起動 ID が同じなら、いま動いている自分の実行なので、閉じない", () => {
+      const executor = { ...run.executor, bootId: "boot-a" };
+      expect(look({ pid: 1, executor }, procs, view).state).toBe("alive");
+    });
+  });
+
   test("値の記録がなければ、pid の有無だけで決める。pid 1 以下には、確認のシグナルも送らない", () => {
     expect(look({ pid: 50 })).toMatchObject({ state: "dead", signaled: [50] });
     expect(look({ pid: 50 }, { 50: stat(50, "1") })).toMatchObject({ state: "unsure", why: "unverified" });
