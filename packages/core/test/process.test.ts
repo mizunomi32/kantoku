@@ -1563,7 +1563,7 @@ describe("シグナルを送れないプロセス", () => {
         const ready = path.join(dir, "ready");
         const res = await runProcess(
           sh(
-            `setsid sh -c 'echo > ${ready}; head -c 600000 /dev/zero; echo last' & while [ ! -e ${ready} ]; do sleep 0.02; done`,
+            `setsid sh -c 'echo > ${ready}; while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; head -c 600000 /dev/zero; echo last' sh $$ & while [ ! -e ${ready} ]; do sleep 0.02; done`,
           ),
           opts({ closeGraceMs: 1_000, openLog: () => log }),
         );
