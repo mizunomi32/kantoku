@@ -9,9 +9,13 @@ import {
 import { Empty, ErrorNotice } from "./components/feedback.tsx";
 import { Frame } from "./components/frame.tsx";
 import { Page } from "./components/page.tsx";
+import { parseTaskLogSearch, TASK_LOG_PATH } from "./log/link.ts";
 import { HealthPage } from "./pages/health.tsx";
+
 import { RunDetailPage } from "./pages/run-detail.tsx";
 import { RunsPage } from "./pages/runs.tsx";
+
+import { TaskLogPage } from "./pages/task-log.tsx";
 
 const rootRoute = createRootRoute({
   component: () => (
@@ -41,7 +45,24 @@ const runRoute = createRoute({
   },
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, daemonRoute, runRoute]);
+const taskLogRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: TASK_LOG_PATH,
+  validateSearch: parseTaskLogSearch,
+  component: () => {
+    const { runId, taskId } = taskLogRoute.useParams();
+    return (
+      <TaskLogPage
+        key={`${runId}/${taskId}`}
+        runId={runId}
+        taskId={taskId}
+        search={taskLogRoute.useSearch()}
+      />
+    );
+  },
+});
+
+const routeTree = rootRoute.addChildren([indexRoute, daemonRoute, runRoute, taskLogRoute]);
 
 /** URL からトークンを取り除いたあとで呼ぶ (作るときに URL を読むため) */
 export function createAppRouter(history?: RouterHistory) {

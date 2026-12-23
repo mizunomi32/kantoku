@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
+import { taskLogLink } from "../log/link.ts";
 
-/** タスクのログの画面 (#93) へのリンク */
+/** タスクのログの画面 へのリンク */
 export function TaskLogLink({
   runId,
   taskId,
@@ -12,10 +13,8 @@ export function TaskLogLink({
   attempt: number;
   kind: "agent" | "verify";
 }) {
-  // ログの画面はまだルーターにないので、型の上では、ただの文字列として渡す
-  const to: string = "/runs/$runId/tasks/$taskId/log";
   return (
-    <Link to={to} params={{ runId, taskId } as never} search={{ attempt, kind } as never}>
+    <Link {...taskLogLink({ runId, taskId, attempt, kind })}>
       {kind === "agent" ? "エージェントのログ" : "検証のログ"}
       <span className="visually-hidden">（試行 {attempt}）</span>
     </Link>

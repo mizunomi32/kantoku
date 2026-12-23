@@ -543,3 +543,165 @@ h4 {
 .field-error {
   color: var(--bad);
 }
+
+/* タスクのログ。本文だけがスクロールし、切り替えと状態はいつも見えるように、できるだけ画面の高さに収める */
+.log-page {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 3.25rem - 2.75rem);
+}
+
+main:has(.log-page) {
+  padding-bottom: 1rem;
+}
+
+.log-page h1 {
+  margin-bottom: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.log-page .notice {
+  flex: none;
+  max-height: 10rem;
+  margin-bottom: 0.75rem;
+  overflow-y: auto;
+}
+
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  margin-bottom: 0.75rem;
+}
+
+/* 押せるものどうしが、つながって 1 つの組に見えるようにする */
+.choice {
+  display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  max-height: 6rem;
+  overflow-y: auto;
+  border: 1px solid var(--control-line);
+  border-radius: 6px;
+}
+
+.choice a {
+  display: flex;
+  align-items: center;
+  min-height: 2.5rem;
+  padding: 0 0.75rem;
+  color: inherit;
+  font-size: 0.875rem;
+  text-decoration: none;
+}
+
+.choice a:hover {
+  color: var(--accent);
+}
+
+.choice a[aria-current] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.choice a:focus-visible {
+  outline-offset: -4px;
+}
+
+.choice a[aria-current]:focus-visible {
+  outline-color: var(--on-accent);
+}
+
+.log-bar {
+  display: flex;
+  flex-wrap: wrap;
+  flex: none;
+  align-items: center;
+  gap: 0.375rem 0.75rem;
+  min-height: 2.75rem;
+  margin-bottom: 0.5rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.log-bar p {
+  flex: 1 1 14rem;
+  overflow-wrap: anywhere;
+}
+
+.log-bar button {
+  color: var(--text);
+}
+
+.log-foot {
+  margin: 0.5rem 0 0;
+}
+
+.log-frame {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 14rem;
+}
+
+.log {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  /* 位置は自分で合わせる。ブラウザにも合わせさせると、二重に動く */
+  overflow-anchor: none;
+}
+
+.log:focus-visible {
+  outline-offset: -2px;
+}
+
+.log-frame .empty {
+  border: 0;
+  position: absolute;
+  inset: 1rem;
+  overflow: auto;
+}
+
+.log-size {
+  position: relative;
+}
+
+.log-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  padding: 0 0.75rem 0 1.5rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Hiragino Sans", "Noto Sans JP", monospace;
+  font-size: 0.8125rem;
+  line-height: 20px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  /* 右から左に書く文字があっても、ほかの行の並びを変えない */
+  unicode-bidi: plaintext;
+}
+
+/* 空の行だけのまとまりや、空の行で終わるまとまりの高さを保つ。文字にすると、コピーに余分な改行が入る */
+.log-row::after {
+  content: "\200b";
+}
+
+/* 長い 1 行を分けた、続きの印。選択してコピーしても入らない */
+.log-row-continued::before {
+  position: absolute;
+  left: 0.5rem;
+  color: var(--muted);
+  content: "↪";
+}
+
+.notice-warn {
+  border-color: var(--warn);
+}
+
+.notice-warn .notice-title {
+  color: var(--warn);
+}

@@ -32,6 +32,8 @@ export async function initRepo(): Promise<string> {
   await git(dir, ["config", "user.name", "test"]);
   await git(dir, ["config", "user.email", "test@example.com"]);
   await git(dir, ["config", "commit.gpgsign", "false"]);
+  // コミットのあとに裏で動き続けて、.git の中のファイルを作ったり消したりする
+  await git(dir, ["config", "maintenance.auto", "false"]);
   await writeFile(path.join(dir, "README.md"), "# test\n");
   await git(dir, ["add", "."]);
   await git(dir, ["commit", "-q", "-m", "init"]);
