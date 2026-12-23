@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -130,6 +131,83 @@ describe("main（本物のプロセス）", () => {
     child.kill("SIGINT");
     expect(await exited).toEqual({ code: 130, signal: null, stderr: "" });
   });
+
+  test("想定していないエラーは、スタックトレースではなく 1 行で伝えて、終了コード 1 で終わる", {
+    timeout: 15_000,
+  }, async () => {
+    const repo = await initRepo();
+    // 記録のファイルの場所がディレクトリ (開けない)
+    await mkdir(path.join(repo, ".kantoku", "kantoku.db"), { recursive: true });
+    const res = await spawnMain(repo, { KANTOKU_DEBUG: "" }, "status").exited;
+    expect(res.code).toBe(1);
+    expect(res.stderr).toMatch(/^kantoku: 予期しないエラーで終了します: [^\n]+\n$/);
+    expect(res.stderr).not.toContain("    at ");
+
+    // 調べるときは、環境変数でスタックトレースも出せる
+    const debug = await spawnMain(repo, { KANTOKU_DEBUG: "1" }, "status").exited;
+    expect(debug.code).toBe(1);
+    expect(debug.stderr).toMatch(/^kantoku: 予期しないエラーで終了します: [^\n]+\n/);
+    expect(debug.stderr).toContain("    at ");
+  });
+
+  test("logs --raw は、UTF-8 として正しくないバイトも、ファイルの中身のまま出す", {
+    timeout: 15_000,
+  }, async () => {
+    const repo = await initRepo();
+    const store = openStore(repo);
+    seedRun(store, repo, RUN, [{ id: "shell" }]);
+    store.startAttempt(RUN, "shell", 1, "2026-12-20T10:00:00.000Z");
+    store.updateAttempt(RUN, "shell", 1, { endedAt: "2026-12-20T10:00:01.000Z" });
+    const file = attemptLogPath(repo, RUN, "shell", 1, "agent");
+    await mkdir(path.dirname(file), { recursive: true });
+    // パイプにためておける量と、1 回に読む量より大きい
+    const bytes = Buffer.concat([Buffer.from([0xff, 0xfe, 0x80, 0x00]), randomBytes(3 * 1024 * 1024 + 77)]);
+    await writeFile(file, bytes);
+
+    const { child, exited } = spawnMain(repo, {}, "logs", "shell", "--raw");
+    const chunks: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+    expect(await exited).toEqual({ code: 0, signal: null, stderr: "" });
+    expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
+  });
+
+  test("受け手がゆっくり読んでも、ログを最後まで出す", { timeout: 15_000 }, async () => {
+    const repo = await initRepo();
+    const store = openStore(repo);
+    seedRun(store, repo, RUN, [{ id: "shell" }]);
+    store.startAttempt(RUN, "shell", 1, "2026-12-20T10:00:00.000Z");
+    store.updateAttempt(RUN, "shell", 1, { endedAt: "2026-12-20T10:00:01.000Z" });
+    const file = attemptLogPath(repo, RUN, "shell", 1, "agent");
+    await mkdir(path.dirname(file), { recursive: true });
+    const text = `${"y".repeat(1023)}\n`.repeat(4 * 1024);
+    await writeFile(file, text);
+
+    const { child, exited } = spawnMain(repo, {}, "logs", "shell");
+    let received = 0;
+    // 読むのを止めては再開する
+    child.stdout.on("data", (chunk: Buffer) => {
+      received += chunk.length;
+      child.stdout.pause();
+      setTimeout(() => child.stdout.resume(), 2);
+    });
+    expect(await exited).toEqual({ code: 0, signal: null, stderr: "" });
+    expect(received).toBe(Buffer.byteLength(text));
+  });
+
+  test.each<NodeJS.Signals>(["SIGQUIT", "SIGHUP"])(
+    "status --watch は %s で、そのシグナルで終わる（終了の仕方を変えない）",
+    {
+      timeout: 15_000,
+    },
+    async (signal) => {
+      const repo = await initRepo();
+      seedRun(openStore(repo), repo, RUN, [{ id: "shell" }]);
+      const { child, exited } = spawnMain(repo, {}, "status", "--watch");
+      await new Promise((resolve) => child.stdout.once("data", resolve));
+      child.kill(signal);
+      expect(await exited).toEqual({ code: null, signal, stderr: "" });
+    },
+  );
 
   test("環境変数のプロキシが有効でも、daemon への要求（とトークン）をプロキシに送らない", {
     timeout: 20_000,

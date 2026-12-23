@@ -41,7 +41,8 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --attempt <n>           logs: 対象の試行（既定: 最新）
   --verify                logs: エージェントのログの代わりに、検証コマンドのログを表示する
   -f, --follow            logs: 試行が終わるまで、追記される分を表示し続ける（Ctrl-C で終了）
-  --raw                   logs: Claude Code の stream-json を整形せずに、そのまま表示する（制御文字も置き換えない）
+  --raw                   logs: 整形も、制御文字の置き換えもせずに、ファイルの中身のまま表示する
+                          （付けないときは、どのログでも、色などのエスケープを \\x1b のような見える形にする）
   -n, --limit <n>         list: 表示する件数（既定: 20）
   --delete-branches       clean: ブランチも削除する
   --force                 clean: 実行中の記録や、コミットしていない変更があっても片付ける

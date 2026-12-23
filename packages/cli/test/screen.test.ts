@@ -1,11 +1,18 @@
+import { EventEmitter } from "node:events";
 import type { RunRecord } from "@kantoku/core";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import { displayWidth } from "../src/format.ts";
 import type { Io } from "../src/io.ts";
 import {
+  CLEAR_BELOW,
+  CLEAR_LINE,
   CURSOR_HOME,
+  clipLine,
   createPainter,
   ENTER_SCREEN,
   LEAVE_SCREEN,
+  parseForeground,
+  restoreOnSignal,
   restoreTerminal,
   resumeTerminal,
   suspendTerminal,
@@ -77,5 +84,175 @@ describe("端末の一時停止（Ctrl-Z）", () => {
     resumeTerminal();
     expect(out).toEqual([]);
     painter.close();
+  });
+});
+
+describe("端末の一時停止から、背面で再開されたとき（bg）", () => {
+  test("背面にいる間は別画面に切り替えず、前面に戻ったところで切り替え直して描く", () => {
+    const { io, out } = terminal();
+    let foreground: boolean | undefined = true;
+    const painter = createPainter({ ...io, foreground: () => foreground }, () => "hint");
+    painter.update(run);
+    const frame = out[1] as string;
+    suspendTerminal();
+    expect(out).toEqual([ENTER_SCREEN, frame, LEAVE_SCREEN]);
+
+    // bg: 動き出すが、端末の前面はシェルのまま
+    foreground = false;
+    resumeTerminal();
+    painter.update(run);
+    painter.update(run);
+    expect(out).toEqual([ENTER_SCREEN, frame, LEAVE_SCREEN]);
+
+    // fg: シグナルは届かないことがあるので、次に描くときに気づく
+    foreground = true;
+    painter.update(run);
+    expect(out).toEqual([ENTER_SCREEN, frame, LEAVE_SCREEN, ENTER_SCREEN, frame]);
+    painter.update(run);
+    expect(out).toHaveLength(6);
+    painter.close();
+    expect(out.at(-1)).toBe(LEAVE_SCREEN);
+  });
+
+  test("背面のまま終わったら、元の画面に戻す操作を重ねて出さない。前面かどうか分からなければ、切り替え直す", () => {
+    const { io, out } = terminal();
+    let foreground: boolean | undefined = false;
+    const painter = createPainter({ ...io, foreground: () => foreground }, () => "hint");
+    suspendTerminal();
+    resumeTerminal();
+    painter.close();
+    expect(out).toEqual([ENTER_SCREEN, LEAVE_SCREEN]);
+
+    foreground = undefined;
+    const again = createPainter({ ...io, foreground: () => foreground }, () => "hint");
+    suspendTerminal();
+    resumeTerminal();
+    expect(out.slice(2)).toEqual([ENTER_SCREEN, LEAVE_SCREEN, ENTER_SCREEN]);
+    again.close();
+  });
+});
+
+describe("parseForeground", () => {
+  // /proc/self/stat: pid (コマンド名) 状態 親 プロセスグループ セッション 端末 端末の前面のプロセスグループ ...
+  test.each<[string, boolean | undefined]>([
+    ["4242 (node) R 100 4242 100 34816 4242 4194304 1 0", true],
+    ["4242 (node) R 100 4242 100 34816 100 4194304 1 0", false],
+    // コマンド名に空白や括弧が入っていても読める
+    ["4242 (my (odd) name) S 100 4242 100 34816 4242 4194304", true],
+    ["4242 (a) b) c) S 100 4242 100 34816 7 4194304", false],
+    // 端末に繋がっていない
+    ["4242 (node) R 100 4242 100 0 -1 4194304", undefined],
+    ["4242 (node) R 100 4242 100 34816 -1 4194304", undefined],
+    ["", undefined],
+    ["こわれた中身", undefined],
+    ["4242 (node) R 100 x 100 34816 4242", undefined],
+  ])("%s → %s", (stat, expected) => {
+    expect(parseForeground(stat)).toBe(expected);
+  });
+});
+
+describe("終了させるシグナル（Ctrl-\\ の SIGQUIT、SIGHUP）", () => {
+  function fakeProcess() {
+    const emitter = new EventEmitter();
+    const kill = vi.fn((_pid: number, _signal: NodeJS.Signals) => true);
+    return {
+      emitter,
+      kill,
+      target: {
+        pid: 4242,
+        on: (signal: NodeJS.Signals, listener: () => void) => emitter.on(signal, listener),
+        removeListener: (signal: NodeJS.Signals, listener: () => void) =>
+          emitter.removeListener(signal, listener),
+        kill,
+      },
+    };
+  }
+
+  test.each<NodeJS.Signals>(["SIGQUIT", "SIGHUP"])(
+    "%s で、別画面から元の画面に戻してから、同じシグナルを自分に送り直す",
+    (signal) => {
+      const { io, out } = terminal();
+      const proc = fakeProcess();
+      restoreOnSignal(proc.target);
+      const painter = createPainter(io, () => "hint");
+      painter.update(run);
+      expect(out).toHaveLength(2);
+
+      proc.kill.mockImplementation(() => {
+        // 送り直すときには、もう画面を戻してあり、ハンドラーも外してある (既定の動作で終わる)
+        expect(out.at(-1)).toBe(LEAVE_SCREEN);
+        expect(proc.emitter.listenerCount(signal)).toBe(0);
+        return true;
+      });
+      proc.emitter.emit(signal);
+      expect(out).toEqual([ENTER_SCREEN, out[1], LEAVE_SCREEN]);
+      expect(proc.kill.mock.calls).toEqual([[4242, signal]]);
+      // 戻したあとは、描き直さない
+      painter.update(run);
+      painter.close();
+      expect(out).toHaveLength(3);
+    },
+  );
+
+  test("表示していないときも、シグナルは送り直す。戻すのに失敗しても同じ", () => {
+    const proc = fakeProcess();
+    restoreOnSignal(proc.target);
+    proc.emitter.emit("SIGHUP");
+    expect(proc.kill.mock.calls).toEqual([[4242, "SIGHUP"]]);
+
+    const failing = fakeProcess();
+    restoreOnSignal(failing.target, ["SIGQUIT"], () => {
+      throw new Error("書けません");
+    });
+    expect(() => failing.emitter.emit("SIGQUIT")).toThrow("書けません");
+    expect(failing.kill.mock.calls).toEqual([[4242, "SIGQUIT"]]);
+  });
+});
+
+describe("clipLine（画面を描き直すときの切り詰め）", () => {
+  test("タブは空白 1 つに置き換えてから数える（端末がタブ位置まで進めると、幅が合わなくなる）", () => {
+    expect(clipLine("a\tb\tc", 80)).toBe("a b c");
+    expect(clipLine("\t\t\t\t\t\t\t\t\t\t", 6)).toBe("     …");
+    expect(clipLine("あ\tい\tう\tえ", 8)).toBe("あ い …");
+  });
+
+  test.each([
+    ["☀", 0x2600],
+    ["✅", 0x2705],
+    ["➿", 0x27bf],
+    ["⌚", 0x231a],
+    ["⌛", 0x231b],
+    ["⭐", 0x2b50],
+    ["⬛", 0x2b1b],
+    ["⬜", 0x2b1c],
+    ["⏩", 0x23e9],
+    ["◾", 0x25fe],
+    ["🀄", 0x1f004],
+  ])("幅 2 で描かれることのある記号 %s は、幅 2 として数える", (symbol, code) => {
+    expect(symbol.codePointAt(0)).toBe(code);
+    // 幅 10 に収まるのは、記号 4 つ (幅 8) と「…」まで
+    expect(clipLine(symbol.repeat(10), 10)).toBe(`${symbol.repeat(4)}…`);
+    expect(clipLine(symbol.repeat(5), 10)).toBe(symbol.repeat(5));
+    expect(clipLine(symbol.repeat(5), 9)).toBe(`${symbol.repeat(4)}…`);
+  });
+
+  test("描いた行は、タブを含まず、記号を幅 2 で数えても端末の幅に収まる", () => {
+    const { io, out } = terminal();
+    const wide: RunRecord = {
+      ...run,
+      baseRef: "⭐".repeat(30),
+      tasks: [{ ...(run.tasks[0] as RunRecord["tasks"][number]), branch: "x\ty\t⌚⌚⌚⌚⌚⌚⌚⌚⌚⌚" }],
+    };
+    const painter = createPainter({ ...io, terminalSize: () => ({ columns: 40, rows: 20 }) }, () => "hint");
+    painter.update(wide);
+    painter.close();
+    const frame = out[1] as string;
+    expect(frame).not.toContain("\t");
+    const lines = frame.slice(CURSOR_HOME.length, -CLEAR_BELOW.length).split("\n");
+    for (const l of lines) {
+      const text = l.slice(0, -CLEAR_LINE.length);
+      const symbols = [...text].filter((ch) => "⭐⌚".includes(ch)).length;
+      expect(displayWidth(text) + symbols).toBeLessThanOrEqual(39);
+    }
   });
 });

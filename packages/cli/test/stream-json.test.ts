@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { formatStreamJsonLine, rawSink, streamJsonSink } from "../src/stream-json.ts";
+import { formatStreamJsonLine, rawSink, sanitizedSink, streamJsonSink } from "../src/stream-json.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 const assistant = (...content: unknown[]) => line({ type: "assistant", message: { content } });
@@ -155,24 +155,59 @@ describe("制御文字", () => {
 });
 
 describe("streamJsonSink", () => {
-  test("行の途中で区切られて届いても、行がそろってから整形する。最後の改行のない行は flush で出す", () => {
+  const collect = () => {
     const out: string[] = [];
-    const sink = streamJsonSink((s) => out.push(s));
+    return { out, write: async (s: string | Uint8Array) => void out.push(String(s)) };
+  };
+
+  test("行の途中で区切られて届いても、行がそろってから整形する。最後の改行のない行は flush で出す", async () => {
+    const { out, write } = collect();
+    const sink = streamJsonSink(write);
     const text = `${assistant({ type: "text", text: "こんにちは" })}\r\nplain\n${assistant({ type: "thinking", thinking: "…" })}\nlast`;
-    for (let i = 0; i < text.length; i += 7) sink.push(text.slice(i, i + 7));
+    for (let i = 0; i < text.length; i += 7) await sink.push(text.slice(i, i + 7));
     expect(out).toEqual(["こんにちは\n", "plain\n"]);
-    sink.flush();
-    sink.flush();
+    await sink.flush();
+    await sink.flush();
     expect(out).toEqual(["こんにちは\n", "plain\n", "last\n"]);
   });
 
-  test("rawSink は何も変えない", () => {
-    const out: string[] = [];
-    const sink = rawSink((s) => out.push(s));
-    sink.push('{"type":"assistant"');
-    sink.push("");
-    sink.push("}\r\n");
-    sink.flush();
-    expect(out.join("")).toBe('{"type":"assistant"}\r\n');
+  test("rawSink は何も変えない。バイト列もそのまま渡す", async () => {
+    const out: (string | Uint8Array)[] = [];
+    const sink = rawSink(async (s) => void out.push(s));
+    const bytes = Uint8Array.from([0xff, 0x1b, 0x00]);
+    await sink.push('{"type":"assistant"');
+    await sink.push("");
+    await sink.push(new Uint8Array(0));
+    await sink.push("}\r\n");
+    await sink.push(bytes);
+    await sink.flush();
+    expect(out).toEqual(['{"type":"assistant"', "}\r\n", bytes]);
+  });
+
+  test("sanitizedSink は制御文字を見える形にする。行末の CRLF は、区切られて届いても LF にする", async () => {
+    const { out, write } = collect();
+    const sink = sanitizedSink(write);
+    await sink.push("\u001b[31m赤\u001b[0m\r");
+    await sink.push("\n進み 10%\r進み 20%\r");
+    await sink.push("\r\n\t終わり\r");
+    expect(out.join("")).toBe("\\x1b[31m赤\\x1b[0m\n進み 10%\\r進み 20%\\r\n\t終わり");
+    await sink.flush();
+    await sink.flush();
+    expect(out.join("")).toBe("\\x1b[31m赤\\x1b[0m\n進み 10%\\r進み 20%\\r\n\t終わり\\r");
+  });
+
+  test("書き終わるのを待ってから戻る", async () => {
+    for (const make of [rawSink, sanitizedSink, streamJsonSink]) {
+      let release = () => {};
+      const sink = make(() => new Promise<void>((resolve) => (release = resolve)));
+      let done = false;
+      const pushed = sink.push("行\n").then(() => {
+        done = true;
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(done).toBe(false);
+      release();
+      await pushed;
+    }
   });
 });

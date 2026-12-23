@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -14,7 +14,7 @@ import {
   type SseMessage,
 } from "../src/client.ts";
 import type { Io } from "../src/io.ts";
-import { FAKE_TOKEN, fakeDaemon, fakeSse, tempDir } from "./helpers.ts";
+import { FAKE_READ_TOKEN, FAKE_TOKEN, fakeDaemon, fakeSse, tempDir } from "./helpers.ts";
 
 const io = (fetchImpl: typeof fetch): Io => ({
   cwd: "/",
@@ -149,6 +149,31 @@ describe("findDaemon", () => {
       { path: "/api/health", lastEventId: null, authorization: `Bearer ${FAKE_TOKEN}` },
       { path: "/api/runs?limit=1", lastEventId: "e-1", authorization: `Bearer ${FAKE_TOKEN}` },
     ]);
+  });
+
+  test("daemon.json に参照用のトークンがあれば、どの要求にもそれだけを使い、すべての操作を許すトークンは送らない", async () => {
+    const repo = await tempDir("client");
+    const daemon = await fakeDaemon(repo, () => Response.json({ ok: 1 }), "127.0.0.1", FAKE_READ_TOKEN);
+    const found = await findDaemon(repo, io(daemon.fetch));
+    expect(found.client).toBeDefined();
+    await found.client?.get("/api/runs?limit=1");
+    await found.client?.get("/api/events?runId=r1", { headers: { "Last-Event-ID": "e-1" } });
+    expect(daemon.requests.map((r) => r.authorization)).toEqual([
+      `Bearer ${FAKE_READ_TOKEN}`,
+      `Bearer ${FAKE_READ_TOKEN}`,
+      `Bearer ${FAKE_READ_TOKEN}`,
+    ]);
+    expect(JSON.stringify(daemon.requests)).not.toContain(FAKE_TOKEN);
+    expect(JSON.stringify(found)).not.toContain(FAKE_READ_TOKEN);
+  });
+
+  test("参照用のトークンが空文字（使えない）なら、これまでのトークンを使う", async () => {
+    const repo = await tempDir("client");
+    const daemon = await fakeDaemon(repo, () => Response.json({ ok: 1 }));
+    const file = path.join(repo, ".kantoku", "daemon.json");
+    await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), readToken: "" }));
+    expect((await findDaemon(repo, io(daemon.fetch))).client).toBeDefined();
+    expect(daemon.requests.map((r) => r.authorization)).toEqual([`Bearer ${FAKE_TOKEN}`]);
   });
 
   test("IPv6 のループバックは [] で囲んで繋ぐ。転送には従わない", async () => {

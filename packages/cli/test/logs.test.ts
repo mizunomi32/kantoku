@@ -1,9 +1,12 @@
-import { appendFile, mkdir, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { appendFile, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { attemptLogPath, type LogKind, type Store } from "@kantoku/core";
 import { type Daemon, startDaemon } from "@kantoku/daemon";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { deadPid } from "../../daemon/test/helpers.ts";
+import { backpressureWriter } from "../src/io.ts";
 import {
   cli,
   FAKE_TOKEN,
@@ -387,7 +390,8 @@ describe("logs -f（daemon あり）", () => {
     await vi.waitFor(() => expect(connections).toHaveLength(1), { interval: 5 });
     // 行の途中で区切られて届いても、行がそろってから整形する
     const cut = size(first) + 10;
-    connections[0]?.send("log", { text: (first + second).slice(0, cut), offset: cut }, String(cut));
+    const all = Buffer.from(first + second);
+    connections[0]?.send("log", { text: all.subarray(0, cut).toString(), offset: cut }, String(cut));
     await vi.waitFor(() => expect(proc.stdout).toBe("1 行目\n"), { interval: 5 });
     connections[0]?.drop();
 
@@ -397,7 +401,7 @@ describe("logs -f（daemon あり）", () => {
       [route(cut), String(cut)],
     ]);
     const end = size(first + second);
-    connections[1]?.send("log", { text: (first + second).slice(cut), offset: end }, String(end));
+    connections[1]?.send("log", { text: all.subarray(cut).toString(), offset: end }, String(end));
     connections[1]?.send("end", { offset: end });
     connections[1]?.close();
     const res = await proc.done;
@@ -419,7 +423,7 @@ describe("logs -f（daemon あり）", () => {
     });
     const proc = startCli(repo, ["logs", "claude", "-f"], {
       fetch: daemon.fetch,
-      timing: { logPollMs: 5, reconnectMs: 5, maxReconnects: 2 },
+      timing: { logPollMs: 5, reconnectMs: 5, maxFailures: 3 },
     });
     await vi.waitFor(() => expect(proc.stdout).toBe("1 行目\n"), { interval: 5 });
     sse?.drop();
@@ -539,7 +543,7 @@ describe("logs -f（daemon あり）", () => {
     });
     const proc = startCli(repo, ["logs", "claude", "-f"], {
       fetch: daemon.fetch,
-      timing: { logPollMs: 60_000, pollMs: 60_000, reconnectMs: 60_000, maxReconnects: 1, idleTimeoutMs: 30 },
+      timing: { logPollMs: 60_000, pollMs: 60_000, reconnectMs: 60_000, maxFailures: 2, idleTimeoutMs: 30 },
     });
     // 上限 (1 回) より多く繋ぎ直しても、ファイルを追いかける方式には切り替えない
     await vi.waitFor(() => expect(connections.length).toBeGreaterThanOrEqual(4), { interval: 5 });
@@ -569,7 +573,7 @@ describe("logs -f（daemon あり）", () => {
     });
     const res = await startCli(repo, ["logs", "claude", "-f"], {
       fetch: daemon.fetch,
-      timing: { logPollMs: 5, reconnectMs: 5, maxReconnects: 1, requestTimeoutMs: 20 },
+      timing: { logPollMs: 5, reconnectMs: 5, maxFailures: 2, requestTimeoutMs: 20 },
     }).done;
     expect(res).toEqual({
       code: 0,
@@ -616,5 +620,281 @@ describe("logs -f（本物の daemon）", () => {
     const res = await startCli(repo, ["logs", "a", "-f"], { fetch: spy, timing: { logPollMs: 60_000 } }).done;
     expect(res).toEqual({ code: 0, stdout: "one\ntwo\n", stderr: "" });
     expect(seen).toEqual(["/api/health", `/api/runs/${runId}/tasks/a/attempts/1/log`]);
+  });
+});
+
+describe("logs: --raw でなければ、出すものはすべて制御文字を見える形にする", () => {
+  // タイトルの書き換え、画面の消去、色、行の先頭に戻る CR、向きを変える文字
+  const EVIL = "\u001b]0;乗っ取り\u0007\u001b[2J\u001b[31m赤\u001b[0m 10%\r20%\r\n\tタブ\u009b1m\u202e\n";
+  const SHOWN = "\\x1b]0;乗っ取り\\x07\\x1b[2J\\x1b[31m赤\\x1b[0m 10%\\r20%\n\tタブ\\x9b1m\\u202e\n";
+  /** [タスク、種類、引数] */
+  const CASES: [string, LogKind, string[]][] = [
+    ["shell", "agent", ["logs", "shell"]],
+    ["shell", "verify", ["logs", "shell", "--verify"]],
+    ["claude", "verify", ["logs", "claude", "--verify"]],
+  ];
+
+  test.each(CASES)("%s の %s のログを読むとき", async (taskId, kind, argv) => {
+    await attempt(taskId, 1, EVIL, kind);
+    finish(taskId, 1);
+    const res = await cli(repo, ...argv);
+    expect(res).toEqual({ code: 0, stdout: SHOWN, stderr: "" });
+    expect(hasControl(res.stdout)).toBe(false);
+    // --raw だけが、そのまま出す
+    expect((await cli(repo, ...argv, "--raw")).stdout).toBe(EVIL);
+  });
+
+  test.each(CASES)("%s の %s のログを -f でファイルから追うとき", async (taskId, kind, argv) => {
+    const file = await attempt(taskId, 1, EVIL.slice(0, 20), kind);
+    const proc = startCli(repo, [...argv, "-f"], { timing: { logPollMs: 5 } });
+    await vi.waitFor(() => expect(proc.stdout).not.toBe(""), { interval: 5 });
+    await appendFile(file, EVIL.slice(20));
+    finish(taskId, 1);
+    const res = await proc.done;
+    expect(res).toEqual({ code: 0, stdout: SHOWN, stderr: "" });
+    expect(hasControl(res.stdout)).toBe(false);
+  });
+
+  test.each(CASES)(
+    "%s の %s のログを -f で daemon から受け取るとき",
+    {
+      timeout: 5000,
+    },
+    async (taskId, kind, argv) => {
+      await attempt(taskId, 1, EVIL, kind);
+      const all = Buffer.from(EVIL);
+      // CR と LF のあいだで区切って送る
+      const cut = all.indexOf("\r\n") + 1;
+      const daemon = await fakeDaemon(repo, (req) => {
+        if (!req.path.includes("/log?")) return undefined;
+        expect(req.path).toContain(`kind=${kind}`);
+        const sse = fakeSse(req.signal);
+        sse.send("log", { text: all.subarray(0, cut).toString(), offset: cut });
+        sse.send("log", { text: all.subarray(cut).toString(), offset: all.length });
+        sse.send("end", { offset: all.length });
+        sse.close();
+        return sse.response;
+      });
+      const res = await startCli(repo, [...argv, "-f"], {
+        fetch: daemon.fetch,
+        timing: { logPollMs: 60_000, reconnectMs: 5 },
+      }).done;
+      expect(res).toEqual({ code: 0, stdout: SHOWN, stderr: "" });
+      expect(hasControl(res.stdout)).toBe(false);
+    },
+  );
+});
+
+describe("logs: 出力の受け手が詰まっているとき", () => {
+  /** write が false を返し続ける (受け手が読まない) 出力先 */
+  function slowStream() {
+    const emitter = new EventEmitter();
+    const written: (string | Uint8Array)[] = [];
+    return {
+      written,
+      write(data: string | Uint8Array) {
+        written.push(data);
+        return false;
+      },
+      once: (event: "drain", listener: () => void) => emitter.once(event, listener),
+      removeListener: (event: "drain", listener: () => void) => emitter.removeListener(event, listener),
+      drain: () => emitter.emit("drain"),
+    };
+  }
+  // 1 回に読む量 (1 MiB) の 3 回分より少し大きいログ
+  const BIG = `${"x".repeat(1023)}\n`.repeat(3 * 1024 + 10);
+
+  test.each<[string, string[]]>([
+    ["整形するとき", []],
+    ["--raw のとき", ["--raw"]],
+    ["-f のとき", ["-f"]],
+  ])("受け手が受け取るまで、次を読まない（%s）", { timeout: 10_000 }, async (_name, flags) => {
+    await attempt("shell", 1, BIG);
+    finish("shell", 1);
+    const stream = slowStream();
+    const proc = startCli(repo, ["logs", "shell", ...flags], { write: backpressureWriter(stream) });
+    await vi.waitFor(() => expect(stream.written).toHaveLength(1), { interval: 5 });
+    // 詰まっているあいだは、次を読んで書くことをしない
+    await new Promise((r) => setTimeout(r, 100));
+    expect(stream.written).toHaveLength(1);
+    expect(Buffer.byteLength(stream.written[0] ?? "")).toBeLessThanOrEqual(1024 * 1024);
+
+    for (let n = 1; n < 4; n++) {
+      stream.drain();
+      await vi.waitFor(() => expect(stream.written).toHaveLength(n + 1), { interval: 5 });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(stream.written).toHaveLength(n + 1);
+    }
+    stream.drain();
+    expect((await proc.done).code).toBe(0);
+    expect(Buffer.concat(stream.written.map((d) => Buffer.from(d))).toString()).toBe(BIG);
+  });
+
+  test("詰まったまま Ctrl-C されたら、待つのをやめて終了コード 130 で終わる", async () => {
+    await attempt("shell", 1, BIG);
+    finish("shell", 1);
+    const stream = slowStream();
+    const controller = new AbortController();
+    const proc = startCli(repo, ["logs", "shell"], {
+      signal: controller.signal,
+      write: backpressureWriter(stream, { stop: [controller.signal] }),
+    });
+    await vi.waitFor(() => expect(stream.written).toHaveLength(1), { interval: 5 });
+    controller.abort("SIGINT");
+    expect((await proc.done).code).toBe(130);
+    expect(stream.written).toHaveLength(1);
+  });
+});
+
+describe("logs: daemon から届いた log イベントを確かめる", () => {
+  const first = SAY("1 行目");
+  const size = Buffer.byteLength(first);
+  const logRequests = (daemon: { requests: { path: string }[] }) =>
+    daemon.requests.filter((r) => r.path.includes("/log?")).map((r) => r.path.replace(/^.*offset=/, ""));
+
+  test.each<[string, unknown]>([
+    ["offset が数でない", { text: first, offset: "zz" }],
+    ["offset が整数でない", { text: first, offset: size + 0.5 }],
+    ["offset が進んでいない", { text: first, offset: 0 }],
+    ["offset が text のバイト数と合わない", { text: first, offset: size * 10 }],
+    ["text が文字列でない", { text: 123, offset: 3 }],
+    ["JSON でない", undefined],
+  ])(
+    "%s ものは出さず、接続の失敗に数える。続けば、ファイルを読む",
+    { timeout: 5000 },
+    async (_name, payload) => {
+      await attempt("claude", 1, first);
+      const connections: ReturnType<typeof fakeSse>[] = [];
+      const daemon = await fakeDaemon(repo, (req) => {
+        if (!req.path.includes("/log?")) return undefined;
+        const sse = fakeSse(req.signal);
+        connections.push(sse);
+        // 中身を送ってから、切る
+        queueMicrotask(() => {
+          if (payload === undefined) sse.comment("x\n\nevent: log\ndata: {こわれた");
+          else sse.send("log", payload);
+          setTimeout(() => sse.drop(), 5);
+        });
+        return sse.response;
+      });
+      const proc = startCli(repo, ["logs", "claude", "-f"], {
+        fetch: daemon.fetch,
+        timing: { logPollMs: 5, reconnectMs: 5 },
+      });
+      await vi.waitFor(() => expect(proc.stderr).not.toBe(""), { interval: 5 });
+      expect(proc.stderr).toBe("daemon との接続が切れたので、ファイルを直接読みます\n");
+      // 既定の回数 (3 回) だけ試す。位置は進めない
+      expect(logRequests(daemon)).toEqual(["0", "0", "0"]);
+      finish("claude", 1);
+      // 出すのは、ファイルから読んだ 1 回だけ
+      expect(await proc.done).toEqual({
+        code: 0,
+        stdout: "1 行目\n",
+        stderr: "daemon との接続が切れたので、ファイルを直接読みます\n",
+      });
+    },
+  );
+
+  test("正しい log のあとに、進まない log が届き続けても、失敗の数を戻さない", {
+    timeout: 5000,
+  }, async () => {
+    await attempt("claude", 1, first);
+    let calls = 0;
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (!req.path.includes("/log?")) return undefined;
+      const sse = fakeSse(req.signal);
+      const n = ++calls;
+      queueMicrotask(() => {
+        // 1 回目だけ正しい。あとは、同じ位置をもう一度送ってくる
+        sse.send("log", { text: first, offset: size });
+        if (n === 1) sse.send("log", { text: first, offset: size });
+        setTimeout(() => sse.drop(), 5);
+      });
+      return sse.response;
+    });
+    const proc = startCli(repo, ["logs", "claude", "-f"], {
+      fetch: daemon.fetch,
+      timing: { logPollMs: 5, reconnectMs: 5 },
+    });
+    await vi.waitFor(() => expect(proc.stderr).not.toBe(""), { interval: 5 });
+    expect(logRequests(daemon)).toEqual(["0", String(size), String(size)]);
+    finish("claude", 1);
+    expect((await proc.done).stdout).toBe("1 行目\n");
+  });
+
+  test("UTF-8 として正しくないバイトを含むログ（U+FFFD になって届く）は受け取る", {
+    timeout: 5000,
+  }, async () => {
+    const bytes = Buffer.concat([Buffer.from("前"), Buffer.from([0xff, 0xfe]), Buffer.from("後\n")]);
+    await attempt("shell", 1, "");
+    await writeFile(attemptLogPath(repo, RUN, "shell", 1, "agent"), bytes);
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (!req.path.includes("/log?")) return undefined;
+      const sse = fakeSse(req.signal);
+      sse.send("log", { text: bytes.toString("utf8"), offset: bytes.length });
+      sse.send("end", { offset: bytes.length });
+      sse.close();
+      return sse.response;
+    });
+    const res = await startCli(repo, ["logs", "shell", "-f"], { fetch: daemon.fetch }).done;
+    expect(res).toEqual({ code: 0, stdout: "前\ufffd\ufffd後\n", stderr: "" });
+  });
+});
+
+describe("logs: 読めないログ", () => {
+  test.each<[string, string[]]>([
+    ["そのまま読むとき", []],
+    ["--raw のとき", ["--raw"]],
+    ["-f のとき", ["-f"]],
+  ])("ログの場所がディレクトリなら、1 行で伝えて終了コード 1 で終わる（%s）", async (_name, flags) => {
+    const file = await attempt("shell", 1, "");
+    await rm(file);
+    await mkdir(file);
+    finish("shell", 1);
+    const res = await cli(repo, "logs", "shell", ...flags);
+    expect(res).toEqual({
+      code: 1,
+      stdout: "",
+      stderr: `ログを読めません: ${path.relative(repo, file)}（EISDIR）\n`,
+    });
+  });
+});
+
+describe("logs --raw: ファイルから読むときは 1 バイトも変えない", () => {
+  /** UTF-8 として正しくないバイトを含む、1 回に読む量より大きい中身 */
+  const BYTES = Buffer.concat([
+    Buffer.from([0xff, 0xfe, 0x00, 0x1b, 0xe3, 0x81]),
+    randomBytes(1024 * 1024 + 4321),
+  ]);
+  const collect = () => {
+    const chunks: Buffer[] = [];
+    return {
+      write: async (data: string | Uint8Array) => void chunks.push(Buffer.from(data)),
+      bytes: () => Buffer.concat(chunks),
+    };
+  };
+
+  test("そのまま読むとき", async () => {
+    const file = await attempt("shell", 1, "");
+    await writeFile(file, BYTES);
+    finish("shell", 1);
+    const out = collect();
+    expect((await startCli(repo, ["logs", "shell", "--raw"], { write: out.write }).done).code).toBe(0);
+    expect(out.bytes().equals(BYTES)).toBe(true);
+  });
+
+  test("-f で追うとき（文字の途中で切れた書き込みも、届いた分から出す）", async () => {
+    const file = await attempt("shell", 1, "");
+    await writeFile(file, BYTES.subarray(0, 5));
+    const out = collect();
+    const proc = startCli(repo, ["logs", "shell", "--raw", "-f"], {
+      write: out.write,
+      timing: { logPollMs: 5 },
+    });
+    await vi.waitFor(() => expect(out.bytes()).toHaveLength(5), { interval: 5 });
+    await appendFile(file, BYTES.subarray(5));
+    finish("shell", 1);
+    expect((await proc.done).code).toBe(0);
+    expect(out.bytes().equals(BYTES)).toBe(true);
   });
 });

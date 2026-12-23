@@ -76,11 +76,14 @@ describe("status --watch（daemon なし）", () => {
       },
     }).done;
 
-    const drawn = frame([...formatRun(running, { now: NOW }).split("\n"), "", POLL_HINT]);
+    const table = formatRun(running, { now: NOW }).split("\n");
+    const drawn = frame([...table, "", POLL_HINT]);
+    // daemon を探す前に、記録から 1 回描く
+    const first = frame([...table, "", "daemon を探しています（Ctrl-C で終了）"]);
     expect(drawn).toMatch(/a\s+command\s+実行中\s+1\s+1分05秒/);
     expect(res).toEqual({
       code: 0,
-      stdout: `${ENTER_SCREEN}${drawn}${drawn}${LEAVE_SCREEN}${formatRun(record(), { now: NOW })}\n`,
+      stdout: `${ENTER_SCREEN}${first}${drawn}${LEAVE_SCREEN}${formatRun(record(), { now: NOW })}\n`,
       stderr: "",
     });
     expect(res.stdout).toMatch(/a\s+command\s+成功\s+1\s+42秒\s+2 files \+10 -1\s+\$0\.25/);
@@ -241,11 +244,9 @@ describe("status --watch（daemon あり）", () => {
     await vi.waitFor(() => expect(sse).toBeDefined(), { interval: 5 });
     await new Promise((r) => setTimeout(r, 30));
     expect(paths()).toEqual(["/api/health", EVENTS]);
-    expect(proc.stdout).toBe("");
 
     sse?.send("ready", { seq: 0 }, "e-0");
-    await vi.waitFor(() => expect(proc.stdout).toContain("待機中"), { interval: 5 });
-    expect(paths()).toEqual(["/api/health", EVENTS, STATE]);
+    await vi.waitFor(() => expect(paths()).toEqual(["/api/health", EVENTS, STATE]), { interval: 5 });
 
     startA();
     sse?.send(
@@ -359,7 +360,7 @@ describe("status --watch（daemon あり）", () => {
     });
     const proc = startCli(repo, ["status", "--watch"], {
       fetch: daemon.fetch,
-      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 2 },
+      timing: { pollMs: 5, reconnectMs: 5, maxFailures: 3 },
     });
     await vi.waitFor(() => expect(proc.stderr).not.toBe(""), { interval: 5 });
     expect(proc.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
@@ -389,7 +390,7 @@ describe("status --watch（daemon あり）", () => {
     });
     const proc = startCli(repo, ["status", "--watch"], {
       fetch: daemon.fetch,
-      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 2 },
+      timing: { pollMs: 5, reconnectMs: 5, maxFailures: 3 },
     });
     // 繋ぎ直すたびに状態は取れるが、end しか届かないので、繋がったとは数えない
     await vi.waitFor(() => expect(proc.stderr).not.toBe(""), { interval: 5 });
@@ -413,7 +414,7 @@ describe("status --watch（daemon あり）", () => {
     });
     const proc = startCli(repo, ["status", "--watch"], {
       fetch: daemon.fetch,
-      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 2 },
+      timing: { pollMs: 5, reconnectMs: 5, maxFailures: 3 },
     });
     await vi.waitFor(() => expect(proc.stderr).not.toBe(""), { interval: 5 });
     expect(proc.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
@@ -441,7 +442,7 @@ describe("status --watch（daemon あり）", () => {
     const res = await startCli(repo, ["status", "--watch"], {
       fetch: daemon.fetch,
       now: () => NOW,
-      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 1, requestTimeoutMs: 20 },
+      timing: { pollMs: 5, reconnectMs: 5, maxFailures: 2, requestTimeoutMs: 20 },
     }).done;
     expect(res).toEqual({
       code: 0,
@@ -460,7 +461,7 @@ describe("status --watch（daemon あり）", () => {
     finishRun();
     const res = await startCli(repo, ["status", "--watch"], {
       fetch: daemon.fetch,
-      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 1, requestTimeoutMs: 20 },
+      timing: { pollMs: 5, reconnectMs: 5, maxFailures: 2, requestTimeoutMs: 20 },
     }).done;
     expect(res.code).toBe(0);
     expect(res.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
@@ -479,7 +480,7 @@ describe("status --watch（daemon あり）", () => {
     const states = () => daemon.requests.filter((r) => r.path === STATE).length;
     const proc = startCli(repo, ["status", "--watch"], {
       fetch: daemon.fetch,
-      timing: { pollMs: 60_000, reconnectMs: 5, maxReconnects: 2 },
+      timing: { pollMs: 60_000, reconnectMs: 5, maxFailures: 3 },
     });
     // 静かな実行: 繋ぎ直しても、送り直すイベントは 1 件もない。上限 (2 回) より多く切れても、あきらめない
     for (let n = 1; n <= 5; n++) {
@@ -691,7 +692,7 @@ describe("status --watch（本物の daemon）", () => {
   test("daemon が止まっても、中断された実行の最後の表を出して終わる", { timeout: 15_000 }, async () => {
     const runId = await submit("sleep 30");
     const proc = startCli(repo, ["status", "--watch", runId], {
-      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 2 },
+      timing: { pollMs: 5, reconnectMs: 5, maxFailures: 3 },
     });
     await vi.waitFor(() => expect(proc.stdout).toMatch(/\na\s+command\s+実行中\s+1\s/), {
       interval: 10,
@@ -701,5 +702,55 @@ describe("status --watch（本物の daemon）", () => {
     const res = await proc.done;
     expect(res.code).toBe(0);
     expect(res.stdout).toContain(`実行 ${runId}（中断）`);
+  });
+});
+
+describe("status --watch の始まり", () => {
+  const EVENTS = `/api/events?runId=${RUN}`;
+
+  test("daemon の応答を待っている間も、先に記録から描く（端末でもパイプでも、何も出ない時間を作らない）", {
+    timeout: 5000,
+  }, async () => {
+    for (const isTTY of [true, false]) {
+      let answer: ((res: Response) => void) | undefined;
+      const daemon = await fakeDaemon(repo, () => undefined);
+      const controller = new AbortController();
+      const proc = startCli(repo, ["status", "--watch"], {
+        isTTY,
+        now: () => NOW,
+        signal: controller.signal,
+        timing: { pollMs: 60_000, healthTimeoutMs: 60_000 },
+        // /api/health に応答しない daemon
+        fetch: ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+          String(input).endsWith("/api/health")
+            ? new Promise<Response>((resolve) => (answer = resolve))
+            : daemon.fetch(input, init)) as typeof fetch,
+      });
+      await vi.waitFor(() => expect(proc.stdout).toMatch(/a\s+command\s+待機中/), { interval: 5 });
+      if (isTTY) expect(proc.stdout).toContain("daemon を探しています（Ctrl-C で終了）");
+      // まだ応答を待っている
+      await vi.waitFor(() => expect(answer).toBeDefined(), { interval: 5 });
+      controller.abort("SIGINT");
+      answer?.(Response.json({}, { status: 500 }));
+      expect((await proc.done).code).toBe(130);
+    }
+  });
+
+  test("既定では、daemon との接続が続けて 3 回失敗したら、記録を読み直す方式に切り替える", {
+    timeout: 5000,
+  }, async () => {
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (req.path === EVENTS) throw new TypeError("fetch failed");
+      return undefined;
+    });
+    const proc = startCli(repo, ["status", "--watch"], {
+      fetch: daemon.fetch,
+      now: () => NOW,
+      timing: { pollMs: 5, reconnectMs: 5 },
+    });
+    await vi.waitFor(() => expect(proc.stderr).toContain("daemon との接続が切れたので"), { interval: 5 });
+    expect(daemon.requests.filter((r) => r.path === EVENTS)).toHaveLength(3);
+    finishRun();
+    expect((await proc.done).code).toBe(0);
   });
 });

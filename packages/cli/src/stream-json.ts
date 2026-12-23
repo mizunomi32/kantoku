@@ -1,4 +1,5 @@
 import { formatDuration } from "./format.ts";
+import type { OutputWrite } from "./io.ts";
 import { sanitize } from "./sanitize.ts";
 
 /** ツールの入力や結果を 1 行に収めるときの長さの上限 (文字) */
@@ -134,38 +135,69 @@ function readable(line: string): string | undefined {
   return text === "" ? undefined : text;
 }
 
-/** ログの出力先。届いた文字列を順に渡し、最後に flush を呼ぶ */
+/**
+ * ログの出力先。届いた分を順に渡し、最後に flush を呼ぶ。
+ * push は、受け手が受け取れるようになるまで待つ。次を読むのは、それが済んでから
+ */
 export interface LogSink {
-  push(text: string): void;
-  flush(): void;
+  push(data: string | Uint8Array): Promise<void>;
+  flush(): Promise<void>;
 }
 
-/** そのまま出す */
-export function rawSink(write: (s: string) => void): LogSink {
+const decode = (data: string | Uint8Array) =>
+  typeof data === "string" ? data : Buffer.from(data).toString("utf8");
+
+/** そのまま出す (--raw)。バイト列は 1 バイトも変えない */
+export function rawSink(write: OutputWrite): LogSink {
   return {
-    push(text) {
-      if (text !== "") write(text);
+    async push(data) {
+      if (data.length > 0) await write(data);
     },
-    flush() {},
+    async flush() {},
+  };
+}
+
+/**
+ * 制御文字などを見える形に置き換えて出す (stream-json でないログ用)。色を付けるエスケープ (SGR) も区別せず、
+ * 見える形にする。行末の CRLF の CR は、置き換えずに取り除く (行ごとに \r が付いて読みにくくなるだけなので)
+ */
+export function sanitizedSink(write: OutputWrite): LogSink {
+  // 末尾の CR は、次に LF が続くかもしれないので、続きが届くまで持っておく
+  let heldCr = false;
+  return {
+    async push(data) {
+      let text = (heldCr ? "\r" : "") + decode(data);
+      heldCr = text.endsWith("\r");
+      if (heldCr) text = text.slice(0, -1);
+      text = sanitize(text.replaceAll("\r\n", "\n"));
+      if (text !== "") await write(text);
+    },
+    async flush() {
+      if (!heldCr) return;
+      heldCr = false;
+      await write(sanitize("\r"));
+    },
   };
 }
 
 /** stream-json を行ごとに整形して出す。行の途中で切れた分は、続きが届くまで持っておく */
-export function streamJsonSink(write: (s: string) => void): LogSink {
+export function streamJsonSink(write: OutputWrite): LogSink {
   let rest = "";
-  const emit = (line: string) => {
+  const format = (line: string) => {
     const text = formatStreamJsonLine(line.endsWith("\r") ? line.slice(0, -1) : line);
-    if (text !== undefined) write(`${text}\n`);
+    return text === undefined ? "" : `${text}\n`;
   };
   return {
-    push(text) {
-      const lines = (rest + text).split("\n");
+    async push(data) {
+      const lines = (rest + decode(data)).split("\n");
       rest = lines.pop() ?? "";
-      for (const line of lines) emit(line);
+      const out = lines.map(format).join("");
+      if (out !== "") await write(out);
     },
-    flush() {
-      if (rest !== "") emit(rest);
+    async flush() {
+      const out = rest === "" ? "" : format(rest);
       rest = "";
+      if (out !== "") await write(out);
     },
   };
 }

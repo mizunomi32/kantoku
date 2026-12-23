@@ -2,7 +2,7 @@ import { processAlive, type RunRecord, type Store } from "@kantoku/core";
 import {
   type DaemonClient,
   DEFAULT_IDLE_TIMEOUT_MS,
-  DEFAULT_MAX_RECONNECTS,
+  DEFAULT_MAX_FAILURES,
   DEFAULT_RECONNECT_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
   findDaemon,
@@ -89,7 +89,7 @@ function formatInterval(ms: number): string {
 async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<Outcome> {
   const { runId, signal, painter, io } = ctx;
   const reconnectMs = io.timing?.reconnectMs ?? DEFAULT_RECONNECT_MS;
-  const maxReconnects = io.timing?.maxReconnects ?? DEFAULT_MAX_RECONNECTS;
+  const maxFailures = io.timing?.maxFailures ?? DEFAULT_MAX_FAILURES;
   const requestTimeoutMs = io.timing?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const idleTimeoutMs = io.timing?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   ctx.mode.text = `daemon（${client.origin}）のイベントで更新しています`;
@@ -170,7 +170,7 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
       }
       if (signal.aborted) return { kind: "aborted" };
       failures++;
-      if (failures > maxReconnects) {
+      if (failures >= maxFailures) {
         painter.note("daemon との接続が切れたので、記録を読み直して表示します");
         return { kind: "fallback" };
       }
@@ -195,6 +195,13 @@ export async function watchStatus(opts: {
   const ctx: WatchContext = { runId, store, io, painter, signal, last: {}, mode };
   let outcome: Outcome;
   try {
+    // daemon を探して繋ぐまでに数秒かかることがある。その間も何も出ないことがないよう、先に記録から描く
+    const first = store.getRun(runId);
+    if (first?.status === "running") {
+      mode.text = "daemon を探しています";
+      ctx.last.run = first;
+      painter.update(first);
+    }
     const lookup = await findDaemon(opts.repo, io);
     if (lookup.note) painter.note(lookup.note);
     outcome = lookup.client ? await watchByEvents(ctx, lookup.client) : { kind: "fallback" };

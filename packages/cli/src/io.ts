@@ -6,8 +6,8 @@ export interface Timing {
   tickMs?: number;
   /** daemon との接続が切れたときに、繋ぎ直すまで待つ時間。既定は 1 秒 */
   reconnectMs?: number;
-  /** 続けて繋ぎ直す回数の上限。超えたら DB やファイルを直接読む。既定は 3 回 */
-  maxReconnects?: number;
+  /** daemon との接続が続けて失敗してよい回数。この回数だけ続けて失敗したら、DB やファイルを直接読む。既定は 3 回 */
+  maxFailures?: number;
   /** daemon が応答するかを確かめるときに待つ時間。既定は 2 秒 */
   healthTimeoutMs?: number;
   /** logs -f: daemon がないときにログのファイルを読み直す間隔。既定は 500 ミリ秒 */
@@ -30,6 +30,17 @@ export interface Io {
    * 見るだけのコマンドは、もう何も出せないので静かに終わる。run は止めない
    */
   outputClosed?: AbortSignal;
+  /**
+   * stdout に書き、受け手が受け取れるようになるまで待つ (ログのように大きな出力用。待たずに書き続けると、
+   * 読むのが遅い受け手 (less など) の分が、すべてメモリに溜まる)。バイト列はそのまま書く。
+   * 中断されたときと、受け手が閉じたときは、待たずに戻る。省略すると stdout に書く (待たない)
+   */
+  write?: (data: string | Uint8Array) => Promise<void>;
+  /**
+   * 端末の前面 (フォアグラウンドのプロセスグループ) で動いているか。分からなければ undefined。
+   * 省略したときも、分からないものとして扱う
+   */
+  foreground?: () => boolean | undefined;
   /** stdout が端末か。端末なら status --watch は画面を描き直す。既定は false (追記する) */
   isTTY?: boolean;
   /** 端末の大きさ。描き直すときに、はみ出す分を切り詰める */
@@ -67,4 +78,48 @@ export function stopSignal(io: Io): AbortSignal {
 /** やめたときの終了コード。受け手が閉じただけなら、失敗ではない */
 export function stoppedCode(io: Io): number {
   return io.outputClosed?.aborted && !io.signal?.aborted ? 0 : EXIT_INTERRUPTED;
+}
+
+/** ログの出力先に書く関数。受け手が受け取れるようになるまで待つ */
+export type OutputWrite = (data: string | Uint8Array) => Promise<void>;
+
+/** io.write があればそれを、なければ stdout を使う (バイト列は UTF-8 として文字列にする) */
+export function outputWriter(io: Io): OutputWrite {
+  if (io.write) return io.write;
+  const decoder = new TextDecoder();
+  return async (data) => {
+    const text = typeof data === "string" ? data : decoder.decode(data, { stream: true });
+    if (text !== "") io.stdout(text);
+  };
+}
+
+/** backpressureWriter が使う、出力先の最小限の形 (process.stdout など) */
+export interface DrainableStream {
+  write(data: string | Uint8Array): boolean;
+  once(event: "drain", listener: () => void): unknown;
+  removeListener(event: "drain", listener: () => void): unknown;
+}
+
+/**
+ * stream に書き、write が false を返したら (受け手が詰まっている)、drain が来るまで待つ関数を作る。
+ * closed が true を返すとき (受け手が閉じた) は書かない。stop のどれかが中断されたら、待つのをやめて戻る
+ */
+export function backpressureWriter(
+  stream: DrainableStream,
+  opts: { closed?: () => boolean; stop?: AbortSignal[] } = {},
+): OutputWrite {
+  const stop = opts.stop ?? [];
+  return (data) =>
+    new Promise<void>((resolve) => {
+      if (opts.closed?.() || data.length === 0) return resolve();
+      if (stream.write(data)) return resolve();
+      if (stop.some((s) => s.aborted)) return resolve();
+      const done = () => {
+        stream.removeListener("drain", done);
+        for (const s of stop) s.removeEventListener("abort", done);
+        resolve();
+      };
+      stream.once("drain", done);
+      for (const s of stop) s.addEventListener("abort", done, { once: true });
+    });
 }

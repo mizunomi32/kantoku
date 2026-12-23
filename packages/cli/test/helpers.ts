@@ -162,6 +162,7 @@ export function fakeSse(signal?: AbortSignal) {
 }
 
 export const FAKE_TOKEN = "fake-daemon-token-0123456789";
+export const FAKE_READ_TOKEN = "fake-daemon-read-token-9876543210";
 
 /**
  * daemon.json を書き、その接続先への要求を handler に渡す fetch を作る。
@@ -173,9 +174,19 @@ export async function fakeDaemon(
     req: SeenRequest & { signal: AbortSignal | undefined },
   ) => Response | undefined | Promise<Response | undefined>,
   host = "127.0.0.1",
+  /** 参照用のトークン。指定すると daemon.json に書き、要求はこのトークンだけを受け付ける */
+  readToken?: string,
 ) {
   await mkdir(path.join(repo, ".kantoku"), { recursive: true });
-  const info = { pid: process.pid, host, port: 4310, token: FAKE_TOKEN, startedAt: "x", version: VERSION };
+  const info = {
+    pid: process.pid,
+    host,
+    port: 4310,
+    token: FAKE_TOKEN,
+    ...(readToken !== undefined ? { readToken } : {}),
+    startedAt: "x",
+    version: VERSION,
+  };
   await writeFile(path.join(repo, ".kantoku", "daemon.json"), JSON.stringify(info));
   const requests: SeenRequest[] = [];
   // すべてのアドレスで待ち受ける daemon には、同じ系統のループバックで繋ぐ
@@ -191,7 +202,7 @@ export async function fakeDaemon(
       authorization: headers.get("Authorization"),
     };
     requests.push(seen);
-    if (seen.authorization !== `Bearer ${FAKE_TOKEN}`) return Response.json({}, { status: 401 });
+    if (seen.authorization !== `Bearer ${readToken ?? FAKE_TOKEN}`) return Response.json({}, { status: 401 });
     if (seen.path === "/api/health")
       return Response.json({ ok: true, repo, version: VERSION, pid: info.pid });
     const res = await handler({ ...seen, signal: init?.signal ?? undefined });

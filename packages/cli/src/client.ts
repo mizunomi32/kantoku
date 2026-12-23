@@ -31,7 +31,8 @@ export interface SseMessage {
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 2000;
 export const DEFAULT_RECONNECT_MS = 1000;
-export const DEFAULT_MAX_RECONNECTS = 3;
+/** daemon との接続が、この回数だけ続けて失敗したら、DB やファイルを直接読む */
+export const DEFAULT_MAX_FAILURES = 3;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 /** daemon はイベントの SSE に 15 秒ごとに接続を保つ行を送る。3 回分届かなければ、切れたものとして扱う */
 export const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
@@ -160,11 +161,14 @@ export async function findDaemon(repo: string, io: Io): Promise<DaemonLookup> {
       note: `daemon.json の接続先（${sanitizeLine(info.host)}）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます`,
     };
   }
-  if (info.port < 1 || info.port > 65535 || !info.token) return {};
+  // この CLI が送るのは GET だけなので、参照用のトークンがあればそれを使う (すべての操作を許すトークンは送らない)。
+  // 参照用のトークンを書かない古い daemon には、これまでのトークンを使う
+  const token = info.readToken || info.token;
+  if (info.port < 1 || info.port > 65535 || !token) return {};
 
   const doFetch = io.fetch ?? directFetch;
   const origin = originOf(host, info.port);
-  const authorization = `Bearer ${info.token}`;
+  const authorization = `Bearer ${token}`;
   const client: DaemonClient = {
     origin,
     get: (path, opts = {}) =>

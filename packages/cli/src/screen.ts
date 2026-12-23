@@ -31,18 +31,87 @@ export function resumeTerminal(): void {
   active?.resume();
 }
 
-/** 表示の幅が columns を超えないように切る */
-export function clipLine(line: string, columns: number): string {
-  if (displayWidth(line) <= columns) return line;
+/**
+ * 画面を描き直すときの、1 文字の幅。足りなく数えると行が折り返して、表示の全体が流れてしまうので、
+ * 端末やフォントによって幅 2 で描かれることのある記号 (U+2600〜U+27BF、U+231A、U+2B50 など) は、幅 2 として数える。
+ * 多く数える分には、早めに切れるだけで済む
+ */
+function cellWidth(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0;
+  const maybeWide =
+    (cp >= 0x2300 && cp <= 0x23ff) ||
+    (cp >= 0x25a0 && cp <= 0x27bf) ||
+    (cp >= 0x2900 && cp <= 0x297f) ||
+    (cp >= 0x2b00 && cp <= 0x2bff) ||
+    (cp >= 0x1f000 && cp <= 0x1f2ff);
+  return maybeWide ? 2 : displayWidth(ch);
+}
+
+/**
+ * 表示の幅が columns を超えないように切る (画面を描き直すとき用)。
+ * タブは、端末が次のタブ位置まで進めてしまい、幅を数えられないので、空白 1 つに置き換える
+ */
+export function clipLine(input: string, columns: number): string {
+  const line = input.replaceAll("\t", " ");
+  let total = 0;
+  for (const ch of line) total += cellWidth(ch);
+  if (total <= columns) return line;
   let out = "";
   let width = 0;
   for (const ch of line) {
-    const w = displayWidth(ch);
+    const w = cellWidth(ch);
     if (width + w > columns - 1) break;
     out += ch;
     width += w;
   }
   return `${out}…`;
+}
+
+/**
+ * /proc/self/stat の中身から、端末の前面 (フォアグラウンドのプロセスグループ) で動いているかを読む。
+ * 端末に繋がっていない、または形が違うときは undefined (分からない)
+ */
+export function parseForeground(stat: string): boolean | undefined {
+  // 2 つ目の項目 (コマンド名) は括弧で囲まれ、空白や括弧を含むことがあるので、最後の ")" より後ろを読む
+  const fields = stat
+    .slice(stat.lastIndexOf(")") + 1)
+    .trim()
+    .split(/\s+/);
+  // 順に: 状態、親の pid、プロセスグループ、セッション、端末、端末の前面のプロセスグループ
+  const [pgrp, tty, tpgid] = [Number(fields[2]), Number(fields[4]), Number(fields[5])];
+  if (!Number.isInteger(pgrp) || !Number.isInteger(tty) || !Number.isInteger(tpgid)) return undefined;
+  if (tty === 0 || tpgid <= 0) return undefined;
+  return pgrp === tpgid;
+}
+
+/** restoreOnSignal が使う、プロセスの最小限の形 */
+export interface SignalTarget {
+  pid: number;
+  on(signal: NodeJS.Signals, listener: () => void): unknown;
+  removeListener(signal: NodeJS.Signals, listener: () => void): unknown;
+  kill(pid: number, signal: NodeJS.Signals): unknown;
+}
+
+/**
+ * 終了させるシグナル (Ctrl-\ の SIGQUIT、端末が閉じたときの SIGHUP) で、別画面のまま・カーソルを隠したまま終わらないよう、
+ * 端末を元に戻す。そのあと、ハンドラーを外して同じシグナルを自分に送り直すので、シグナルの効き目 (終了の仕方) は変わらない
+ */
+export function restoreOnSignal(
+  proc: SignalTarget,
+  signals: NodeJS.Signals[] = ["SIGQUIT", "SIGHUP"],
+  restore: () => void = restoreTerminal,
+): void {
+  for (const signal of signals) {
+    const handler = () => {
+      try {
+        restore();
+      } finally {
+        proc.removeListener(signal, handler);
+        proc.kill(proc.pid, signal);
+      }
+    };
+    proc.on(signal, handler);
+  }
 }
 
 /** status --watch の表示先 */
@@ -82,25 +151,34 @@ function screenPainter(io: Io, hint: () => string): Painter {
     const width = Math.max(1, columns - 1);
     io.stdout(`${CURSOR_HOME}${lines.map((l) => clipLine(l, width) + CLEAR_LINE).join("\n")}${CLEAR_BELOW}`);
   };
+  // 一時停止から戻ったが、背面で動いている (bg)。前面に戻るまで、別画面には切り替えない
+  let waiting = false;
+  const resume = () => {
+    if (!open || !suspended) return;
+    // 背面のまま別画面に切り替えると、シェルの画面を奪ってしまう。分からないとき (undefined) は、切り替える
+    waiting = io.foreground?.() === false;
+    if (waiting) return;
+    suspended = false;
+    io.stdout(ENTER_SCREEN);
+    if (last) draw(last);
+  };
   io.stdout(ENTER_SCREEN);
   active = {
     restore,
     suspend() {
       if (!open || suspended) return;
       suspended = true;
+      waiting = false;
       io.stdout(LEAVE_SCREEN);
     },
-    resume() {
-      if (!open || !suspended) return;
-      suspended = false;
-      io.stdout(ENTER_SCREEN);
-      if (last) draw(last);
-    },
+    resume,
   };
   return {
     update(run) {
       last = run;
-      if (open && !suspended) draw(run);
+      // 背面で再開されていた (bg) なら、前面に戻ったところで描き直す
+      if (waiting) resume();
+      else if (open && !suspended) draw(run);
     },
     note(text) {
       notes.push(text);
