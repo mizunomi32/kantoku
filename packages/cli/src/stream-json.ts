@@ -1,3 +1,4 @@
+import { MAX_LINE_CHARS } from "@kantoku/core";
 import { formatDuration } from "./format.ts";
 import type { OutputWrite } from "./io.ts";
 import { sanitize } from "./sanitize.ts";
@@ -14,10 +15,18 @@ type Json = Record<string, unknown>;
 
 const isObject = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
 
+/** MAX_INLINE_CHARS を超える分を切る。サロゲートペア (絵文字など) の途中では切らない */
+function clip(text: string): string {
+  if (text.length <= MAX_INLINE_CHARS) return text;
+  const last = text.charCodeAt(MAX_INLINE_CHARS - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? MAX_INLINE_CHARS - 1 : MAX_INLINE_CHARS;
+  return `${text.slice(0, end)}…`;
+}
+
 function inline(text: string): string {
   const lines = text.trim().split("\n");
   const first = lines[0] ?? "";
-  const cut = first.length > MAX_INLINE_CHARS ? `${first.slice(0, MAX_INLINE_CHARS)}…` : first;
+  const cut = clip(first);
   return lines.length > 1 && cut === first ? `${cut} …` : cut;
 }
 
@@ -41,9 +50,7 @@ function resultText(content: unknown): string {
 
 function toolResult(block: Json): string {
   const lines = resultText(block.content).trimEnd().split("\n");
-  const shown = lines
-    .slice(0, MAX_RESULT_LINES)
-    .map((l) => (l.length > MAX_INLINE_CHARS ? `${l.slice(0, MAX_INLINE_CHARS)}…` : l));
+  const shown = lines.slice(0, MAX_RESULT_LINES).map(clip);
   if (lines.length > shown.length) shown.push(`…（ほか ${lines.length - shown.length} 行）`);
   const head = block.is_error === true ? "  ← エラー: " : "  ← ";
   return shown.map((l, i) => (i === 0 ? head + l : `     ${l}`)).join("\n");
@@ -88,10 +95,14 @@ function result(o: Json): string {
   const failed = o.is_error === true || (typeof o.subtype === "string" && o.subtype !== "success");
   let line = failed ? `■ 失敗（${String(o.subtype ?? "error")}）` : "■ 完了";
   if (details.length) line += `  ${details.join("、")}`;
+  if (!failed) return line;
   // 成功したときの result は最後の発言と同じなので、失敗したときだけ出す
-  return failed && typeof o.result === "string" && o.result.trim() !== ""
-    ? `${line}\n${o.result.trimEnd()}`
-    : line;
+  if (typeof o.result === "string" && o.result.trim() !== "") line += `\n${o.result.trimEnd()}`;
+  // 失敗の理由は errors に入っていることがある (記録に残すエラーも、ここから読んでいる)
+  if (Array.isArray(o.errors)) {
+    for (const e of o.errors) if (typeof e === "string" && e.trim() !== "") line += `\n${e.trimEnd()}`;
+  }
+  return line;
 }
 
 /**
@@ -102,7 +113,8 @@ function result(o: Json): string {
  */
 export function formatStreamJsonLine(line: string): string | undefined {
   const text = readable(line);
-  return text === undefined ? undefined : sanitize(text);
+  // 文の中の CRLF は LF にする (整形しないログと同じ。CR だけ残すと、行ごとに \r が見えて読みにくい)
+  return text === undefined ? undefined : sanitize(text.replaceAll("\r\n", "\n"));
 }
 
 function readable(line: string): string | undefined {
@@ -180,23 +192,55 @@ export function sanitizedSink(write: OutputWrite): LogSink {
   };
 }
 
-/** stream-json を行ごとに整形して出す。行の途中で切れた分は、続きが届くまで持っておく */
+/**
+ * stream-json を行ごとに整形して出す。行の途中で切れた分は、続きが届くまで持っておく。
+ * 改行のないまま MAX_LINE_CHARS を超えた行は、持ち続けずに、整形しないで出す (制御文字の置き換えはする)。
+ * いくらでも長い 1 行で、メモリを使い切ったり、文字列の長さの上限を超えたりしないようにする
+ */
 export function streamJsonSink(write: OutputWrite): LogSink {
-  let rest = "";
+  // 届いた分をつなげ直さない (改行を探すのは、新しく届いた分だけ)
+  let held: string[] = [];
+  let heldChars = 0;
+  /** いまの行は長すぎたので、改行までそのまま出している */
+  let overflow = false;
   const format = (line: string) => {
     const text = formatStreamJsonLine(line.endsWith("\r") ? line.slice(0, -1) : line);
     return text === undefined ? "" : `${text}\n`;
   };
+  const take = () => {
+    const line = held.join("");
+    held = [];
+    heldChars = 0;
+    return line;
+  };
   return {
     async push(data) {
-      const lines = (rest + decode(data)).split("\n");
-      rest = lines.pop() ?? "";
-      const out = lines.map(format).join("");
+      const text = decode(data);
+      let out = "";
+      let from = 0;
+      for (;;) {
+        const end = text.indexOf("\n", from);
+        const piece = text.slice(from, end < 0 ? undefined : end);
+        if (overflow) {
+          out += sanitize(piece);
+        } else {
+          held.push(piece);
+          heldChars += piece.length;
+          if (heldChars > MAX_LINE_CHARS) {
+            overflow = true;
+            out += sanitize(take());
+          }
+        }
+        if (end < 0) break;
+        out += overflow ? "\n" : format(take());
+        overflow = false;
+        from = end + 1;
+      }
       if (out !== "") await write(out);
     },
     async flush() {
-      const out = rest === "" ? "" : format(rest);
-      rest = "";
+      const out = overflow ? "\n" : heldChars > 0 ? format(take()) : "";
+      overflow = false;
       if (out !== "") await write(out);
     },
   };

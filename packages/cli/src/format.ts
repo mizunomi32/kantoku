@@ -20,7 +20,7 @@ export const STATUS_LABEL: Record<TaskStatus, string> = {
   interrupted: "中断",
 };
 
-const RUN_STATUS_LABEL: Record<RunRecord["status"], string> = {
+export const RUN_STATUS_LABEL: Record<RunRecord["status"], string> = {
   running: "実行中",
   completed: "完了",
   interrupted: "中断",
@@ -34,11 +34,16 @@ export function displayWidth(s: string): number {
     const wide =
       (cp >= 0x1100 && cp <= 0x115f) ||
       (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xa960 && cp <= 0xa97c) ||
       (cp >= 0xac00 && cp <= 0xd7a3) ||
       (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
       (cp >= 0xfe30 && cp <= 0xfe4f) ||
+      (cp >= 0xfe50 && cp <= 0xfe6b) ||
       (cp >= 0xff00 && cp <= 0xff60) ||
       (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x16fe0 && cp <= 0x18d08) ||
+      (cp >= 0x1aff0 && cp <= 0x1b2fb) ||
       (cp >= 0x1f300 && cp <= 0x1faff) ||
       (cp >= 0x20000 && cp <= 0x3fffd);
     w += wide ? 2 : 1;
@@ -87,11 +92,13 @@ export function formatDuration(ms: number): string {
 /**
  * タスクにかかった時間 (ミリ秒)。最初の試行の開始から、最後の試行の終わりまで (試行の間の時間も含む)。
  * まだ終わっていないタスクは now まで。now がなければ、終わっていないタスクは undefined
+ * (試行は終わっていても、タスクが終わっていなければ、検証や再試行で時間はまだ進む)
  */
 export function taskElapsedMs(t: TaskRecord, now?: number): number | undefined {
   const first = t.attempts[0];
   const last = t.attempts.at(-1);
   if (!first || !last) return undefined;
+  if (now === undefined && !FINISHED_TASK_STATUSES.includes(t.status)) return undefined;
   const start = Date.parse(first.startedAt);
   const end =
     last.endedAt !== undefined

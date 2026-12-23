@@ -151,9 +151,17 @@ async function followFile(
   for (;;) {
     if (signal.aborted) return STOPPED;
     // 終わったかどうかは読む前に確かめる。終わっていれば、この読み出しで最後まで出せる
-    const run = opts.store.getRun(t.runId);
-    const abandoned = run !== undefined && runAbandoned(run);
-    const finished = abandoned || api.attemptFinished(run, t.taskId, t.attempt);
+    let run = opts.store.getRun(t.runId);
+    // 試行が終わっていれば、実行を動かしていたプロセスがいなくても、ログは最後まである (失敗にしない)
+    let finished = api.attemptFinished(run, t.taskId, t.attempt);
+    let abandoned = false;
+    if (!finished && run && runAbandoned(run)) {
+      // 確かめる間に正しく終わっていることがあるので、読み直してから決める
+      run = opts.store.getRun(t.runId) ?? run;
+      finished = api.attemptFinished(run, t.taskId, t.attempt);
+      abandoned = !finished;
+      finished = true;
+    }
     const next = await drain(read, sink, position, finished, signal);
     if (next !== undefined) {
       position = next;
@@ -198,6 +206,7 @@ function parseLogEvent(raw: string, position: number): { text: string; offset: n
  * (呼び出し側がファイルを追いかける)
  */
 async function followDaemon(
+  api: Api,
   client: DaemonClient,
   opts: LogsOptions,
   t: LogTarget,
@@ -217,7 +226,8 @@ async function followDaemon(
   let current: AbortController | undefined;
   const watchdog = setInterval(() => {
     const run = opts.store.getRun(t.runId);
-    if (!run || !runAbandoned(run)) return;
+    // 試行が終わっていれば、daemon が最後まで送って end で終える。待つ
+    if (!run || api.attemptFinished(run, t.taskId, t.attempt) || !runAbandoned(run)) return;
     abandoned = true;
     current?.abort();
   }, io.timing?.pollMs ?? DEFAULT_POLL_MS);
@@ -363,6 +373,7 @@ async function runLogs(opts: LogsOptions): Promise<number> {
   const signal = stopSignal(io);
   const stopped = async () => {
     await sink.flush();
+    io.abandonOutput?.();
     return stoppedCode(io);
   };
 
@@ -382,7 +393,7 @@ async function runLogs(opts: LogsOptions): Promise<number> {
   const lookup = await findDaemon(opts.repo, io);
   if (lookup.note) io.stderr(`${lookup.note}\n`);
   if (lookup.client) {
-    const result = await followDaemon(lookup.client, opts, target, sink, signal);
+    const result = await followDaemon(api, lookup.client, opts, target, sink, signal);
     if ("code" in result) {
       if (result.code === STOPPED) return await stopped();
       await sink.flush();

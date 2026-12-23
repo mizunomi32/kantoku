@@ -250,6 +250,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     case "logs": {
       if (!arg) throw new UsageError("タスク ID を指定してください: kantoku logs <taskId>");
       const attempt = positiveInt(values.attempt, "--attempt");
+      if (values.run === "") throw new UsageError("--run には実行 ID を指定してください");
       const repo = await targetRepo();
       const store = await openStore(repo);
       try {

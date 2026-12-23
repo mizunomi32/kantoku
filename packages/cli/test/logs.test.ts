@@ -267,6 +267,13 @@ describe("logs", () => {
     const badAttempt = await cli(repo, "logs", "claude", "--attempt", "0");
     expect(badAttempt.code).toBe(1);
     expect(badAttempt.stderr).toContain("--attempt は 1 以上の整数で指定してください");
+    // 空の実行 ID は、最新の実行に読み替えず、「履歴がない」とも言わない
+    const emptyRun = await cli(repo, "logs", "claude", "--run", "");
+    expect(emptyRun.code).toBe(1);
+    expect(emptyRun.stdout).toBe("");
+    expect(emptyRun.stderr).toContain("--run には実行 ID を指定してください");
+    expect(emptyRun.stderr).toContain("kantoku logs <taskId>");
+    expect(emptyRun.stderr).not.toContain("履歴がありません");
     expect(await cli(await initRepo(), "logs", "claude")).toEqual({
       code: 1,
       stdout: "",
@@ -704,15 +711,17 @@ describe("logs: 出力の受け手が詰まっているとき", () => {
   // 1 回に読む量 (1 MiB) の 3 回分より少し大きいログ
   const BIG = `${"x".repeat(1023)}\n`.repeat(3 * 1024 + 10);
 
-  test.each<[string, string[]]>([
-    ["整形するとき", []],
-    ["--raw のとき", ["--raw"]],
-    ["-f のとき", ["-f"]],
-  ])("受け手が受け取るまで、次を読まない（%s）", { timeout: 10_000 }, async (_name, flags) => {
-    await attempt("shell", 1, BIG);
-    finish("shell", 1);
+  test.each<[string, string, string[]]>([
+    // claude のタスクのログは、行ごとに整形する道を通る (JSON でない行は、そのまま出る)
+    ["整形するとき", "claude", []],
+    ["整形しないとき", "shell", []],
+    ["--raw のとき", "shell", ["--raw"]],
+    ["-f のとき", "claude", ["-f"]],
+  ])("受け手が受け取るまで、次を読まない（%s）", { timeout: 10_000 }, async (_name, taskId, flags) => {
+    await attempt(taskId, 1, BIG);
+    finish(taskId, 1);
     const stream = slowStream();
-    const proc = startCli(repo, ["logs", "shell", ...flags], { write: backpressureWriter(stream) });
+    const proc = startCli(repo, ["logs", taskId, ...flags], { write: backpressureWriter(stream) });
     await vi.waitFor(() => expect(stream.written).toHaveLength(1), { interval: 5 });
     // 詰まっているあいだは、次を読んで書くことをしない
     await new Promise((r) => setTimeout(r, 100));
@@ -896,5 +905,91 @@ describe("logs --raw: ファイルから読むときは 1 バイトも変えな�
     finish("shell", 1);
     expect((await proc.done).code).toBe(0);
     expect(out.bytes().equals(BYTES)).toBe(true);
+  });
+});
+
+describe("logs -f: 試行は終わっているが、実行の記録は実行中のままで、動かしていたプロセスがいないとき", () => {
+  const dead = "20261221-100000-dead";
+  async function finishedAttemptOfDeadRun() {
+    seedRun(store, repo, dead, [{ id: "shell" }], deadPid());
+    await attempt("shell", 1, "最後まで\nあります\n", "agent", dead);
+    store.updateAttempt(dead, "shell", 1, { endedAt: "2026-12-21T10:00:09.000Z" });
+  }
+
+  test("daemon がなくても、ログを最後まで出して終了コード 0 で終わる", async () => {
+    await finishedAttemptOfDeadRun();
+    const res = await startCli(repo, ["logs", "shell", "-f"], { timing: { logPollMs: 60_000 } }).done;
+    expect(res).toEqual({ code: 0, stdout: "最後まで\nあります\n", stderr: "" });
+  });
+
+  test("daemon があるときも、end が届くのを待って終了コード 0 で終わる", { timeout: 5000 }, async () => {
+    await finishedAttemptOfDeadRun();
+    const text = "最後まで\nあります\n";
+    const size = Buffer.byteLength(text);
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (!req.path.includes("/log?")) return undefined;
+      const sse = fakeSse(req.signal);
+      // 記録を確かめる間隔 (5 ミリ秒) より、ずっとあとに送る
+      setTimeout(() => {
+        sse.send("log", { text, offset: size }, String(size));
+        sse.send("end", { offset: size });
+        sse.close();
+      }, 100);
+      return sse.response;
+    });
+    const res = await startCli(repo, ["logs", "shell", "-f"], {
+      fetch: daemon.fetch,
+      timing: { pollMs: 5, logPollMs: 60_000, reconnectMs: 60_000 },
+    }).done;
+    expect(res).toEqual({ code: 0, stdout: text, stderr: "" });
+  });
+});
+
+describe("logs -f: 動かしていたプロセスがいないと決める前に、記録を読み直す", () => {
+  test("確かめる間に試行が正しく終わっていたら、失敗にしない", async () => {
+    const pid = deadPid();
+    const dead = "20261221-100000-dead";
+    seedRun(store, repo, dead, [{ id: "shell" }], pid);
+    await attempt("shell", 1, "出力\n", "agent", dead);
+    const { showLogs } = await import("../src/logs.ts");
+    const out = { stdout: "", stderr: "" };
+    // 1 回目に読んだあとで、実行が正しく終わる (プロセスも終わっている)
+    let reads = 0;
+    const racing = new Proxy(store, {
+      get(target, key) {
+        if (key !== "getRun") {
+          const value = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+        return (id: string) => {
+          const run = target.getRun(id);
+          if (id === dead && ++reads === 2) {
+            target.updateAttempt(dead, "shell", 1, { endedAt: "2026-12-21T10:00:09.000Z" });
+            target.finishRun(dead, "completed", "2026-12-21T10:00:10.000Z");
+          }
+          return run;
+        };
+      },
+    });
+    const code = await showLogs({
+      repo,
+      store: racing,
+      taskId: "shell",
+      kind: "agent",
+      follow: true,
+      raw: false,
+      io: {
+        cwd: repo,
+        stdout: (s) => {
+          out.stdout += s;
+        },
+        stderr: (s) => {
+          out.stderr += s;
+        },
+        timing: { logPollMs: 60_000 },
+      },
+    });
+    expect({ code, ...out }).toEqual({ code: 0, stdout: "出力\n", stderr: "" });
+    expect(reads).toBeGreaterThanOrEqual(3);
   });
 });

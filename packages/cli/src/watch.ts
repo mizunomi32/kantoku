@@ -11,6 +11,7 @@ import {
   readSse,
   withTimeout,
 } from "./client.ts";
+import { formatRun, RUN_STATUS_LABEL, STATUS_LABEL } from "./format.ts";
 import { type Io, sleep, stoppedCode, stopSignal } from "./io.ts";
 import { sanitizeLine } from "./sanitize.ts";
 import { createPainter, type Painter } from "./screen.ts";
@@ -99,7 +100,10 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
       signal: withTimeout(requestTimeoutMs, requestSignal),
     });
     if (!res.ok) throw new Error((await readApiError(res)).message);
-    return ((await res.json()) as { run: RunRecord }).run;
+    const body = (await res.json()) as { run?: unknown } | null;
+    // daemon.json の先にいるのが、本物の daemon とは限らない。形の違うものは描かずに、接続の失敗として扱う
+    if (!isRunRecord(body?.run) || body.run.id !== runId) throw new Error("実行の記録の形が正しくありません");
+    return body.run;
   };
 
   // 端末では、イベントが来ない間も経過時間を進める
@@ -122,9 +126,13 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
       /** 状態を取って描く。実行が終わっていれば、その記録を返す */
       const refresh = async (connected: boolean): Promise<RunRecord | undefined> => {
         const run = await fetchRun(request);
-        ctx.last.run = run;
-        if (run.status !== "running") return run;
+        if (run.status !== "running") {
+          ctx.last.run = run;
+          return run;
+        }
         painter.update(run);
+        // 描けたものだけを、最後の状態として持つ (経過時間の描き直しと、終わるときの表に使う)
+        ctx.last.run = run;
         if (connected) failures = 0;
         return undefined;
       };
@@ -181,6 +189,42 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
   }
 }
 
+const RUN_STATUSES: readonly string[] = Object.keys(RUN_STATUS_LABEL);
+const TASK_STATUSES: readonly string[] = Object.keys(STATUS_LABEL);
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const optional = (v: unknown, type: "string" | "number") => v === undefined || typeof v === type;
+
+/** 表に描ける形の、実行の記録か。daemon から受け取ったものを描く前に確かめる (描くのに使う項目だけを見る) */
+export function isRunRecord(v: unknown): v is RunRecord {
+  if (!isObject(v) || typeof v.id !== "string" || !RUN_STATUSES.includes(v.status as string)) return false;
+  if (typeof v.baseRef !== "string" || typeof v.baseCommit !== "string" || !Array.isArray(v.tasks))
+    return false;
+  return v.tasks.every(
+    (t: unknown) =>
+      isObject(t) &&
+      typeof t.id === "string" &&
+      typeof t.agent === "string" &&
+      TASK_STATUSES.includes(t.status as string) &&
+      typeof t.branch === "string" &&
+      optional(t.error, "string") &&
+      (t.diff === undefined ||
+        (isObject(t.diff) &&
+          typeof t.diff.files === "number" &&
+          typeof t.diff.insertions === "number" &&
+          typeof t.diff.deletions === "number")) &&
+      Array.isArray(t.attempts) &&
+      t.attempts.every(
+        (a: unknown) =>
+          isObject(a) &&
+          typeof a.attempt === "number" &&
+          typeof a.startedAt === "string" &&
+          optional(a.endedAt, "string") &&
+          optional(a.costUsd, "number"),
+      ),
+  );
+}
+
 /** kantoku status --watch。実行が終わるか、中断されるまで状態を表示し続ける */
 export async function watchStatus(opts: {
   repo: string;
@@ -189,6 +233,12 @@ export async function watchStatus(opts: {
   io: Io;
 }): Promise<number> {
   const { io, store, runId } = opts;
+  // もう終わっている実行は、daemon を探さずに、表を出してすぐ終わる
+  const before = store.getRun(runId);
+  if (before && before.status !== "running") {
+    io.stdout(`${formatRun(before, { now: (io.now ?? Date.now)() })}\n`);
+    return 0;
+  }
   const signal = stopSignal(io);
   const mode = { text: "" };
   const painter = createPainter(io, () => `${mode.text}（Ctrl-C で終了）`);
@@ -216,6 +266,7 @@ export async function watchStatus(opts: {
       return 0;
     case "aborted":
       painter.close(ctx.last.run, true);
+      io.abandonOutput?.();
       return stoppedCode(io);
     default:
       painter.close(ctx.last.run);

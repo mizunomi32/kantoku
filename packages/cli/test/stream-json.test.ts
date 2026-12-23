@@ -211,3 +211,105 @@ describe("streamJsonSink", () => {
     }
   });
 });
+
+describe("第 3 回のレビューで直したこと", () => {
+  const collect = () => {
+    const out: string[] = [];
+    return { out, write: async (s: string | Uint8Array) => void out.push(String(s)) };
+  };
+
+  test("失敗した result は、errors に入っている文も出す（文字列でないものは出さない）", () => {
+    expect(
+      formatStreamJsonLine(
+        line({
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          num_turns: 2,
+          errors: ["API に接続できません", 42, "", { message: "x" }, "上限に達しました\u001b[2J"],
+        }),
+      ),
+    ).toBe("■ 失敗（error_during_execution）  2 ターン\nAPI に接続できません\n上限に達しました\\x1b[2J");
+    // result と errors の両方があれば、両方出す
+    expect(
+      formatStreamJsonLine(
+        line({ type: "result", subtype: "error", result: "失敗しました", errors: ["理由"] }),
+      ),
+    ).toBe("■ 失敗（error）\n失敗しました\n理由");
+    // 成功したときは出さない
+    expect(formatStreamJsonLine(line({ type: "result", subtype: "success", errors: ["x"] }))).toBe("■ 完了");
+  });
+
+  test("長い入力や結果を切るとき、絵文字（サロゲートペア）の途中では切らない", () => {
+    // 200 文字目と 201 文字目が 1 つの絵文字
+    const text = `${"x".repeat(199)}🎉${"y".repeat(50)}`;
+    const cut = `${"x".repeat(199)}…`;
+    expect(
+      formatStreamJsonLine(assistant({ type: "tool_use", name: "Bash", input: { command: text } })),
+    ).toBe(`▶ Bash: ${cut}`);
+    expect(
+      formatStreamJsonLine(
+        line({ type: "user", message: { content: [{ type: "tool_result", content: text }] } }),
+      ),
+    ).toBe(`  ← ${cut}`);
+    // ちょうど収まる絵文字は残す
+    const fits = `${"x".repeat(198)}🎉${"y".repeat(50)}`;
+    expect(
+      formatStreamJsonLine(assistant({ type: "tool_use", name: "Bash", input: { command: fits } })),
+    ).toBe(`▶ Bash: ${"x".repeat(198)}🎉…`);
+  });
+
+  test("整形した文の中の CRLF は LF にする（\\r を見える形で残さない）。CR だけのものは見える形にする", () => {
+    expect(formatStreamJsonLine(assistant({ type: "text", text: "1 行目\r\n2 行目\r\n\r\n進み\r次" }))).toBe(
+      "1 行目\n2 行目\n\n進み\\r次",
+    );
+    expect(
+      formatStreamJsonLine(
+        line({ type: "user", message: { content: [{ type: "tool_result", content: "a\r\nb\r\n" }] } }),
+      ),
+    ).toBe("  ← a\n     b");
+  });
+
+  test("細かく区切られて届く長い 1 行でも、届くたびに全体を調べ直さない", { timeout: 5000 }, async () => {
+    const { out, write } = collect();
+    const sink = streamJsonSink(write);
+    // 上限 (1 MiB 文字) より少し短い 1 行を、10 文字ずつ
+    const piece = "0123456789";
+    const count = 100_000;
+    for (let i = 0; i < count; i++) await sink.push(piece);
+    expect(out).toEqual([]);
+    await sink.push("\n次の行\n");
+    expect(out.join("")).toBe(`${piece.repeat(count)}\n次の行\n`);
+  });
+
+  test("改行のないまま上限を超えた行は、持ち続けずに、整形しないで出す（制御文字は見える形）。次の行からは整形に戻る", async () => {
+    const { out, write } = collect();
+    const sink = streamJsonSink(write);
+    const chunk = `{"type":"assistant","x":"${"z".repeat(300_000)}\u001b[2J`;
+    let pushed = "";
+    for (let i = 0; i < 3; i++) {
+      await sink.push(chunk);
+      pushed += chunk;
+      expect(out).toEqual([]);
+    }
+    // 4 回目で上限 (1,048,576 文字) を超える。ここまでの分を出す
+    await sink.push(chunk);
+    pushed += chunk;
+    const shown = pushed.replaceAll("\u001b", "\\x1b");
+    expect(out.join("")).toBe(shown);
+    // 続きは、届くたびに出す
+    await sink.push('続き\u0007"}\r\n');
+    expect(out.join("")).toBe(`${shown}続き\\x07"}\\r\n`);
+    await sink.push(`${assistant({ type: "text", text: "次の文" })}\n`);
+    await sink.flush();
+    expect(out.join("")).toBe(`${shown}続き\\x07"}\\r\n次の文\n`);
+
+    // 上限を超えたまま終わったら、改行で閉じる
+    const end = collect();
+    const last = streamJsonSink(end.write);
+    await last.push("a".repeat(1024 * 1024 + 1));
+    await last.flush();
+    await last.flush();
+    expect(end.out.join("")).toBe(`${"a".repeat(1024 * 1024 + 1)}\n`);
+  });
+});

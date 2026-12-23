@@ -15,6 +15,7 @@ import {
   restoreOnSignal,
   restoreTerminal,
   resumeTerminal,
+  suspendOnSignal,
   suspendTerminal,
 } from "../src/screen.ts";
 
@@ -116,9 +117,10 @@ describe("端末の一時停止から、背面で再開されたとき（bg）",
 
   test("背面のまま終わったら、元の画面に戻す操作を重ねて出さない。前面かどうか分からなければ、切り替え直す", () => {
     const { io, out } = terminal();
-    let foreground: boolean | undefined = false;
+    let foreground: boolean | undefined = true;
     const painter = createPainter({ ...io, foreground: () => foreground }, () => "hint");
     suspendTerminal();
+    foreground = false;
     resumeTerminal();
     painter.close();
     expect(out).toEqual([ENTER_SCREEN, LEAVE_SCREEN]);
@@ -254,5 +256,109 @@ describe("clipLine（画面を描き直すときの切り詰め）", () => {
       const symbols = [...text].filter((ch) => "⭐⌚".includes(ch)).length;
       expect(displayWidth(text) + symbols).toBeLessThanOrEqual(39);
     }
+  });
+});
+
+describe("背面で始めたとき（kantoku status --watch &）", () => {
+  test("前面に来るまで別画面に切り替えず、来たところで切り替えて描く", () => {
+    const { io, out } = terminal();
+    let foreground: boolean | undefined = false;
+    const painter = createPainter({ ...io, foreground: () => foreground }, () => "hint");
+    painter.update(run);
+    painter.update(run);
+    expect(out).toEqual([]);
+
+    foreground = true;
+    painter.update(run);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toBe(ENTER_SCREEN);
+    expect(out[1]?.startsWith(CURSOR_HOME)).toBe(true);
+    painter.close();
+    expect(out).toEqual([ENTER_SCREEN, out[1], LEAVE_SCREEN]);
+  });
+
+  test("背面のまま終わったら、画面を切り替える操作は何も出さず、最後の表だけを出す", () => {
+    const { io, out } = terminal();
+    const painter = createPainter({ ...io, foreground: () => false }, () => "hint");
+    painter.update(run);
+    painter.close(run);
+    expect(out).toHaveLength(1);
+    expect(out[0]).not.toContain("\u001b");
+    expect(out[0]).toContain("実行 20261220-100000-abcd");
+  });
+});
+
+describe("Ctrl-Z（SIGTSTP）の受け取り", () => {
+  function fakeProcess() {
+    const emitter = new EventEmitter();
+    const deferred: (() => void)[] = [];
+    const kill = vi.fn((_pid: number, _signal: NodeJS.Signals) => true);
+    const target = {
+      pid: 4242,
+      on: (signal: NodeJS.Signals, listener: () => void) => emitter.on(signal, listener),
+      removeListener: (signal: NodeJS.Signals, listener: () => void) =>
+        emitter.removeListener(signal, listener),
+      kill,
+    };
+    suspendOnSignal(target, (fn) => void deferred.push(fn));
+    return { emitter, kill, deferred };
+  }
+
+  test("シグナルを受けるのは、別画面に切り替えている間だけ（run などは既定の動作のまま）", () => {
+    const proc = fakeProcess();
+    expect(proc.emitter.listenerCount("SIGTSTP")).toBe(0);
+    expect(proc.emitter.listenerCount("SIGCONT")).toBe(0);
+
+    // 端末でない表示では受けない
+    const piped = createPainter({ cwd: "/", stdout: () => {}, stderr: () => {} }, () => "hint");
+    expect(proc.emitter.listenerCount("SIGTSTP")).toBe(0);
+    piped.close();
+
+    const painter = createPainter(terminal().io, () => "hint");
+    expect(proc.emitter.listenerCount("SIGTSTP")).toBe(1);
+    expect(proc.emitter.listenerCount("SIGCONT")).toBe(1);
+    painter.close();
+    expect(proc.emitter.listenerCount("SIGTSTP")).toBe(0);
+    expect(proc.emitter.listenerCount("SIGCONT")).toBe(0);
+  });
+
+  test("元の画面に戻し、ハンドラーを外して SIGTSTP を自分に送り直す（SIGSTOP は使わない）。そのあとハンドラーを戻して描き直す", () => {
+    const proc = fakeProcess();
+    const { io, out } = terminal();
+    const painter = createPainter(io, () => "hint");
+    painter.update(run);
+    const frame = out[1] as string;
+
+    proc.kill.mockImplementation(() => {
+      // 送り直すときには、もう画面を戻してあり、ハンドラーも外してある (既定の動作で止まる)
+      expect(out.at(-1)).toBe(LEAVE_SCREEN);
+      expect(proc.emitter.listenerCount("SIGTSTP")).toBe(0);
+      return true;
+    });
+    proc.emitter.emit("SIGTSTP");
+    expect(proc.kill.mock.calls).toEqual([[4242, "SIGTSTP"]]);
+    expect(out).toEqual([ENTER_SCREEN, frame, LEAVE_SCREEN]);
+
+    // 停止が捨てられた (セッションの先頭で動いている) ときは SIGCONT が来ない。送り直したあとの最初の機会に戻す
+    expect(proc.deferred).toHaveLength(1);
+    proc.deferred.shift()?.();
+    expect(proc.emitter.listenerCount("SIGTSTP")).toBe(1);
+    expect(out).toEqual([ENTER_SCREEN, frame, LEAVE_SCREEN, ENTER_SCREEN, frame]);
+    // 本当に止まって再開されたときは SIGCONT も来る。重ねて描かない
+    proc.emitter.emit("SIGCONT");
+    expect(out).toHaveLength(5);
+
+    // 2 回目も同じように働く
+    proc.emitter.emit("SIGTSTP");
+    proc.emitter.emit("SIGCONT");
+    proc.deferred.shift()?.();
+    expect(proc.kill.mock.calls).toEqual([
+      [4242, "SIGTSTP"],
+      [4242, "SIGTSTP"],
+    ]);
+    expect(out.slice(5)).toEqual([LEAVE_SCREEN, ENTER_SCREEN, frame]);
+    expect(proc.emitter.listenerCount("SIGTSTP")).toBe(1);
+    painter.close();
+    expect(proc.emitter.listenerCount("SIGTSTP")).toBe(0);
   });
 });

@@ -16,6 +16,59 @@ export const CLEAR_BELOW = "\x1b[J";
 /** 別画面に切り替えている表示。切り替えている間だけ入っている */
 let active: { restore(): void; suspend(): void; resume(): void } | undefined;
 
+/** 別画面に切り替えている間だけ、しておくこと (一時停止のシグナルを受ける、など)。suspendOnSignal が入れる */
+let activation: { enter(): void; leave(): void } | undefined;
+
+/**
+ * Ctrl-Z (SIGTSTP) で、別画面のままシェルに戻らないよう、元の画面に戻してから止まる。戻ったら (fg) 描き直す。
+ * シグナルを受けるのは、別画面に切り替えている間だけ。それ以外のとき (run など) は、既定の動作のまま。
+ *
+ * 止まるには、ハンドラーを外して、同じ SIGTSTP を自分に送り直す (既定の動作に任せる)。SIGSTOP は使わない。
+ * セッションの先頭で動いているとき (ssh -t、docker run -it など。プロセスグループが孤立している) は、
+ * カーネルが SIGTSTP での停止を捨てる。SIGSTOP だと、そこでも止まってしまい、再開する相手がいない。
+ * 停止が捨てられたときは SIGCONT も来ないので、送り直したあとの最初の機会に、ハンドラーを戻して描き直す
+ * (本当に止まったときは、再開されてからここに来る)
+ */
+export function suspendOnSignal(
+  proc: SignalTarget,
+  defer: (fn: () => void) => void = (fn) => void setImmediate(fn),
+): void {
+  let listening = false;
+  const listen = () => {
+    if (!listening) proc.on("SIGTSTP", onStop);
+    listening = true;
+  };
+  const unlisten = () => {
+    if (listening) proc.removeListener("SIGTSTP", onStop);
+    listening = false;
+  };
+  const onStop = () => {
+    suspendTerminal();
+    unlisten();
+    try {
+      proc.kill(proc.pid, "SIGTSTP");
+    } finally {
+      defer(() => {
+        // 止まっている間に表示が終わることはないが、終わっていれば何もしない
+        if (!active) return;
+        listen();
+        resumeTerminal();
+      });
+    }
+  };
+  const onCont = () => resumeTerminal();
+  activation = {
+    enter() {
+      listen();
+      proc.on("SIGCONT", onCont);
+    },
+    leave() {
+      unlisten();
+      proc.removeListener("SIGCONT", onCont);
+    },
+  };
+}
+
 /** 別画面のまま終了しないよう、端末を元に戻す。プロセスを強制終了する直前に呼ぶ。切り替えていなければ何もしない */
 export function restoreTerminal(): void {
   active?.restore();
@@ -138,6 +191,7 @@ function screenPainter(io: Io, hint: () => string): Painter {
     if (!open) return;
     open = false;
     active = undefined;
+    activation?.leave();
     if (!suspended) io.stdout(LEAVE_SCREEN);
   };
   const draw = (run: RunRecord) => {
@@ -162,7 +216,13 @@ function screenPainter(io: Io, hint: () => string): Painter {
     io.stdout(ENTER_SCREEN);
     if (last) draw(last);
   };
-  io.stdout(ENTER_SCREEN);
+  // 背面で始まった (kantoku status --watch &) なら、前面に来るまで別画面に切り替えない
+  if (io.foreground?.() === false) {
+    suspended = true;
+    waiting = true;
+  } else {
+    io.stdout(ENTER_SCREEN);
+  }
   active = {
     restore,
     suspend() {
@@ -173,6 +233,7 @@ function screenPainter(io: Io, hint: () => string): Painter {
     },
     resume,
   };
+  activation?.enter();
   return {
     update(run) {
       last = run;

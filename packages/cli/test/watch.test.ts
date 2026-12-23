@@ -324,11 +324,14 @@ describe("status --watch（daemon あり）", () => {
       return sse.response;
     });
     const eventRequests = () => daemon.requests.filter((r) => r.path === EVENTS);
+    const states = () => daemon.requests.filter((r) => r.path === STATE).length;
     const proc = startCli(repo, ["status", "--watch"], { fetch: daemon.fetch, timing: NEVER_POLL });
-    await vi.waitFor(() => expect(proc.stdout).toContain("待機中"), { interval: 5 });
+    // ready を受けて状態を取るまで待つ (最初の表は記録から描くので、表が出たことでは分からない)
+    await vi.waitFor(() => expect(states()).toBe(1), { interval: 5 });
 
     startA();
     connections[0]?.send("task.attempt", event("task.attempt", { taskId: "a", attempt: 1, seq: 5 }), "e-5");
+    await vi.waitFor(() => expect(states()).toBe(2), { interval: 5 });
     await vi.waitFor(() => expect(proc.stdout).toMatch(/\na\s+command\s+実行中\s+1\s/), { interval: 5 });
     connections[0]?.drop();
 
@@ -438,17 +441,16 @@ describe("status --watch（daemon あり）", () => {
       queueMicrotask(() => sse.send("ready", { seq: 0 }, "e-0"));
       return sse.response;
     });
-    finishRun();
     const res = await startCli(repo, ["status", "--watch"], {
       fetch: daemon.fetch,
       now: () => NOW,
       timing: { pollMs: 5, reconnectMs: 5, maxFailures: 2, requestTimeoutMs: 20 },
+      // あきらめて記録を読み直す方式に切り替わったら、実行を終える
+      stderr: () => finishRun(),
     }).done;
-    expect(res).toEqual({
-      code: 0,
-      stdout: `${formatRun(record(), { now: NOW })}\n`,
-      stderr: "daemon との接続が切れたので、記録を読み直して表示します\n",
-    });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
+    expect(res.stdout.endsWith(`\n${formatRun(record(), { now: NOW })}\n`)).toBe(true);
   });
 
   test("SSE の接続が始まらなければ、決めた時間で待つのをやめる", { timeout: 5000 }, async () => {
@@ -458,10 +460,10 @@ describe("status --watch（daemon あり）", () => {
         req.signal?.addEventListener("abort", () => reject(req.signal?.reason), { once: true });
       });
     });
-    finishRun();
     const res = await startCli(repo, ["status", "--watch"], {
       fetch: daemon.fetch,
       timing: { pollMs: 5, reconnectMs: 5, maxFailures: 2, requestTimeoutMs: 20 },
+      stderr: () => finishRun(),
     }).done;
     expect(res.code).toBe(0);
     expect(res.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
@@ -519,7 +521,9 @@ describe("status --watch（daemon あり）", () => {
       fetch: daemon.fetch,
       timing: { pollMs: 60_000, reconnectMs: 5, idleTimeoutMs: 60 },
     });
-    await vi.waitFor(() => expect(proc.stdout).toContain("待機中"), { interval: 5 });
+    // ready を受けて状態を取るまで待つ (最初の表は記録から描くので、表が出たことでは分からない)
+    await vi.waitFor(() => expect(daemon.requests.some((r) => r.path === STATE)).toBe(true), { interval: 5 });
+    expect(proc.stdout).toContain("待機中");
     // 待つ時間 (60 ミリ秒) より長いあいだ、接続を保つ行だけを送る
     for (let i = 0; i < 12; i++) {
       connections[0]?.comment();
@@ -572,11 +576,16 @@ describe("status --watch（daemon あり）", () => {
     "daemon.json の接続先がループバック以外（%s）なら、接続せずに記録を読み直す",
     async (host) => {
       const daemon = await fakeDaemon(repo, () => undefined, host);
-      finishRun();
-      const res = await startCli(repo, ["status", "--watch"], { fetch: daemon.fetch, now: () => NOW }).done;
+      const res = await startCli(repo, ["status", "--watch"], {
+        fetch: daemon.fetch,
+        now: () => NOW,
+        timing: { pollMs: 5 },
+        // 繋がないことを伝えたら、実行を終える
+        stderr: () => finishRun(),
+      }).done;
       expect(daemon.requests).toEqual([]);
       expect(res.code).toBe(0);
-      expect(res.stdout).toBe(`${formatRun(record(), { now: NOW })}\n`);
+      expect(res.stdout.endsWith(`\n${formatRun(record(), { now: NOW })}\n`)).toBe(true);
       expect(res.stderr).toBe(
         `daemon.json の接続先（${host}）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます\n`,
       );
@@ -594,7 +603,11 @@ describe("status --watch（daemon あり）", () => {
       const daemon = await fakeDaemon(
         repo,
         (req) => {
-          if (req.path === STATE) return state();
+          if (req.path === STATE) {
+            // 状態を取りに来たところで、実行を終える
+            finishRun();
+            return state();
+          }
           if (req.path !== EVENTS) return undefined;
           const sse = fakeSse(req.signal);
           queueMicrotask(() => sse.send("ready", { seq: 0 }, "e-0"));
@@ -607,33 +620,43 @@ describe("status --watch（daemon あり）", () => {
         urls.push(String(input));
         return daemon.fetch(input, init);
       }) as typeof fetch;
-      finishRun();
       const res = await startCli(repo, ["status", "--watch"], { fetch: spy, timing: NEVER_POLL }).done;
       expect(res).toMatchObject({ code: 0, stderr: "" });
       expect(urls).toEqual([`${origin}/api/health`, `${origin}${EVENTS}`, `${origin}${STATE}`]);
     },
   );
 
-  test("daemon.json や daemon の応答に入っていた制御文字は、見える形にして伝える", async () => {
+  /** 伝えることを stderr に出したら、実行を終える (始めから終わっていると、daemon を探さない) */
+  const untilNote = (fetchImpl: typeof fetch) =>
+    startCli(repo, ["status", "--watch"], {
+      fetch: fetchImpl,
+      timing: { pollMs: 5 },
+      stderr: () => finishRun(),
+    }).done;
+
+  test("daemon.json の接続先に入っていた制御文字は、見える形にして伝える", async () => {
     const daemon = await fakeDaemon(repo, () => undefined, "evil\u001b]0;title\u0007\nhost");
-    finishRun();
-    const res = await startCli(repo, ["status", "--watch"], { fetch: daemon.fetch }).done;
+    const res = await untilNote(daemon.fetch);
     expect(res.stderr).toBe(
       "daemon.json の接続先（evil\\x1b]0;title\\x07\\nhost）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます\n",
     );
+  });
 
+  test("daemon の応答に入っていた制御文字は、見える形にして伝える（担当のリポジトリ）", async () => {
     await fakeDaemon(repo, () => undefined);
     const other = (() =>
       Promise.resolve(Response.json({ ok: true, repo: "/x\u001b[2J\u009b1mY" }))) as typeof fetch;
-    const mismatch = await startCli(repo, ["status", "--watch"], { fetch: other }).done;
+    const mismatch = await untilNote(other);
     expect(mismatch.stderr).toBe(
       "daemon.json の daemon は別のリポジトリ（/x\\x1b[2J\\x9b1mY）を担当しているので使いません。記録とログを直接読みます\n",
     );
+  });
 
+  test("daemon の応答に入っていた制御文字は、見える形にして伝える（エラーの文）", async () => {
     const refusing = await fakeDaemon(repo, (req) =>
       req.path === EVENTS ? apiErrorResponse(400, "invalid_request", "だめ\u001b[2J\rです") : undefined,
     );
-    const refused = await startCli(repo, ["status", "--watch"], { fetch: refusing.fetch }).done;
+    const refused = await untilNote(refusing.fetch);
     expect(refused.stderr).toBe(
       "daemon からイベントを受け取れないので（だめ\\x1b[2J\\rです）、記録を読み直して表示します\n",
     );
@@ -641,10 +664,22 @@ describe("status --watch（daemon あり）", () => {
 
   test("daemon.json が残っていても daemon が応答しなければ、何も言わずに記録を読み直す", async () => {
     const daemon = await fakeDaemon(repo, () => undefined);
-    finishRun();
-    const refused = (() => Promise.reject(new TypeError("fetch failed"))) as typeof fetch;
-    const res = await startCli(repo, ["status", "--watch"], { fetch: refused, now: () => NOW }).done;
-    expect(res).toEqual({ code: 0, stdout: `${formatRun(record(), { now: NOW })}\n`, stderr: "" });
+    let asked = 0;
+    const refused = (() => {
+      asked++;
+      // 応答しないことが分かったあとで、実行を終える
+      setTimeout(finishRun, 10);
+      return Promise.reject(new TypeError("fetch failed"));
+    }) as typeof fetch;
+    const res = await startCli(repo, ["status", "--watch"], {
+      fetch: refused,
+      now: () => NOW,
+      timing: { pollMs: 5 },
+    }).done;
+    expect(asked).toBe(1);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout.endsWith(`\n${formatRun(record(), { now: NOW })}\n`)).toBe(true);
     expect(daemon.requests).toEqual([]);
   });
 });
@@ -753,4 +788,97 @@ describe("status --watch の始まり", () => {
     finishRun();
     expect((await proc.done).code).toBe(0);
   });
+});
+
+describe("status --watch: 第 3 回のレビューで直したこと", () => {
+  const EVENTS = `/api/events?runId=${RUN}`;
+  const STATE = `/api/runs/${RUN}`;
+
+  test("もう終わっている実行は、daemon を探さずに、表を出してすぐ終わる（端末でも別画面に切り替えない）", async () => {
+    finishRun();
+    // 応答しない daemon
+    const daemon = await fakeDaemon(repo, () => undefined);
+    let asked = 0;
+    const hanging = (() => {
+      asked++;
+      return new Promise<Response>(() => {});
+    }) as typeof fetch;
+    for (const isTTY of [true, false]) {
+      const res = await startCli(repo, ["status", "--watch"], { isTTY, now: () => NOW, fetch: hanging }).done;
+      expect(res).toEqual({ code: 0, stdout: `${formatRun(record(), { now: NOW })}\n`, stderr: "" });
+    }
+    expect(asked).toBe(0);
+    expect(daemon.requests).toEqual([]);
+  });
+
+  const good = () => JSON.parse(JSON.stringify(record())) as Record<string, unknown>;
+  const withTask = (change: Record<string, unknown>) => {
+    const run = good();
+    const tasks = run.tasks as Record<string, unknown>[];
+    tasks[0] = { ...tasks[0], ...change };
+    return run;
+  };
+  test.each<[string, () => unknown]>([
+    ["run がない", () => ({})],
+    ["null", () => null],
+    ["tasks がない", () => ({ run: { ...good(), tasks: undefined } })],
+    ["tasks が配列でない", () => ({ run: { ...good(), tasks: {} } })],
+    ["知らない実行の状態", () => ({ run: { ...good(), status: "weird" } })],
+    ["別の実行の ID", () => ({ run: { ...good(), id: "other" } })],
+    ["baseCommit がない", () => ({ run: { ...good(), baseCommit: undefined } })],
+    ["タスクが null", () => ({ run: { ...good(), tasks: [null] } })],
+    ["知らないタスクの状態", () => ({ run: withTask({ status: "weird" }) })],
+    ["attempts がない", () => ({ run: withTask({ attempts: undefined }) })],
+    ["試行が null", () => ({ run: withTask({ attempts: [null] }) })],
+    [
+      "試行の startedAt が文字列でない",
+      () => ({ run: withTask({ attempts: [{ attempt: 1, startedAt: 5 }] }) }),
+    ],
+    ["diff の形が違う", () => ({ run: withTask({ diff: { files: "x" } }) })],
+    ["branch がない", () => ({ run: withTask({ branch: undefined }) })],
+  ])(
+    "daemon が返した実行の記録の形が正しくない（%s）ときは、描かずに接続の失敗として扱い、落ちない",
+    {
+      timeout: 5000,
+    },
+    async (_name, body) => {
+      startA();
+      const daemon = await fakeDaemon(repo, (req) => {
+        if (req.path === STATE) return Response.json(body());
+        if (req.path !== EVENTS) return undefined;
+        const sse = fakeSse(req.signal);
+        queueMicrotask(() => sse.send("ready", { seq: 0 }, "e-0"));
+        return sse.response;
+      });
+      const controller = new AbortController();
+      const errors: unknown[] = [];
+      const onError = (e: unknown) => errors.push(e);
+      process.on("uncaughtException", onError);
+      try {
+        const proc = startCli(repo, ["status", "--watch"], {
+          // 端末では、イベントを待つ間も最後の状態を描き直す
+          isTTY: true,
+          now: () => NOW,
+          fetch: daemon.fetch,
+          signal: controller.signal,
+          timing: { pollMs: 60_000, tickMs: 2, reconnectMs: 5 },
+        });
+        // 3 回試して、記録を読み直す方式に切り替わる
+        await vi.waitFor(() => expect(daemon.requests.filter((r) => r.path === STATE)).toHaveLength(3), {
+          interval: 5,
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        controller.abort("SIGINT");
+        const res = await proc.done;
+        expect(res.code).toBe(130);
+        expect(res.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
+        // 描いたのは、記録から読んだ正しい状態だけ
+        expect(res.stdout).not.toContain("undefined");
+        expect(res.stdout.endsWith(`${LEAVE_SCREEN}${formatRun(record(), { now: NOW })}\n`)).toBe(true);
+      } finally {
+        process.removeListener("uncaughtException", onError);
+      }
+      expect(errors).toEqual([]);
+    },
+  );
 });

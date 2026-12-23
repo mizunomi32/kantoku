@@ -159,3 +159,49 @@ describe("formatEvent", () => {
     expect(formatEvent({ ...meta, type: "run.finished", status: "completed" })).toBeUndefined();
   });
 });
+
+describe("第 3 回のレビューで直したこと", () => {
+  const at = (s: number) => new Date(Date.parse("2026-12-20T10:00:00.000Z") + s * 1000).toISOString();
+
+  test.each(["pending", "running", "verifying"] as const)(
+    "経過時間を止めるとき、終わっていないタスク（%s）は、試行が終わっていても時間を出さない",
+    (status) => {
+      // 1 回目の試行は終わったが、タスクは検証や再試行でまだ続く
+      const t = { ...(run.tasks[0] as RunRecord["tasks"][number]), status };
+      t.attempts = [{ attempt: 1, startedAt: at(0), endedAt: at(30) }];
+      expect(taskElapsedMs(t)).toBeUndefined();
+      expect(taskElapsedMs(t, Date.parse(at(100)))).toBe(30_000);
+      const line = formatRun({ ...run, status: "running", tasks: [t] }, { freezeRunning: true })
+        .split("\n")
+        .find((l) => l.startsWith("ok "));
+      expect(line).toMatch(/^ok\s+claude\s+\S+\s+1\s+-\s/);
+      // 終わったタスクは出す
+      expect(taskElapsedMs({ ...t, status: "passed" })).toBe(30_000);
+    },
+  );
+
+  test.each<[string, number]>([
+    ["︐", 0xfe10],
+    ["︙", 0xfe19],
+    ["﹐", 0xfe50],
+    ["﹫", 0xfe6b],
+    ["ꥠ", 0xa960],
+    ["ꥼ", 0xa97c],
+    ["𖿠", 0x16fe0],
+    ["𗀀", 0x17000],
+    ["𘴈", 0x18d08],
+    ["𚿰", 0x1aff0],
+    ["𛀀", 0x1b000],
+    ["𛋻", 0x1b2fb],
+  ])("いつも幅 2 の文字 %s を幅 2 として数える", (ch, code) => {
+    expect(ch.codePointAt(0)).toBe(code);
+    expect(displayWidth(ch)).toBe(2);
+    expect(displayWidth(`a${ch}b`)).toBe(4);
+  });
+
+  test("すぐ外側の文字は幅 1 のまま", () => {
+    for (const code of [0xfe0f, 0xfe1a, 0xfe2f, 0xfe6c, 0xa95f, 0xa97d, 0x16fdf, 0x18d09, 0x1afef, 0x1b2fc]) {
+      expect(displayWidth(String.fromCodePoint(code))).toBe(1);
+    }
+  });
+});

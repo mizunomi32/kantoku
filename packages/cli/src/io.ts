@@ -41,6 +41,11 @@ export interface Io {
    * 省略したときも、分からないものとして扱う
    */
   foreground?: () => boolean | undefined;
+  /**
+   * 見るだけのコマンドが、中断されるなどして途中でやめたときに呼ぶ。まだ書き終わっていない出力
+   * (受け手が読まずに詰まっている分) を待たずに、プロセスを終えてよいことを伝える
+   */
+  abandonOutput?: () => void;
   /** stdout が端末か。端末なら status --watch は画面を描き直す。既定は false (追記する) */
   isTTY?: boolean;
   /** 端末の大きさ。描き直すときに、はみ出す分を切り詰める */

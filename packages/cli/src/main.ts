@@ -4,13 +4,7 @@ import { killAllProcesses } from "@kantoku/core";
 import { main } from "./cli.ts";
 import { describeFatal } from "./fatal.ts";
 import { backpressureWriter } from "./io.ts";
-import {
-  parseForeground,
-  restoreOnSignal,
-  restoreTerminal,
-  resumeTerminal,
-  suspendTerminal,
-} from "./screen.ts";
+import { parseForeground, restoreOnSignal, restoreTerminal, suspendOnSignal } from "./screen.ts";
 
 // 想定していないエラーは、Node のスタックトレースのままではなく、1 行で伝えて終わる (端末も元に戻す)
 const fatal = (error: unknown) => {
@@ -45,13 +39,9 @@ process.on("SIGINT", () => {
 });
 process.on("SIGTERM", () => controller.abort("SIGTERM"));
 
-// Ctrl-Z: 別画面 (status --watch) のままシェルに戻らないよう、元の画面に戻してから止まる。
-// SIGTSTP を受け取ると既定の停止は起きないので、自分に SIGSTOP を送って止まる。fg で戻ったら描き直す
-process.on("SIGTSTP", () => {
-  suspendTerminal();
-  process.kill(process.pid, "SIGSTOP");
-});
-process.on("SIGCONT", () => resumeTerminal());
+// Ctrl-Z: 別画面 (status --watch) のままシェルに戻らないよう、元の画面に戻してから止まる。fg で戻ったら描き直す。
+// シグナルを受けるのは、別画面に切り替えている間だけ (run などは、既定の動作のまま)
+suspendOnSignal(process);
 
 // Ctrl-\ (SIGQUIT) と、端末が閉じたとき (SIGHUP)。別画面のまま終わらないよう、端末を元に戻してから、同じシグナルで終わる
 restoreOnSignal(process);
@@ -81,6 +71,9 @@ const writer = (stream: NodeJS.WriteStream) => (s: string) => {
   if (!closed.has(stream)) stream.write(s);
 };
 
+// 見るだけのコマンドが途中でやめた。書き終わっていない出力を待たずに終わってよい
+let abandonOutput = false;
+
 let code: number;
 try {
   code = await run();
@@ -89,6 +82,9 @@ try {
   code = 1;
 }
 process.exitCode = controller.signal.aborted ? 130 : code;
+// 受け手が読まずに詰まっていると、書きかけの出力が残っていて、プロセスが終わらない。
+// 中断された見るだけのコマンドは、それを待たずに終わる (run は、最後の報告を書き終えるまで待つ)
+if (abandonOutput && controller.signal.aborted) process.exit();
 
 function run(): Promise<number> {
   return main(process.argv.slice(2), {
@@ -100,6 +96,9 @@ function run(): Promise<number> {
       stop: [controller.signal, outputClosed.signal],
     }),
     foreground,
+    abandonOutput: () => {
+      abandonOutput = true;
+    },
     cwd: process.cwd(),
     signal: controller.signal,
     outputClosed: outputClosed.signal,

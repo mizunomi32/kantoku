@@ -194,6 +194,39 @@ describe("main（本物のプロセス）", () => {
     expect(received).toBe(Buffer.byteLength(text));
   });
 
+  test.each<NodeJS.Signals>(["SIGINT", "SIGTERM"])(
+    "logs は、受け手が読まずに詰まっていても、%s で終わる",
+    {
+      timeout: 15_000,
+    },
+    async (signal) => {
+      const repo = await initRepo();
+      const store = openStore(repo);
+      seedRun(store, repo, RUN, [{ id: "shell" }]);
+      store.startAttempt(RUN, "shell", 1, "2026-12-20T10:00:00.000Z");
+      store.updateAttempt(RUN, "shell", 1, { endedAt: "2026-12-20T10:00:01.000Z" });
+      const file = attemptLogPath(repo, RUN, "shell", 1, "agent");
+      await mkdir(path.dirname(file), { recursive: true });
+      // パイプにためておける量よりずっと大きいログ
+      await writeFile(file, `${"x".repeat(1023)}\n`.repeat(8 * 1024));
+
+      // 出力が始まったら、そこから先は読まない
+      const { child, exited } = spawnMain(repo, {}, "logs", "shell");
+      await new Promise((resolve) => child.stdout.once("data", resolve));
+      child.stdout.pause();
+      // パイプがいっぱいになって、書き込みが止まるまで待つ
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(child.exitCode).toBeNull();
+      child.kill(signal);
+      const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+      try {
+        expect(await exited).toEqual({ code: 130, signal: null, stderr: "" });
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  );
+
   test.each<NodeJS.Signals>(["SIGQUIT", "SIGHUP"])(
     "status --watch は %s で、そのシグナルで終わる（終了の仕方を変えない）",
     {
@@ -215,7 +248,6 @@ describe("main（本物のプロセス）", () => {
     const repo = await initRepo();
     const store = openStore(repo);
     seedRun(store, repo, RUN, [{ id: "shell" }]);
-    store.finishRun(RUN, "completed", "2026-12-20T10:00:10.000Z");
 
     // 代わりのプロキシ。届いた要求を記録するだけで、どこにも中継しない
     const proxied: string[] = [];
@@ -241,6 +273,8 @@ describe("main（本物のプロセス）", () => {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         res.write('event: ready\nid: e-0\ndata: {"seq":0}\n\n');
       } else if (req.url === `/api/runs/${RUN}`) {
+        // 状態を取りに来たところで、実行を終える (始めから終わっていると、daemon には繋がない)
+        store.finishRun(RUN, "completed", "2026-12-20T10:00:10.000Z");
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ run: store.getRun(RUN) }));
       } else {
