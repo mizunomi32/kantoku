@@ -8,6 +8,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  type Stats,
   statSync,
 } from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
@@ -141,29 +142,63 @@ function lockFailure(file: string, e: unknown): DaemonLockError {
  * ロックを持って daemon の起動を妨げられるが、ディレクトリに書ける人は、もともと daemon.json もこのファイルも置き換えられる。
  * 逆に作った人だけのものにすると、root で 1 度コマンドを使っただけで持ち主が起動できなくなり、グループで共有するリポジトリでは、
  * 最初の 1 人しか起動できなくなる。sticky の付いたディレクトリでは、書ける人でもほかの人のファイルは消せないので、広げない。
- * 合わせられなくても (権限がない、対応していないファイルシステム)、作った人は使えるので、失敗にはしない
+ * 合わせられなくても (権限がない、対応していないファイルシステム)、作った人は使えるので、失敗にはしない。
+ *
+ * 合わせる相手は、ファイルを実際に作ったディレクトリでなければならない。パスを 2 度たどると、その間に .kantoku/ を
+ * すり替えられて、root だけのディレクトリに作ったファイルを、別のディレクトリの持ち主に渡してしまう。
+ * Node には openat がないので、開いたディレクトリの /proc/self/fd を通して作る。使えない環境では、合わせない
  */
 function createLockFile(file: string): void {
-  let fd: number;
+  const dirFd = openSync(path.dirname(file), constants.O_RDONLY | constants.O_DIRECTORY);
   try {
-    fd = openSync(file, "wx", 0o600);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") return;
-    throw e;
-  }
-  try {
-    const dir = statSync(path.dirname(file));
-    const made = fstatSync(fd);
-    const uid = process.geteuid?.() === 0 ? dir.uid : made.uid;
-    if (uid !== made.uid || dir.gid !== made.gid) fchownSync(fd, uid, dir.gid);
-    // ここに来たのは、グループもディレクトリと同じにできたときだけ
-    if ((dir.mode & 0o1000) === 0) {
-      fchmodSync(fd, 0o600 | (dir.mode & 0o020 ? 0o060 : 0) | (dir.mode & 0o002 ? 0o006 : 0));
+    const dir = fstatSync(dirFd);
+    const through = `/proc/self/fd/${dirFd}`;
+    const pinned = sameFile(through, dir);
+    let fd: number;
+    try {
+      fd = openSync(pinned ? path.join(through, path.basename(file)) : file, "wx", 0o600);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") return;
+      throw e;
     }
+    try {
+      if (pinned) matchDirectory(fd, dir);
+    } finally {
+      closeSync(fd);
+    }
+  } finally {
+    closeSync(dirFd);
+  }
+}
+
+function sameFile(target: string, st: Stats): boolean {
+  try {
+    const found = statSync(target);
+    return found.dev === st.dev && found.ino === st.ino;
+  } catch {
+    return false;
+  }
+}
+
+/** 作ったばかりのファイルの所有者と権限を、それを作ったディレクトリに合わせる */
+function matchDirectory(fd: number, dir: Stats): void {
+  const made = fstatSync(fd);
+  const uid = process.geteuid?.() === 0 ? dir.uid : made.uid;
+  let gid = made.gid;
+  try {
+    if (uid !== made.uid || dir.gid !== made.gid) fchownSync(fd, uid, dir.gid);
+    gid = dir.gid;
+  } catch {
+    // 作った人のもののまま使う
+  }
+  if (dir.mode & 0o1000) return;
+  const others = (dir.mode & 0o002) !== 0;
+  // グループを合わせられなかったファイルを、関係のないグループに広げない (だれでも書けるなら、広げても同じ)
+  const group = others || ((dir.mode & 0o020) !== 0 && gid === dir.gid);
+  try {
+    fchmodSync(fd, 0o600 | (group ? 0o060 : 0) | (others ? 0o006 : 0));
   } catch {
     // 作った人だけのもののまま使う
-  } finally {
-    closeSync(fd);
   }
 }
 

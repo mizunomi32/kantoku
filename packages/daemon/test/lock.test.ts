@@ -146,6 +146,34 @@ test("権限は .kantoku/ に合わせ、そこに書ける人だけが使える
 const root = process.geteuid?.() === 0;
 
 test.skipIf(!root)(
+  "だれでも書けるディレクトリなら、所有者を合わせられない利用者が作っても、だれでも使える",
+  async () => {
+    const dir = path.dirname(daemonLockPath(repo));
+    await mkdir(dir);
+    await chmod(repo, 0o755);
+    await chown(dir, 12345, 12345);
+    const made: string[] = [];
+    // その他に書き込みを許していなければ、合わせられないグループには広げない (0775 は、作る人自身のディレクトリの場合)
+    for (const [mode, owner] of [
+      [0o777, 12345],
+      [0o775, 23456],
+    ] as const) {
+      await chown(dir, owner, 12345);
+      await chmod(dir, mode);
+      const result = await elsewhere(`(() => {
+      process.setgroups([]); process.setgid(23456); process.setuid(23456);
+      return tryDaemonLock(${JSON.stringify(repo)}) ? "locked" : "busy";
+    })()`);
+      expect(result.result).toBe("locked");
+      const st = statSync(daemonLockPath(repo));
+      made.push(`${st.uid}:${st.gid} ${(st.mode & 0o777).toString(8)}`);
+      await rm(daemonLockPath(repo));
+    }
+    expect(made).toEqual(["23456:23456 666", "23456:23456 600"]);
+  },
+);
+
+test.skipIf(!root)(
   "root が作っても、所有者は .kantoku/ と同じにする。もうあるファイルは変えない",
   async () => {
     const dir = path.dirname(daemonLockPath(repo));
