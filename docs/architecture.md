@@ -42,7 +42,7 @@ packages/
   api      … Hono。daemon の状態を返し、SSE / WebSocket で配信する。ビルドした web も配信する
   web      … TanStack Router + Query の SPA
   cli      … コマンドラインから実行・確認する
-  shared   … cli と web の両方で使う処理（SSE の読み取り）。Node にもブラウザにも依存しない
+  shared   … cli と web の両方で使う処理（SSE の読み取り、制御文字の置き換え）。Node にもブラウザにも依存しない
 ```
 
 ### 方針
@@ -499,7 +499,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 | `screen.ts`      | 表示先。端末なら画面の描き直し、端末でなければ変わった行の追記                         |
 | `logs.ts`        | `logs`。ログの場所を決めて出す。追従は daemon の SSE か、ファイルの読み直し            |
 | `stream-json.ts` | Claude Code の `stream-json` の整形                                                    |
-| `sanitize.ts`    | 端末に出す前に、制御文字を見える形に置き換える                                         |
+| `sanitize.ts`    | 端末に出す前に、制御文字を見える形に置き換える（中身は `shared`）                      |
 | `records.ts`     | `status` と `list` の記録を、daemon の API から読む                                    |
 | `run.ts`         | `run` を daemon に任せる。投入、送り直し、進み具合の表示                               |
 | `cancel.ts`      | `cancel`。daemon に実行の取り消しを頼む                                                |
