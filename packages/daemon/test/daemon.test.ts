@@ -90,6 +90,7 @@ describe("startDaemon", () => {
       ok: true,
       scope: "full",
       idempotencyKey: true,
+      web: expect.any(Boolean),
       version: d.info.version,
       repo,
       pid: process.pid,

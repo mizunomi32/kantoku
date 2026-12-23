@@ -36,6 +36,7 @@ import {
   submitRejection,
 } from "./runs.ts";
 import { type StreamLimits, StreamSlots, watchConnection } from "./streams.ts";
+import { webFiles } from "./web.ts";
 
 /** 実行の記録のうち、API が読むもの。daemon は core の Store をそのまま渡す */
 export interface RunReader {
@@ -72,6 +73,11 @@ export interface ApiDeps {
    * 接続の数を制限するサーバーが、これらの接続を切らないようにするためのもの
    */
   onImportantRequest?: (env: unknown) => void;
+  /**
+   * ビルドした画面 (index.html と assets/) の置き場。/api の外で、認証なしで返す。始めに 1 度だけ読む。
+   * 省略するか、index.html がなければ、/api の外は 404 にする
+   */
+  webDir?: string;
 }
 
 /** トークンで許される範囲。read は参照だけ、full はすべて */
@@ -155,6 +161,7 @@ export function createApp(deps: ApiDeps) {
   const logError = deps.logError ?? ((e: unknown) => console.error(e));
   const keepAliveMs = deps.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
   const slots = new StreamSlots(deps.streamLimits);
+  const web = deps.webDir === undefined ? undefined : webFiles(deps.webDir);
 
   /**
    * SSE を始める。SSE のルートは、上限から漏れないよう、必ずこれを使う。
@@ -240,9 +247,16 @@ export function createApp(deps: ApiDeps) {
     })
     // scope は、示されたトークンで許される範囲。参照用のトークンにも repo と pid を返す
     // (実行の記録から repo は分かり、pid だけでは何もできないので、隠しても守れるものがない)
+    // web は、画面を配信しているか。kantoku web が、開ける URL を表示してよいかを決めるのに使う
     // idempotencyKey は、投入の Idempotency-Key を扱うこと。扱わない前の版には、送り直すと二重に登録される
     .get("/health", (c) =>
-      c.json({ ok: true as const, scope: c.get("scope"), idempotencyKey: true as const, ...deps.info }),
+      c.json({
+        ok: true as const,
+        scope: c.get("scope"),
+        idempotencyKey: true as const,
+        web: web !== undefined,
+        ...deps.info,
+      }),
     )
     .get("/runs", (c) => {
       const limit = parseLimit(c.req.query("limit"));
@@ -573,7 +587,10 @@ export function createApp(deps: ApiDeps) {
     // 親のアプリにマウントされると notFound は引き継がれないので、ルートとして 404 を返す
     .all("*", (c) => c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404));
 
-  app.notFound((c) => c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404));
+  // /api の下は上のルートがすべて答えるので、ここに来るのは /api の外だけ
+  app.notFound(
+    (c) => web?.(c) ?? c.json(apiError("not_found", `${c.req.method} ${c.req.path} はありません`), 404),
+  );
   app.onError((err, c) => {
     // 認証より前 (bearerAuth) の例外は、その応答を返す。認証のあとで、記録の読み取りや JSON にする
     // 途中などで投げられた例外は、応答の有無にかかわらず想定外のエラーにする (内部の情報を返さず、記録も残す)

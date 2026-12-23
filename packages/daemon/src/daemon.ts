@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { fileURLToPath } from "node:url";
 import { createAdaptorServer } from "@hono/node-server";
 import { createApp, DEFAULT_STREAM_STALL_MS, type StreamLimits } from "@kantoku/api";
 import {
@@ -24,6 +25,9 @@ import { acquireDaemonLock, claimDaemonFile, type DaemonLock } from "./ownership
 
 export const DEFAULT_HOST = "127.0.0.1";
 
+/** ビルドした画面の置き場。scripts/copy-web.mjs が写す。src から動かしても dist から動かしても、同じ場所を指す */
+export const WEB_DIR = fileURLToPath(new URL("../dist/web", import.meta.url));
+
 export interface DaemonOptions {
   /** 担当するリポジトリ (その中のディレクトリでもよい) */
   repo: string;
@@ -40,6 +44,8 @@ export interface DaemonOptions {
   maxConnections?: number;
   /** 応答を待つか受け取っている接続に、何も届かず、何も送れないまま待つ時間 (ミリ秒)。過ぎたら切る。SSE には streamLimits.stallMs を使う。既定は 5 分 */
   connectionTimeoutMs?: number;
+  /** ビルドした画面の置き場。既定は WEB_DIR。なければ API だけを配信する */
+  webDir?: string;
   /** 起動時の警告などを伝える。省略すると console.error */
   log?: (message: string) => void;
   /** テスト用 */
@@ -213,6 +219,7 @@ async function startOwned(
       events: hub,
       info: { version: VERSION, repo, pid: process.pid },
       ...(opts.streamLimits ? { streamLimits: opts.streamLimits } : {}),
+      webDir: opts.webDir ?? WEB_DIR,
       onImportantRequest: (env) => connections?.hold(env),
       // スタックトレースは複数行。daemon の案内 (2 文字の字下げ) と見分けられるよう、続きの行を深く下げる
       logError: (e) =>
