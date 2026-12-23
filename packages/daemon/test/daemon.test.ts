@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { readFileSync, readlinkSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { type AddressInfo, createServer } from "node:net";
 import path from "node:path";
@@ -11,10 +11,22 @@ import {
   DaemonAlreadyRunningError,
   daemonFilePath,
   findRunningDaemon,
+  ownIdentity,
+  ownStartTime,
+  parseStartTime,
   readDaemonFile,
   writeDaemonFile,
 } from "../src/daemon-file.ts";
 import { config, deadPid, initRepo, task } from "./helpers.ts";
+
+/** リンクの先。なければ undefined (古いカーネルには時刻の名前空間がない) */
+function attemptLink(file: string): string | undefined {
+  try {
+    return readlinkSync(file);
+  } catch {
+    return undefined;
+  }
+}
 
 let repo: string;
 const daemons: Daemon[] = [];
@@ -114,6 +126,96 @@ describe("startDaemon", () => {
     const broken = { pid: 1, host: "h", port: 1, token: "x", readToken: 5, startedAt: "", version: "0" };
     await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
     await writeFile(daemonFilePath(repo), JSON.stringify(broken));
+    expect(await readDaemonFile(repo)).toBeUndefined();
+  });
+
+  test.each([0, 65536, -1, 1.5])("port が %d の daemon.json は、壊れたものとして扱う", async (port) => {
+    const broken = { pid: process.pid, host: "127.0.0.1", port, token: "x", startedAt: "", version: "0" };
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await writeFile(daemonFilePath(repo), JSON.stringify(broken));
+    expect(await readDaemonFile(repo)).toBeUndefined();
+    await writeFile(daemonFilePath(repo), JSON.stringify({ ...broken, port: 65535 }));
+    expect((await readDaemonFile(repo))?.port).toBe(65535);
+  });
+
+  test.skipIf(process.platform !== "linux")(
+    "daemon.json に、プロセスの開始時刻 (/proc の starttime) を残す",
+    async () => {
+      const d = await start();
+      const own = parseStartTime(readFileSync("/proc/self/stat", "utf8"));
+      expect(own).toMatch(/^\d+$/);
+      expect(d.info.startTime).toBe(own);
+      expect((await readDaemonFile(repo))?.startTime).toBe(own);
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "daemon.json に、pid の名前空間とマシンの起動 ID を残す",
+    async () => {
+      const d = await start();
+      expect(d.info.pidNs).toBe(readlinkSync("/proc/self/ns/pid"));
+      expect(d.info.pidNs).toMatch(/^pid:\[\d+\]$/);
+      expect(d.info.bootId).toBe(readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim());
+      expect(d.info.netNs).toBe(readlinkSync("/proc/self/ns/net"));
+      expect(d.info.timeNs).toBe(attemptLink("/proc/self/ns/time"));
+      expect(await readDaemonFile(repo)).toEqual(d.info);
+      expect(ownIdentity()).toMatchObject({ pidNs: d.info.pidNs, bootId: d.info.bootId, procTrusted: true });
+    },
+  );
+
+  test.each(["pidNs", "bootId", "netNs", "timeNs"])(
+    "%s が文字列でない daemon.json は、壊れたものとして扱う",
+    async (key) => {
+      const old = { pid: process.pid, host: "127.0.0.1", port: 1, token: "x", startedAt: "", version: "0" };
+      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+      await writeFile(daemonFilePath(repo), JSON.stringify({ ...old, [key]: 5 }));
+      expect(await readDaemonFile(repo)).toBeUndefined();
+      await writeFile(daemonFilePath(repo), JSON.stringify({ ...old, [key]: "x" }));
+      expect(await readDaemonFile(repo)).toMatchObject({ [key]: "x" });
+    },
+  );
+
+  test.each(["a\nb", "a b", "", "é"])(
+    "トークンが base64url の文字だけでない (%j) daemon.json は、壊れたものとして扱う",
+    async (bad) => {
+      const ok = {
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: 1,
+        token: "aZ0_-",
+        startedAt: "",
+        version: "0",
+      };
+      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+      await writeFile(daemonFilePath(repo), JSON.stringify(ok));
+      expect(await readDaemonFile(repo)).toEqual(ok);
+      await writeFile(daemonFilePath(repo), JSON.stringify({ ...ok, token: bad }));
+      expect(await readDaemonFile(repo)).toBeUndefined();
+      await writeFile(daemonFilePath(repo), JSON.stringify({ ...ok, readToken: bad }));
+      expect(await readDaemonFile(repo)).toBeUndefined();
+    },
+  );
+
+  test("開始時刻は、コマンド名に空白や括弧があっても 22 番目の欄から読む", () => {
+    const rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21";
+    expect(parseStartTime(`42 (node) ${rest}`)).toBe("987654");
+    expect(parseStartTime(`42 (a) b (c d)) ${rest}`)).toBe("987654");
+    expect(parseStartTime("42 (node) S 1 2")).toBeUndefined();
+    expect(parseStartTime("")).toBeUndefined();
+    // /proc がない、または読めないときは、開始時刻なしにする
+    expect(
+      ownStartTime(() => {
+        throw new Error("ENOENT");
+      }),
+    ).toBeUndefined();
+  });
+
+  test("startTime のない daemon.json も読める。文字列でなければ壊れたものとして扱う", async () => {
+    const old = { pid: process.pid, host: "127.0.0.1", port: 1, token: "x", startedAt: "", version: "0" };
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await writeFile(daemonFilePath(repo), JSON.stringify(old));
+    expect(await readDaemonFile(repo)).toEqual(old);
+    await writeFile(daemonFilePath(repo), JSON.stringify({ ...old, startTime: 5 }));
     expect(await readDaemonFile(repo)).toBeUndefined();
   });
 

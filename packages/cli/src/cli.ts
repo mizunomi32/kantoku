@@ -31,12 +31,15 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   kantoku logs <taskId>            タスクの試行のログを表示する（既定: 最新の実行の、最新の試行）
   kantoku list                     過去の実行を一覧する
   kantoku clean <runId>            実行で作った worktree を片付ける
+  kantoku daemon start             daemon（実行を管理し、API を配信する常駐プロセス）を起動する
+  kantoku daemon stop              daemon を止める（動いている実行は中断する）
+  kantoku daemon status            daemon が動いているか、接続先、実行中の実行を表示する
 
 オプション:
   -j, --concurrency <n>   run: 同時に動かすエージェントの数（タスクファイルの値を上書き）
   --dry-run               run: 実行せずに計画だけ表示する
-  --repo <dir>            status / logs / list / clean: 対象のリポジトリ（既定: カレントディレクトリ）
-  --json                  status: JSON で出力する
+  --repo <dir>            status / logs / list / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
+  --json                  status / daemon status: JSON で出力する
   -w, --watch             status: 表示し続ける。端末では画面を描き直し、パイプでは変わった行だけを追記する
   --run <runId>           logs: 対象の実行（既定: 最新）
   --attempt <n>           logs: 対象の試行（既定: 最新）
@@ -48,12 +51,16 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --delete-branches       clean: ブランチも削除する
   --force                 clean: 実行中の記録や、コミットしていない変更、worktree を使っているプロセスがあっても片付ける
                           （使っているプロセスがあれば、pid を警告として表示する）
+  --foreground            daemon start: バックグラウンドにせず、その場で動かす（systemd など向け）
+  --host <address>        daemon start: 待ち受ける IP アドレス（既定: 127.0.0.1。名前は不可）
+  --port <n>              daemon start: 待ち受けるポート（既定: 空いているポート）
+  --max-agents <n>        daemon start: 同時に動かすエージェントの上限（既定: 3）
   -h, --help              このヘルプを表示する
   -v, --version           バージョンを表示する
 
 終了コード:
   0  成功（run はすべてのタスクが成功）
-  1  エラー（設定の誤り、git の失敗など）
+  1  エラー（設定の誤り、git の失敗など）。daemon status は daemon が動いていないとき
   2  run で成功しなかったタスクがある
   130  Ctrl-C で中断した
 `;
@@ -107,6 +114,13 @@ function positiveInt(value: string | undefined, name: string): number | undefine
   return n;
 }
 
+function portNumber(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!/^\d+$/.test(value) || n > 65535) throw new UsageError("--port は 0〜65535 の整数で指定してください");
+  return n;
+}
+
 function timestamp(): string {
   return new Date().toTimeString().slice(0, 8);
 }
@@ -157,6 +171,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       verify: { type: "boolean" },
       follow: { type: "boolean", short: "f" },
       raw: { type: "boolean" },
+      foreground: { type: "boolean" },
+      host: { type: "string" },
+      port: { type: "string" },
+      "max-agents": { type: "string" },
     },
   });
   const [command, arg, ...rest] = positionals;
@@ -408,6 +426,44 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         return kept ? 1 : 0;
       } finally {
         store?.close();
+      }
+    }
+
+    case "daemon": {
+      if (arg !== "start" && arg !== "stop" && arg !== "status") {
+        throw new UsageError(
+          arg
+            ? `不明なコマンドです: daemon ${arg}`
+            : "start / stop / status のどれかを指定してください: kantoku daemon <start|stop|status>",
+        );
+      }
+      const { daemonStart, daemonStatus, daemonStop, hostOption } = await import("./daemon.ts");
+      // Ctrl-C のときだけ、受けたことを伝える。フォアグラウンドの daemon は、シグナルを自分で受ける (releaseSignals)
+      const onAbort = () => {
+        if (io.signal?.reason === "SIGINT") err("\n中断します…（もう一度 Ctrl-C で強制終了）\n");
+      };
+      io.signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        if (arg === "stop") return await daemonStop(await targetRepo(), io);
+        if (arg === "status") return await daemonStatus(await targetRepo(), values.json === true, io);
+        const port = portNumber(values.port);
+        const maxAgents = positiveInt(values["max-agents"], "--max-agents");
+        if (values.host === "") throw new UsageError("--host を指定してください");
+        // 名前とゾーン付きのアドレスは、あとで daemon につなぐ先を 1 つに決められないので受け付けない
+        const host = values.host === undefined ? undefined : hostOption(values.host);
+        if (host && "error" in host) throw new UsageError(host.error);
+        return await daemonStart(
+          await targetRepo(),
+          {
+            foreground: values.foreground === true,
+            ...(host ? { host: host.host } : {}),
+            ...(port !== undefined ? { port } : {}),
+            ...(maxAgents !== undefined ? { maxAgents } : {}),
+          },
+          io,
+        );
+      } finally {
+        io.signal?.removeEventListener("abort", onAbort);
       }
     }
 
