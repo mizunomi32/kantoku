@@ -381,6 +381,17 @@ const IN_PROGRESS: readonly (readonly [string, string])[] = [
   ["BISECT_LOG", "bisect"],
 ];
 
+/** names の印のうち、登録 (admin) に残っている途中の操作の名前。なければ undefined */
+export async function operationInProgress(
+  admin: string,
+  names: readonly string[] = IN_PROGRESS.map(([name]) => name),
+): Promise<string | undefined> {
+  for (const [name, what] of IN_PROGRESS) {
+    if (names.includes(name) && (await pathPresent(path.join(admin, name)))) return what;
+  }
+  return undefined;
+}
+
 /**
  * worktree の登録を消すと失う作業。なければ undefined。確かめられなければ例外を投げる。
  * 安く確かめられるものだけなので、消す直前に毎回呼べる (コミットしていない変更は、git worktree remove が確かめる)
@@ -390,9 +401,8 @@ export async function lostWithRegistration(
   state: Extract<WorktreeState, { kind: "normal" | "missing" }>,
 ): Promise<LostWork | undefined> {
   const { admin } = state;
-  for (const [name, what] of IN_PROGRESS) {
-    if (await pathPresent(path.join(admin, name))) return { kind: "in-progress", what };
-  }
+  const what = await operationInProgress(admin);
+  if (what) return { kind: "in-progress", what };
   try {
     if ((await readdir(path.join(admin, "modules"))).length) return { kind: "submodule" };
   } catch (e) {

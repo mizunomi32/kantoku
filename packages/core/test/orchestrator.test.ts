@@ -306,7 +306,7 @@ describe("runTasks", () => {
     const t = record.tasks[0];
     expect(t).toMatchObject({ status: "error", diff: { files: 1 } });
     expect(t?.error).toMatch(
-      /^検証コマンドを起動できません: spawn .*ENOENT。変更のコミットに失敗しました: git status .*ENOENT。差分の集計に失敗しました: git diff .*ENOENT/,
+      /^検証コマンドを起動できません: spawn .*ENOENT。変更のコミットに失敗しました: git rev-parse .*ENOENT$/,
     );
     expect(t?.attempts).toHaveLength(1);
     expect(t?.attempts[0]?.error).toMatch(/^検証コマンドを起動できません: spawn .*ENOENT$/);
@@ -614,9 +614,9 @@ describe("runTasks", () => {
   test("エージェントを止められず、変更のコミットにも失敗したら、止められなかった理由に続けて書く", async () => {
     // worktree の .git を壊し、git を失敗させる
     const { t, error } = await runUnstoppable("echo a > a.txt; echo broken > .git; sleep 30");
-    expect(t?.error?.startsWith(`${error}。変更のコミットに失敗しました: git status `)).toBe(true);
-    // 差分は 1 度も数えられていない
-    expect(t?.diff).toBeUndefined();
+    expect(t?.error?.startsWith(`${error}。変更のコミットに失敗しました: git rev-parse `)).toBe(true);
+    // コミットはできていないが、差分は worktree の .git を使わずに数えられる
+    expect(t?.diff).toEqual({ files: 0, insertions: 0, deletions: 0, commits: 0 });
     expect(t?.attempts[0]?.error).toBe(error);
     expect(t?.attempts[0]?.endedAt).toBeDefined();
   });

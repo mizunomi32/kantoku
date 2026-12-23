@@ -2,13 +2,12 @@ import { randomBytes } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type AgentAdapter, adapters as defaultAdapters } from "./agents.ts";
+import { type SavedWork, TaskBranch } from "./branch.ts";
 import type { AgentKind, RunConfig, TaskSpec } from "./config.ts";
 import {
   addWorktree,
-  commitAll,
   type DiffStat,
   deleteBranch,
-  diffStat,
   ensureExcluded,
   removeWorktree,
   repoRoot,
@@ -349,59 +348,18 @@ async function skippedVerify(
   };
 }
 
-interface SavedWork {
-  /** 数え直した差分。数え直せなければ、前に数えたもの (previous) */
-  diff?: DiffStat;
-  /** コミットか集計に失敗したときの理由。両方なら両方 */
-  problem?: string;
-}
-
-/**
- * エージェントか検証が終わったあとに、それまでの変更をコミットして、差分を数え直す。
- * git が失敗しても例外にしない。先に決まっている理由 (時間切れ、止められないプロセスの pid など) と前の差分を、
- * 呼び出し側が結果に残せるようにするため。problem は、先の理由に続けて書く。
- * エージェントや検証が自分でコミットしていることもあるので、kantoku がコミットしたか、できたかによらず必ず数え直す。
- * previous は、これより前 (前の試行を含む) に数えた差分で、数え直せなかったときだけ使う
- */
-async function saveWork(
-  worktree: string,
-  baseCommit: string,
-  message: string,
-  previous?: DiffStat,
-): Promise<SavedWork> {
-  let diff = previous;
-  let commitProblem: string | undefined;
-  let countProblem: string | undefined;
-  try {
-    await commitAll(worktree, message);
-  } catch (e) {
-    commitProblem = `変更のコミットに失敗しました: ${messageOf(e)}`;
-  }
-  try {
-    diff = await diffStat(worktree, baseCommit);
-  } catch (e) {
-    countProblem = `差分の集計に失敗しました: ${messageOf(e)}`;
-  }
-  const problem = joinReasons(commitProblem, countProblem);
-  return { ...(diff ? { diff } : {}), ...(problem ? { problem } : {}) };
-}
-
 /**
  * 試行の終わり方 (status と、その理由の error) に、保存の結果を合わせる。
  * git が失敗しても、終わり方は変えない。理由があれば git の失敗をその後ろに書き、なければ git の失敗だけを書く
  */
 function withSaved(status: TaskStatus, error: string | undefined, saved: SavedWork): TaskResult {
   const reason = joinReasons(error, saved.problem);
-  return { status, ...(saved.diff ? { diff: saved.diff } : {}), ...(reason ? { error: reason } : {}) };
-}
-
-/** worktree の HEAD。worktree がなければ undefined */
-async function headCommit(worktree: string): Promise<string | undefined> {
-  try {
-    return await resolveCommit(worktree, "HEAD");
-  } catch {
-    return undefined;
-  }
+  return {
+    status,
+    ...(saved.commit ? { commit: saved.commit } : {}),
+    ...(saved.diff ? { diff: saved.diff } : {}),
+    ...(reason ? { error: reason } : {}),
+  };
 }
 
 /**
@@ -658,14 +616,16 @@ interface RunnerContext {
 
 interface TaskResult {
   status: TaskStatus;
+  /** 作業のあるコミット。passed なら、タスクのブランチに入っていることを確かめたもの */
+  commit?: string;
   diff?: DiffStat;
   error?: string;
 }
 
 class TaskRunner {
   private readonly c: RunnerContext;
-  /** worktree を作れたタスク */
-  private readonly created = new Set<string>();
+  /** worktree を作れたタスクの、作業を置くブランチ */
+  private readonly branches = new Map<string, TaskBranch>();
   /** どれかのタスクが失敗を投げた。共有の枠を待っていたタスクも、試行を始めない */
   private failed = false;
   /** 失敗したら、共有の枠の待ち行列からこの実行のタスクを外す (ほかの実行の枠が空くのを待たずに返すため) */
@@ -719,16 +679,14 @@ class TaskRunner {
       if (typeof e === "object" && e !== null && storeFailures.has(e)) throw e;
       result = { status: "error", error: (e as Error).message };
     }
-    const commit = this.created.has(task.id)
-      ? await headCommit(worktreePath(this.c.repo, runId, task.id))
-      : undefined;
+    const { commit = await this.branches.get(task.id)?.head(), ...outcome } = result;
     store.updateTask(runId, task.id, {
       status: result.status,
       ...(commit ? { commit } : {}),
       ...(result.diff ? { diff: result.diff } : {}),
       ...(result.error ? { error: result.error } : {}),
     });
-    emit({ type: "task.finished", taskId: task.id, ...result });
+    emit({ type: "task.finished", taskId: task.id, ...outcome });
   }
 
   private async attempts(task: TaskSpec): Promise<TaskResult> {
@@ -763,7 +721,8 @@ class TaskRunner {
       storeFailures.add(err);
       throw err;
     }
-    this.created.add(task.id);
+    const work = await TaskBranch.open(repo, worktree, branch, baseCommit);
+    this.branches.set(task.id, work);
 
     // 時間上限は 1 回の試行 (エージェントと検証の合計) にかける
     let deadline = 0;
@@ -853,7 +812,7 @@ class TaskRunner {
         agentRes.spawnError ? `エージェントを起動できません: ${agentRes.spawnError}` : undefined,
         agentIoError,
       );
-      const saved = await saveWork(worktree, baseCommit, agentCommit, last.diff);
+      const saved = await work.save(agentCommit, last.diff ? { previous: last.diff } : {});
       /** 検証をせずに、この試行でタスクを終える */
       const finish = (status: TaskStatus, error?: string): TaskResult => {
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
@@ -918,7 +877,11 @@ class TaskRunner {
       // 検証がファイルを書き換えることもある (フォーマッターなど)。
       // 合格した内容とブランチを一致させ、中断や時間切れのときも変更を残すため、ここでもコミットする
       const verifyCommit = `kantoku: ${task.id} (attempt ${attempt}, verify)`;
-      const verified = await saveWork(worktree, baseCommit, verifyCommit, saved.diff);
+      const verified = await work.save(verifyCommit, {
+        previous: saved.diff,
+        // 検証がブランチを巻き戻すなどすると、合格しても、エージェントの作業がブランチに残っていない
+        ...(saved.commit ? { must: saved.commit } : {}),
+      });
       if (verifyIoError) return withSaved("error", verifyIoError, verified);
 
       // 検証のあとのコミットや差分の計算を待つ間に中断されることもあるので、いまの状態も読み直す

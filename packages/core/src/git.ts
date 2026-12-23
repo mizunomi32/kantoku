@@ -234,12 +234,21 @@ export async function deleteBranch(repo: string, branch: string, budget?: RetryB
 }
 
 /** kantoku がコミットするときの作者 */
-const COMMITTER = ["-c", "user.name=kantoku", "-c", "user.email=kantoku@users.noreply.github.com"];
+export const COMMITTER = ["-c", "user.name=kantoku", "-c", "user.email=kantoku@users.noreply.github.com"];
 
-/** 未コミットの変更をすべてコミットする。コミットしたら true */
-export async function commitAll(worktree: string, message: string): Promise<boolean> {
+/**
+ * 未コミットの変更をすべてコミットする。コミットしたら true。
+ * merging は、merge の途中か。変更がなくても、コミットして merge を終える (相手のコミットを履歴に入れるため)。
+ * check は、コミットするときだけ、その前に呼ぶ。例外を投げたらコミットしない
+ */
+export async function commitAll(
+  worktree: string,
+  message: string,
+  opts: { merging?: boolean; check?: () => Promise<unknown> } = {},
+): Promise<boolean> {
   const status = await git(worktree, ["status", "--porcelain", "--untracked-files=normal"]);
-  if (!status) return false;
+  if (!status && !opts.merging) return false;
+  await opts.check?.();
   await git(worktree, ["add", "-A"]);
   // エージェントの作業を記録するのが目的なので、リポジトリのフックは走らせない。
   // --no-verify では prepare-commit-msg などが止まらないため、フックの場所ごと無効にする
@@ -262,9 +271,9 @@ export interface DiffStat {
   commits: number;
 }
 
-/** base コミットから worktree の HEAD までの変更量 */
-export async function diffStat(worktree: string, base: string): Promise<DiffStat> {
-  const numstat = await git(worktree, ["diff", "--numstat", `${base}..HEAD`]);
+/** base コミットから head (省略すると worktree の HEAD) までの変更量 */
+export async function diffStat(worktree: string, base: string, head = "HEAD"): Promise<DiffStat> {
+  const numstat = await git(worktree, ["diff", "--numstat", `${base}..${head}`]);
   let files = 0;
   let insertions = 0;
   let deletions = 0;
@@ -276,6 +285,6 @@ export async function diffStat(worktree: string, base: string): Promise<DiffStat
     insertions += Number(add) || 0;
     deletions += Number(del) || 0;
   }
-  const commits = Number(await git(worktree, ["rev-list", "--count", `${base}..HEAD`]));
+  const commits = Number(await git(worktree, ["rev-list", "--count", `${base}..${head}`]));
   return { files, insertions, deletions, commits };
 }
