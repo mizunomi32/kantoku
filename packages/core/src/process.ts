@@ -222,7 +222,9 @@ export function processesUsingDirs(
   /** hits に、target を中に含むディレクトリの番号を足す */
   const match = (target: string, hits: Set<number>) => {
     reals.forEach((real, i) => {
-      if (target === real || target.startsWith(`${real}${path.sep}`)) hits.add(i);
+      // ルートだけは、初めから区切りで終わっている
+      const prefix = real.endsWith(path.sep) ? real : `${real}${path.sep}`;
+      if (target === real || target.startsWith(prefix)) hits.add(i);
     });
   };
   /** base (/proc/<pid> か /proc/<pid>/task/<tid>) の cwd を調べる */

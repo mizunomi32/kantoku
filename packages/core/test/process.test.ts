@@ -566,6 +566,12 @@ describe("processesUsingDir", () => {
     expect(processesUsingDir(wt, root)).toEqual([20, 22, 24, 28]);
   });
 
+  test("ルートを渡しても、その中を使うプロセスを見つける", () => {
+    const root = fakeProc({ [process.pid]: { cwd: "/" }, 10: { cwd: "/usr" }, 11: {} });
+    expect(processesUsingDir("/", root)).toContain(10);
+    expect(processesUsingDir("/", root)).not.toContain(11);
+  });
+
   test("processesUsingDirs は、いくつものディレクトリを 1 度の読み取りで調べる", () => {
     const a = path.join(dir, "a");
     const b = path.join(dir, "b");

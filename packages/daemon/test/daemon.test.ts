@@ -159,7 +159,7 @@ describe("startDaemon", () => {
   });
 
   test("起動時の片付けは、この daemon のプロセスが動かしている実行には触れない", async () => {
-    // 片付けは daemon.json を公開したあとに行うので、その前に API から投入された実行がありうる
+    // 同じプロセスで runTasks などを使っていれば、起動の前から動いている実行がありうる
     seedOrphan("mine", process.pid);
     seedOrphan();
     const d = await start();
