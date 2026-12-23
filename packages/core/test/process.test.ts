@@ -320,6 +320,18 @@ describe("runProcess", () => {
     }
   });
 
+  test("止まったログをあきらめる知らせが例外を投げても、ログを閉じて結果を返す", async () => {
+    const log = Object.assign(new Writable({ write() {} }), {
+      bytesWritten: 0,
+      onStalled: () => {
+        throw new Error("知らせられません");
+      },
+    });
+    const res = await runProcess(sh("echo hi"), opts({ closeGraceMs: 100, openLog: () => log }));
+    expect(res.logError).toContain("進みません");
+    expect(log.destroyed).toBe(true);
+  });
+
   test("ログの書き込みが進まないまま止まったら、待ち続けずにログのエラーとして返す", async () => {
     // 読み手のいない FIFO は、開く段階で止まったままになる (止まったファイルシステムにあたる)
     const fifo = path.join(dir, "stuck.fifo");
@@ -1508,21 +1520,56 @@ describe("シグナルを送れないプロセス", () => {
 
       test("書き続けて終わらなくても、期限の何回分かで、読むのをやめて返す", async () => {
         const pidFile = path.join(dir, "endless.pid");
+        const log = slowLog();
+        // 書き込みを待つ間に、メモリーに溜めた量の最大
+        let most = 0;
+        const write = log.write.bind(log) as (chunk: Buffer) => boolean;
+        log.write = ((chunk: Buffer) => {
+          const ok = write(chunk);
+          most = Math.max(most, log.writableLength);
+          return ok;
+        }) as typeof log.write;
         try {
           const res = await runProcess(
             sh(
               `setsid timeout 25 sh -c 'echo $$ > ${pidFile}; exec yes' & while [ ! -s ${pidFile} ]; do sleep 0.02; done`,
             ),
-            opts({ closeGraceMs: 300, openLog: slowLog }),
+            opts({ closeGraceMs: 300, openLog: () => log }),
           );
           expect(res).toMatchObject({ exitCode: 0, outputCut: true, outputCutReason: OUTPUT_CUT_REASON });
           // ログは進んでいるので、止まったことにはしない
           expect(res.logError).toBeUndefined();
+          expect(most).toBeLessThan(2 * 1024 * 1024);
         } finally {
           // 空のファイルを pid 0 (自分のグループ) と読まない
           const writer = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
           if (writer > 1 && isAlive(writer)) process.kill(writer, "SIGKILL");
         }
+      }, 30_000);
+
+      test("ログの書き込みが遅いだけなら、残った出力を最後まで読む", async () => {
+        // 600 KB を書くのに 4 秒ほどかかるログ。どの 1 秒の間にも、書き込みは進む
+        const log = Object.assign(
+          new Writable({
+            write(chunk: Buffer, _encoding, callback) {
+              setTimeout(() => {
+                log.bytesWritten += chunk.length;
+                callback();
+              }, chunk.length / 150);
+            },
+          }),
+          { bytesWritten: 0 },
+        );
+        const ready = path.join(dir, "ready");
+        const res = await runProcess(
+          sh(
+            `setsid sh -c 'echo > ${ready}; head -c 600000 /dev/zero; echo last' & while [ ! -e ${ready} ]; do sleep 0.02; done`,
+          ),
+          opts({ closeGraceMs: 1_000, openLog: () => log }),
+        );
+        expect(res.outputCut).toBeUndefined();
+        expect(res.logError).toBeUndefined();
+        expect(res.tail).toContain("last");
       }, 30_000);
 
       test("イベントループが止まっている間に届いた出力を、多くても最後まで読む", async () => {

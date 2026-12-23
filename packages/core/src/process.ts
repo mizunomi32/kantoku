@@ -101,7 +101,11 @@ function reasonOf(e: unknown, fallback: string): string {
 
 /** 書き込みの進まないログをあきらめる */
 function abandonLog(log: LogSink): void {
-  log.onStalled?.();
+  try {
+    log.onStalled?.();
+  } catch {
+    // 知らせるだけなので、失敗しても、ログを閉じて先へ進む
+  }
   log.destroy();
 }
 
@@ -260,6 +264,12 @@ const HEAD_EVENTS = 20;
 
 /** 先頭が終わったあと、出力が閉じるのを closeGraceMs ずつ待つ回数の上限 */
 const MAX_CLOSE_WAITS = 3;
+
+/**
+ * 先頭が終わったあとに、ログの書き込みを待たずに読んでおく量 (バイト)。書き込みが遅いだけなら、残りの出力を読み切れるように。
+ * パイプに残りうる量 (数百 KB) より大きくして、残った子がいなければ、ログが止まっていても出力が閉じるようにする
+ */
+const EXIT_BACKLOG = 1024 * 1024;
 
 /** グループに誰もいなくなったかを確かめる間隔 (ミリ秒) */
 const GONE_POLL_MS = 20;
@@ -929,11 +939,14 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     };
     const writeLog = (chunk: Buffer) => {
       if (logError) return;
-      if (!log.write(chunk) && !draining) {
-        draining = true;
-        drains++;
+      // 先頭が終わると、Node は止めていた読み込みを再開する。書き続ける子がいてもメモリーに溜まり続けないよう、また止める
+      if (!log.write(chunk) && (!leaderExited || log.writableLength > EXIT_BACKLOG)) {
         for (const s of streams) s.pause();
-        log.once("drain", resumeReading);
+        if (!draining) {
+          draining = true;
+          drains++;
+          log.once("drain", resumeReading);
+        }
       }
       watchWrites();
     };
@@ -958,6 +971,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let logFinished = false;
     /** 届いた出力のバイト数 */
     let received = 0;
+    /** 先頭のプロセスが終わった */
+    let leaderExited = false;
     /** ログの書き込み待ちで読むのを止めた回数 */
     let drains = 0;
     /**
@@ -1089,6 +1104,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
 
     // 出力を受け継いだ孫プロセスが残ると、パイプが閉じず close が来ない。先頭が終わった時点でグループごと止める
     child.on("exit", (code, signal) => {
+      leaderExited = true;
       // 止められずに結果を返したあとで終わった。結果はもう変えられない
       if (exit) return;
       // 先頭が終わったあとは時間切れにしない。出力を待つ間に上限を過ぎても、正常な終了を timeout にしない
@@ -1148,10 +1164,9 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
           afterConfirm = giveUp;
           return;
         }
-        if (arrived && waits < MAX_CLOSE_WAITS) return waitClose();
         const stalled =
           draining && atStart.draining && atStart.drains === drains && atStart.written === log.bytesWritten;
-        if (draining && !stalled && waits < MAX_CLOSE_WAITS) return waitClose();
+        if ((arrived || draining) && !stalled && waits < MAX_CLOSE_WAITS) return waitClose();
         // 書き込みも closeGraceMs の間まったく進まない (ファイルシステムが止まったなど) なら、2 つのことが起きている。
         // - 出力が閉じていない。ログが進まないだけなら、先頭が終わったときに Node が出力の読み込みを再開するので、
         //   出力は閉じる。閉じないのは、出力を開いたまま残った子がいるから
