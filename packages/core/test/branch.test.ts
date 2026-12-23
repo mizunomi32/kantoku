@@ -550,8 +550,9 @@ describe("利用者の作業ツリーに触れない", () => {
   });
 
   test("worktree の索引を利用者の索引へのリンクに替えても、書き換えない", async () => {
+    // 中身は同じで日時だけが違うと、git status は、ついでに索引を書き直そうとする
     const t = await run(
-      `echo x > x; D=$(git rev-parse --git-dir); rm "$D/index"; ln -s ${q(path.join(repo, ".git", "index"))} "$D/index"`,
+      `touch -d 2001-01-01 ${q(path.join(repo, "README.md"))} README.md; echo x > x; D=$(git rev-parse --git-dir); rm "$D/index"; ln -s ${q(path.join(repo, ".git", "index"))} "$D/index"`,
     );
     await expectUntouched();
     expect(t.status).toBe("error");
@@ -847,7 +848,7 @@ describe("submodule の中を変えたとき", () => {
     ["初期化していない", "true"],
     ["初期化しただけ", init],
     ["無視するファイルだけができた", `${init}; echo x > sub/x.o`],
-    ["中でコミットした", `${init}; cd sub; ${commit("s")}; cd ..`],
+    ["中でコミットした", `${init}; cd sub; git config user.name t; git config user.email t@example.com; ${commit("s")}; cd ..`],
     [
       "取り出しただけで変更とみなされるファイルがある",
       `${init}; touch -d 2001-01-01 sub/crlf; git -C sub status --short | grep -q crlf`,

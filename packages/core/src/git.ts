@@ -300,7 +300,9 @@ export async function dirtySubmodules(worktree: string, env?: NodeJS.ProcessEnv)
 
 /** git status の 1 行。submodule は「S...」の 4 文字、ふつうのファイルは「N...」 */
 async function changedEntries(worktree: string, env?: NodeJS.ProcessEnv) {
-  const args = ["status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=normal"];
+  // 読むだけにする。既定では、ついでに索引を書き直すことがあり、利用者の索引へのリンクに替えられていると、それを書き換える
+  const read = ["--no-optional-locks", "status", "--porcelain=v2"];
+  const args = [...read, "-z", "--no-renames", "--untracked-files=normal"];
   return (await git(worktree, args, env))
     .split("\0")
     .filter(Boolean)
