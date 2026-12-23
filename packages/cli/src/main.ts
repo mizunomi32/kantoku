@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { killAllProcesses } from "@kantoku/core";
 import { main } from "./cli.ts";
-import { lookupPending } from "./daemon.ts";
 
 const controller = new AbortController();
 let interrupts = 0;
@@ -34,7 +33,4 @@ const code = await main(process.argv.slice(2), {
 });
 // フォアグラウンドの daemon はシグナルを自分で受けて止まる。強制終了のときは停止の処理が残っていても終える
 if (released) process.exit(code);
-const exitCode = controller.signal.aborted ? 130 : code;
-// 時間切れや中断で待つのをやめた名前の解決が裏で続いていると、プロセスが終わらない。結果はもう出したので終える
-if (lookupPending()) process.exit(exitCode);
-process.exitCode = exitCode;
+process.exitCode = controller.signal.aborted ? 130 : code;

@@ -15,7 +15,7 @@ import {
   VERSION,
 } from "@kantoku/core";
 import { DEFAULT_HOST, DEFAULT_MAX_AGENTS } from "@kantoku/daemon";
-import { type DaemonHooks, daemonStart, daemonStatus, daemonStop } from "./daemon.ts";
+import { type DaemonHooks, daemonStart, daemonStatus, daemonStop, hostOption } from "./daemon.ts";
 import { formatEvent, formatRun, formatRunList, formatTable } from "./format.ts";
 
 export interface Io {
@@ -52,7 +52,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --delete-branches       clean: ブランチも削除する
   --force                 clean: 実行中の記録や、コミットしていない変更があっても片付ける
   --foreground            daemon start: バックグラウンドにせず、その場で動かす（systemd など向け）
-  --host <host>           daemon start: 待ち受けるアドレス（既定: ${DEFAULT_HOST}）
+  --host <address>        daemon start: 待ち受ける IP アドレス（既定: ${DEFAULT_HOST}。名前は不可）
   --port <n>              daemon start: 待ち受けるポート（既定: 空いているポート）
   --max-agents <n>        daemon start: 同時に動かすエージェントの上限（既定: ${DEFAULT_MAX_AGENTS}）
   -h, --help              このヘルプを表示する
@@ -325,15 +325,14 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           const port = portNumber(values.port);
           const maxAgents = positiveInt(values["max-agents"], "--max-agents");
           if (values.host === "") throw new UsageError("--host を指定してください");
-          // ゾーン付きのアドレス (fe80::1%eth0 など) は、あとで daemon につなぐ URL にできない
-          if (values.host?.includes("%")) {
-            throw new UsageError("--host にゾーン（%）付きのアドレスは指定できません");
-          }
+          // 名前とゾーン付きのアドレスは、あとで daemon につなぐ先を 1 つに決められないので受け付けない
+          const host = values.host === undefined ? undefined : hostOption(values.host);
+          if (host && "error" in host) throw new UsageError(host.error);
           return daemonStart(
             await targetRepo(),
             {
               foreground: values.foreground === true,
-              ...(values.host !== undefined ? { host: values.host } : {}),
+              ...(host ? { host: host.host } : {}),
               ...(port !== undefined ? { port } : {}),
               ...(maxAgents !== undefined ? { maxAgents } : {}),
             },

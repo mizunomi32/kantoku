@@ -1,7 +1,19 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { constants, readFileSync } from "node:fs";
-import { access, appendFile, chmod, mkdir, open, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  appendFile,
+  chmod,
+  mkdir,
+  open,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { createServer, type Server } from "node:net";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
@@ -18,6 +30,7 @@ import {
   daemonLogPath,
   daemonUrl,
 } from "../src/daemon.ts";
+import { type DaemonGet, daemonGet } from "../src/daemon-http.ts";
 import { cli, initRepo, tempDir } from "./helpers.ts";
 
 let repo: string;
@@ -27,8 +40,28 @@ const servers: Server[] = [];
 /** テストが作った FIFO。書き手として開こうとして止まった処理を、afterEach で読み手になって解く */
 const fifos: string[] = [];
 
+/** CLI が daemon の API に送った GET (どれもトークン付き)。fakeGet を入れると、本当には送らずにその応答を使う */
+let gets: { url: string; token: string }[] = [];
+let fakeGet: ((url: string) => Promise<unknown>) | undefined;
+const recordingGet: DaemonGet = (url, token, opts) => {
+  gets.push({ url, token });
+  return fakeGet ? fakeGet(url) : daemonGet(url, token, opts);
+};
+/** トークンを送った宛先 (host:port) を、送った順に、重複を除いて返す */
+function tokenHosts(): string[] {
+  const hosts: string[] = [];
+  for (const { url, token } of gets) {
+    expect(token).toBe(FAKE_TOKEN);
+    const host = new URL(url).host;
+    if (!hosts.includes(host)) hosts.push(host);
+  }
+  return hosts;
+}
+
 beforeEach(async () => {
   repo = await initRepo();
+  gets = [];
+  fakeGet = undefined;
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -84,11 +117,6 @@ async function ended(pid: number): Promise<void> {
 /** テストは、動かしているマシンのインターフェースに左右されないよう、決まった一覧を使う */
 const LOOPBACKS = ["127.0.0.1", "::1"];
 
-/** テストは本物の DNS を使わない。名前を解決するテストは resolveHost を渡す */
-const noDns = async (host: string): Promise<string[]> => {
-  throw new Error(`テストで名前を解決しようとしました: ${host}`);
-};
-
 /** daemon のコマンドを呼ぶ。起動したプロセスは pids に控える */
 async function daemonCli(args: string[], hooks: DaemonHooks = {}, signal?: AbortSignal) {
   let stdout = "";
@@ -97,7 +125,7 @@ async function daemonCli(args: string[], hooks: DaemonHooks = {}, signal?: Abort
     cwd: repo,
     stdout: (s) => (stdout += s),
     stderr: (s) => (stderr += s),
-    daemon: { onSpawn: (pid) => pids.add(pid), resolveHost: noDns, interfaces: () => LOOPBACKS, ...hooks },
+    daemon: { onSpawn: (pid) => pids.add(pid), interfaces: () => LOOPBACKS, get: recordingGet, ...hooks },
     ...(signal ? { signal } : {}),
   };
   const code = await main(["daemon", ...args], io);
@@ -163,12 +191,20 @@ const FAKE_TOKEN = "t".repeat(43);
  * daemon のふりをするプロセス。トークン付きの /api/health に自分の pid を答える。
  * SIGTERM を exitAfter 回受けると、daemon.json を消さずに終わる
  */
-async function fakeDaemon(exitAfter: number, claimPid?: number): Promise<{ child: Child; info: DaemonInfo }> {
+async function fakeDaemon(
+  exitAfter: number,
+  claimPid?: number,
+  runsFail = false,
+): Promise<{ child: Child; info: DaemonInfo }> {
   const child = await spawnReady(`
     const http = require("node:http");
     const server = http.createServer((req, res) => {
       if (req.headers.authorization !== "Bearer ${FAKE_TOKEN}") {
         res.statusCode = 401;
+        return res.end("{}");
+      }
+      if (${runsFail} && req.url !== "/api/health") {
+        res.statusCode = 500;
         return res.end("{}");
       }
       res.setHeader("content-type", "application/json");
@@ -818,9 +854,6 @@ describe("daemon.log", () => {
 });
 
 describe("start の --host", () => {
-  const failing = async () => {
-    throw Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" });
-  };
   let spawned: boolean;
   const hooks = (extra: DaemonHooks = {}): DaemonHooks => ({
     onSpawn: (pid) => {
@@ -833,19 +866,32 @@ describe("start の --host", () => {
     spawned = false;
   });
 
-  test.each([
-    ["バックグラウンド", []],
-    ["--foreground", ["--foreground"]],
-  ])("%s: 解決できない名前は、何も起動せずにエラーにする", async (_name, flags) => {
-    const res = await daemonCli(
-      ["start", ...flags, "--host", "nonexistent.invalid"],
-      hooks({ resolveHost: failing }),
-    );
-    expect(res.code).toBe(1);
-    expect(res.stderr).toContain("エラー: --host nonexistent.invalid を解決できません");
-    expect(res.stderr).not.toMatch(/^\s+at /m);
-    expect(spawned).toBe(false);
-    expect(await exists(daemonFilePath(repo))).toBe(false);
+  // 名前は、CLI が解決したアドレスと daemon が待ち受けたアドレスが同じとは限らないので受け付けない
+  test.each(["daemon.example", "nonexistent.invalid", "my-host", "local host"])(
+    "名前 %j は使い方の誤りにして、何も起動しない",
+    async (host) => {
+      for (const flags of [[], ["--foreground"]]) {
+        const res = await daemonCli(["start", ...flags, "--host", host], hooks());
+        expect(res.code).toBe(1);
+        expect(res.stderr).toContain("--host には IP アドレスを指定してください");
+        expect(res.stderr).toContain(host);
+      }
+      expect(spawned).toBe(false);
+      expect(gets).toEqual([]);
+      expect(await exists(daemonFilePath(repo))).toBe(false);
+    },
+  );
+
+  test.each(["localhost", "LocalHost"])("%s だけは 127.0.0.1 に読み替えて起動する", async (host) => {
+    const started = await daemonCli(["start", "--host", host]);
+    expect(started).toMatchObject({ code: 0, stderr: "" });
+    const info = await readDaemonFile(repo);
+    expect(info?.host).toBe("127.0.0.1");
+    expect(started.stdout).toContain(`http://127.0.0.1:${info?.port}`);
+    // つないだのも 127.0.0.1 だけ
+    expect([...new Set(gets.map((g) => new URL(g.url).hostname))]).toEqual(["127.0.0.1"]);
+    expect(await status()).toMatchObject({ running: true, responding: true, host: "127.0.0.1" });
+    expect((await daemonCli(["stop"])).code).toBe(0);
   });
 
   test.each([
@@ -860,16 +906,6 @@ describe("start の --host", () => {
     expect(res.stderr).toContain("エラー: --host 203.0.113.9 は、このマシンのアドレスではありません");
     expect(spawned).toBe(false);
     expect(await exists(daemonFilePath(repo))).toBe(false);
-  });
-
-  test("名前が、このマシンのものでないアドレスにも解決されるなら断る", async () => {
-    const res = await daemonCli(
-      ["start", "--host", "daemon.example"],
-      hooks({ resolveHost: async () => ["127.0.0.1", "203.0.113.9"], interfaces: () => [] }),
-    );
-    expect(res.code).toBe(1);
-    expect(res.stderr).toContain("--host daemon.example は、このマシンのアドレスではありません");
-    expect(spawned).toBe(false);
   });
 
   test.each(["fe80::1%eth0", "127.0.0.1%x"])("ゾーン付きのアドレス %s は使い方の誤りにする", async (host) => {
@@ -914,9 +950,9 @@ describe("アドレスの書き方", () => {
     await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
     await writeFile(daemonFilePath(repo), JSON.stringify(info));
     // 本当にはつながない
-    const fetched = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("つながない"));
+    fakeGet = () => Promise.reject(new Error("つながない"));
     const res = await daemonCli(["status", "--json"], { interfaces: () => INTERFACES });
-    const urls = fetched.mock.calls.map(([url]) => String(url)).sort();
+    const urls = gets.map((g) => g.url).sort();
     return { status: JSON.parse(res.stdout) as DaemonStatus, urls, info };
   }
   const health = (...hosts: string[]) => hosts.map((h) => `http://${h}:4321/api/health`).sort();
@@ -959,7 +995,7 @@ describe("アドレスの書き方", () => {
       const info = { ...fakeInfo(child.pid, 4321), host };
       await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
       await writeFile(daemonFilePath(repo), JSON.stringify(info));
-      const fetched = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("つながない"));
+      fakeGet = () => Promise.reject(new Error("つながない"));
       const { kill, calls } = recordingKill();
       const hooks = { kill, interfaces: () => INTERFACES, verifyTimeoutMs: 300 };
       const shown = await daemonCli(["status"], hooks);
@@ -971,7 +1007,7 @@ describe("アドレスの書き方", () => {
       expect(stopped.code).toBe(1);
       expect(stopped.stderr).toContain("ゾーン (%) 付きのアドレス");
       expect((await daemonCli(["start"], hooks)).code).toBe(1);
-      expect(fetched).not.toHaveBeenCalled();
+      expect(gets).toEqual([]);
       expect(calls).toEqual([]);
       expect(await readDaemonFile(repo)).toEqual(info);
     },
@@ -994,47 +1030,38 @@ describe("アドレスの書き方", () => {
 
 describe("トークンを送る先", () => {
   // daemon が待ち受けていないアドレスの同じポートは、このマシンのほかの利用者が待ち受けられる。そこへトークンを送らない
-  const failure = (code: string) =>
-    Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
+  const failure = (code: string) => Object.assign(new Error(code), { code });
+  const refused = () => Promise.reject(failure("ECONNREFUSED"));
+  const missing = () => Promise.reject(failure("EADDRNOTAVAIL"));
 
   /** host を変えた daemon.json に対して status と stop を動かし、トークンを付けた要求の宛先を順に返す */
-  async function tokenSentTo(host: string, hooks: DaemonHooks, respond: () => Promise<Response>) {
+  async function tokenSentTo(host: string, hooks: DaemonHooks, respond: (url: string) => Promise<unknown>) {
     const child = await spawnReady("console.log('ready'); setInterval(() => {}, 1000)");
     const info = { ...fakeInfo(child.pid, 4321), host };
     await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
     await writeFile(daemonFilePath(repo), JSON.stringify(info));
-    const fetched = vi.spyOn(globalThis, "fetch").mockImplementation(respond);
+    gets = [];
+    fakeGet = respond;
     const { kill, sent } = recordingKill();
     const shown = await daemonCli(["status", "--json"], hooks);
     expect(shown.code).toBe(1);
     expect((await daemonCli(["stop"], { verifyTimeoutMs: 200, kill, ...hooks })).code).toBe(1);
     expect(sent()).toEqual([]);
-    const hosts: string[] = [];
-    for (const [url, init] of fetched.mock.calls) {
-      // どの要求にもトークンが付いている
-      expect(init?.headers).toMatchObject({ authorization: `Bearer ${FAKE_TOKEN}` });
-      const target = new URL(String(url)).host;
-      if (!hosts.includes(target)) hosts.push(target);
-    }
-    return hosts;
+    expect(gets.length).toBeGreaterThan(1);
+    return tokenHosts();
   }
-
-  const refused = () => Promise.reject(failure("ECONNREFUSED"));
 
   test("0.0.0.0 の daemon には 127.0.0.1 にだけ送る ([::1] の同じポートは daemon のものではない)", async () => {
     expect(await tokenSentTo("0.0.0.0", {}, refused)).toEqual(["127.0.0.1:4321"]);
-    vi.restoreAllMocks();
     // そのアドレスがないという失敗でも、ほかの系統には送らない
-    expect(await tokenSentTo("0.0.0.0", {}, () => Promise.reject(failure("EADDRNOTAVAIL")))).toEqual([
-      "127.0.0.1:4321",
-    ]);
+    expect(await tokenSentTo("0.0.0.0", {}, missing)).toEqual(["127.0.0.1:4321"]);
   });
 
   test.each([
     ["断られた", refused],
     ["時間切れ", () => Promise.reject(new DOMException("timeout", "TimeoutError"))],
-    ["HTTP のエラー", async () => new Response("{}", { status: 500 })],
-    ["ほかの pid を名乗る応答", async () => Response.json({ ok: true, pid: 999_999 })],
+    ["HTTP のエラー", () => Promise.reject(new Error("daemon が 500 を返しました"))],
+    ["ほかの pid を名乗る応答", async () => ({ ok: true, pid: 999_999 })],
   ])(":: の daemon が [::1] で答えないとき (%s) は、127.0.0.1 には送らない", async (_name, respond) => {
     expect(await tokenSentTo("::", {}, respond)).toEqual(["[::1]:4321"]);
   });
@@ -1053,17 +1080,62 @@ describe("トークンを送る先", () => {
     expect(await tokenSentTo("::", { interfaces: () => ["127.0.0.1"] }, refused)).toEqual(["127.0.0.1:4321"]);
   });
 
-  test.each([
-    ["daemon.example", ["127.0.0.2", "127.0.0.1", "::1"], "127.0.0.2:4321"],
-    ["localhost", ["::1", "127.0.0.1"], "[::1]:4321"],
-    ["LOCALHOST", ["127.0.0.1", "::1"], "127.0.0.1:4321"],
-  ])(
-    "名前 %s が %j に解決されるなら、最初のアドレス (listen が待ち受けるもの) にだけ送る",
-    async (host, addresses, expected) => {
-      const resolveHost = async () => addresses;
-      expect(await tokenSentTo(host, { resolveHost }, refused)).toEqual([expected]);
-    },
-  );
+  describe("start", () => {
+    /** 自分の pid と host を書いた daemon.json を置いて動き続ける、daemon のふりの子プロセス (API は開かない) */
+    const pretend = (host: string) => [
+      process.execPath,
+      "-e",
+      `
+      const fs = require("node:fs");
+      fs.mkdirSync(".kantoku", { recursive: true });
+      fs.writeFileSync(".kantoku/daemon.json", JSON.stringify({
+        pid: process.pid, host: ${JSON.stringify(host)}, port: 4321, token: "${FAKE_TOKEN}",
+        startedAt: new Date().toISOString(), version: "${VERSION}",
+      }));
+      setInterval(() => {}, 1000);
+      `,
+    ];
+
+    test.each([
+      ["0.0.0.0", refused, ["127.0.0.1:4321"]],
+      ["0.0.0.0", missing, ["127.0.0.1:4321"]],
+      ["::", refused, ["[::1]:4321"]],
+      ["::", missing, ["[::1]:4321", "127.0.0.1:4321"]],
+      ["127.0.0.1", refused, ["127.0.0.1:4321"]],
+    ])(
+      "起動を待つ間も、--host %s の daemon が待ち受けるアドレスにだけ送る (%#)",
+      async (host, respond, expected) => {
+        fakeGet = respond;
+        const res = await daemonCli(["start", "--host", host], {
+          command: pretend(host),
+          startTimeoutMs: 500,
+        });
+        expect(res.code).toBe(1);
+        expect(res.stderr).toContain("応答しませんでした");
+        expect(gets.length).toBeGreaterThan(1);
+        expect(tokenHosts()).toEqual(expected);
+      },
+    );
+
+    test.each([
+      ["バックグラウンド", []],
+      ["--foreground", ["--foreground"]],
+    ])(
+      "PID 1 の daemon.json を確かめるとき (%s) も、host が :: なら [::1] にだけ送る",
+      async (_name, flags) => {
+        const blocked = guardKill();
+        const info = { ...fakeInfo(1, 4321), host: "::" };
+        await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+        await writeFile(daemonFilePath(repo), JSON.stringify(info));
+        fakeGet = refused;
+        const res = await daemonCli(["start", ...flags]);
+        expect(res.code).toBe(1);
+        expect(tokenHosts()).toEqual(["[::1]:4321"]);
+        expect(blocked).toEqual([]);
+        expect(await readDaemonFile(repo)).toEqual(info);
+      },
+    );
+  });
 });
 
 describe("PID 1 の daemon (コンテナの最初のプロセス)", () => {
@@ -1201,14 +1273,13 @@ describe("PID 1 の daemon (コンテナの最初のプロセス)", () => {
     const info = { ...fakeInfo(1, 4321), host: "203.0.113.9" };
     await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
     await writeFile(daemonFilePath(repo), JSON.stringify(info));
-    const fetched = vi.spyOn(globalThis, "fetch");
     const { kill, untouched } = guard();
     const hooks = { kill, interfaces: () => [], onSpawn };
     expect((await daemonCli(["status"], hooks)).code).toBe(1);
     expect((await daemonCli(["stop"], hooks)).code).toBe(1);
     expect((await daemonCli(["start"], hooks)).code).toBe(1);
     untouched();
-    expect(fetched).not.toHaveBeenCalled();
+    expect(gets).toEqual([]);
     expect(spawned).toBe(false);
     expect(await readDaemonFile(repo)).toEqual(info);
   });
@@ -1263,11 +1334,10 @@ describe("ほかのマシンを指す daemon.json", () => {
     const info = { ...fakeInfo(pid ?? (child as Child).pid, 4321), host };
     await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
     await writeFile(daemonFilePath(repo), JSON.stringify(info));
-    const fetched = vi.spyOn(globalThis, "fetch");
     const { kill, calls } = recordingKill();
     /** 接続も、プロセスの確認も、シグナルの送信もしていないこと。ファイルも残っていること */
     const untouched = async () => {
-      expect(fetched).not.toHaveBeenCalled();
+      expect(gets).toEqual([]);
       expect(calls).toEqual([]);
       expect(await readDaemonFile(repo)).toEqual(info);
     };
@@ -1323,86 +1393,29 @@ describe("ほかのマシンを指す daemon.json", () => {
     await untouched();
   });
 
-  test("解決できないホスト名にはつながない", async () => {
-    const { kill, untouched } = await remoteFile("nonexistent.invalid");
-    const resolveHost = async () => {
-      throw Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" });
-    };
-    const res = await daemonCli(["status"], { kill, resolveHost });
-    expect(res.code).toBe(1);
-    expect(res.stdout).toContain("host (nonexistent.invalid:4321) を解決できず");
-    expect((await daemonCli(["stop"], { kill, resolveHost })).code).toBe(1);
-    expect((await daemonCli(["start"], { kill, resolveHost })).code).toBe(1);
-    await untouched();
-  });
-
-  describe("名前の解決が返ってこないとき", () => {
-    const hanging = () => new Promise<string[]>(() => {});
-
-    test("stop は、決めた時間のうちに諦めて、何もしない", { timeout: 6000 }, async () => {
-      const { kill, untouched } = await remoteFile("daemon.example");
-      const startedAt = Date.now();
-      const res = await daemonCli(["stop"], { kill, resolveHost: hanging, verifyTimeoutMs: 400 });
-      expect(Date.now() - startedAt).toBeLessThan(1500);
-      expect(res.code).toBe(1);
-      expect(res.stderr).toContain("host (daemon.example:4321) を解決できず");
+  // 名前は、CLI が解決したアドレスと daemon が待ち受けたアドレスが同じとは限らない。違えば、トークンをほかの相手に送ってしまう
+  test.each(["daemon.example", "localhost", "nonexistent.invalid"])(
+    "host が名前 (%s) の daemon.json には対応しない (接続も確認もシグナルの送信もしない)",
+    async (host) => {
+      const { kill, untouched } = await remoteFile(host);
+      const shown = await daemonCli(["status"], { kill });
+      expect(shown.code).toBe(1);
+      expect(shown.stdout).toContain(
+        `host (${host}:4321) は IP アドレスではなく、対応していないので、接続もシグナルの送信もしません`,
+      );
+      const json = await daemonCli(["status", "--json"], { kill });
+      expect(JSON.parse(json.stdout)).toEqual({ running: false, otherHost: `${host}:4321` });
+      const stopped = await daemonCli(["stop"], { kill });
+      expect(stopped.code).toBe(1);
+      expect(stopped.stderr).toContain("IP アドレスではなく、対応していない");
+      for (const flags of [[], ["--foreground"]]) {
+        const started = await daemonCli(["start", ...flags], { kill });
+        expect(started.code).toBe(1);
+        expect(started.stderr).toContain("IP アドレスではなく、対応していない");
+      }
       await untouched();
-    });
-
-    test.each(["status", "stop", "start"])(
-      "%s は、中断されたら待たずに終了コード 130 で終わる",
-      { timeout: 6000 },
-      async (command) => {
-        const { kill, untouched } = await remoteFile("daemon.example");
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 200);
-        const startedAt = Date.now();
-        try {
-          const res = await daemonCli(
-            [command],
-            { kill, resolveHost: hanging, verifyTimeoutMs: 20_000 },
-            controller.signal,
-          );
-          expect(Date.now() - startedAt).toBeLessThan(1500);
-          expect(res.code).toBe(130);
-          expect(res.stdout).toBe("");
-        } finally {
-          clearTimeout(timer);
-        }
-        await untouched();
-      },
-    );
-  });
-
-  test("ホスト名は、解決したアドレスのどれか 1 つでもこのマシンのものでなければ断る", async () => {
-    const { kill, untouched } = await remoteFile("daemon.example");
-    const resolved: string[] = [];
-    const resolveHost = async (host: string) => {
-      resolved.push(host);
-      return ["127.0.0.1", REMOTE];
-    };
-    expect((await daemonCli(["status"], { kill, resolveHost })).code).toBe(1);
-    expect((await daemonCli(["stop"], { kill, resolveHost })).code).toBe(1);
-    expect(resolved).toEqual(["daemon.example", "daemon.example"]);
-    await untouched();
-  });
-
-  test("このマシンに解決されるホスト名なら、確かめたアドレスにつないで止める", async () => {
-    const { child, info } = await fakeDaemon(1);
-    await writeFile(daemonFilePath(repo), JSON.stringify({ ...info, host: "daemon.example" }));
-    const fetched = vi.spyOn(globalThis, "fetch");
-    const resolveHost = async () => ["127.0.0.1"];
-    const shown = await daemonCli(["status", "--json"], { resolveHost });
-    expect(shown.code).toBe(0);
-    expect(JSON.parse(shown.stdout)).toMatchObject({
-      responding: true,
-      url: `http://127.0.0.1:${info.port}`,
-    });
-    expect((await daemonCli(["stop"], { resolveHost })).code).toBe(0);
-    await ended(child.pid);
-    // 名前では接続していない (確かめたあとで解決の結果が変わっても、ほかのホストにはつながない)
-    for (const [url] of fetched.mock.calls) expect(String(url)).toMatch(/^http:\/\/127\.0\.0\.1:/);
-  });
+    },
+  );
 
   const external = Object.values(networkInterfaces())
     .flat()
@@ -1562,7 +1575,11 @@ describe("再起動したコンテナの daemon (daemon.json の pid が自分�
       done = true;
     });
     try {
-      await until(async () => done || (await readDaemonFile(repo))?.token !== stale.token);
+      // 片付けてから新しいファイルができるまでの間は、ファイルがない。新しいファイルを待つ
+      await until(async () => {
+        const now = await readDaemonFile(repo);
+        return done || (now !== undefined && now.token !== stale.token);
+      });
       const info = await readDaemonFile(repo);
       expect(info?.pid).toBe(process.pid);
       expect(info?.token).not.toBe(stale.token);
@@ -1575,6 +1592,157 @@ describe("再起動したコンテナの daemon (daemon.json の pid が自分�
       `pid (${process.pid}) はこのプロセス自身なので、前に動いていた daemon が残したものとして片付けました`,
     );
     expect(res.stderr).not.toContain("もう動いています");
+  });
+
+  test("ほかのマシンのアドレスを指すファイルは、pid が同じでも片付けず、起動もしない", async () => {
+    // リポジトリを共有する別のコンテナの daemon が、同じ pid (たとえば PID 1) で動いていることがある
+    const other = { ...fakeInfo(process.pid, 4321), host: "203.0.113.9" };
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await writeFile(daemonFilePath(repo), JSON.stringify(other));
+    const controller = new AbortController();
+    let done = false;
+    const running = daemonCli(["start", "--foreground"], {}, controller.signal).finally(() => {
+      done = true;
+    });
+    try {
+      await until(async () => done || (await readDaemonFile(repo))?.token !== other.token);
+      expect(await readDaemonFile(repo)).toEqual(other);
+    } finally {
+      controller.abort();
+    }
+    const res = await running;
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("このマシンではないホスト (203.0.113.9:4321)");
+    expect(res.stderr).not.toContain("片付けました");
+    expect(gets).toEqual([]);
+    expect(await readDaemonFile(repo)).toEqual(other);
+  });
+});
+
+describe("応答はするが、実行の一覧を返さない daemon", () => {
+  test.each([
+    ["PID 1 の daemon", 1],
+    ["ふつうの daemon", undefined],
+  ])("%s: /api/health で確かめられたので、動いていると答える", async (_name, claimPid) => {
+    const blocked = guardKill();
+    const { info } = await fakeDaemon(1, claimPid, true);
+    const json = await daemonCli(["status", "--json"]);
+    expect(json).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(json.stdout)).toEqual({
+      running: true,
+      responding: true,
+      pid: info.pid,
+      url: `http://127.0.0.1:${info.port}`,
+      host: "127.0.0.1",
+      port: info.port,
+      startedAt: info.startedAt,
+      version: VERSION,
+      activeRuns: [],
+      runsUnavailable: true,
+    });
+    const text = await daemonCli(["status"]);
+    expect(text.code).toBe(0);
+    expect(text.stdout).toContain("daemon は動いています");
+    expect(text.stdout).toContain(`pid: ${info.pid}`);
+    expect(text.stdout).toContain("実行の一覧は取得できませんでした");
+    expect(text.stdout).not.toContain("実行中の実行はありません");
+    expect(blocked).toEqual([]);
+  });
+});
+
+describe("起動に失敗したあとに見つかった PID 1 の daemon.json", () => {
+  /** PID 1 の daemon.json を置いてから、起動に失敗して終わる子プロセス */
+  const leavesInitFile = (port: number) => [
+    process.execPath,
+    "-e",
+    `
+    const fs = require("node:fs");
+    fs.mkdirSync(".kantoku", { recursive: true });
+    fs.writeFileSync(".kantoku/daemon.json", JSON.stringify({
+      pid: 1, host: "127.0.0.1", port: ${port}, token: "${FAKE_TOKEN}",
+      startedAt: new Date().toISOString(), version: "${VERSION}",
+    }));
+    process.exit(1);
+    `,
+  ];
+
+  test("応答しなければ、もう動いているとは言わない", async () => {
+    const blocked = guardKill();
+    const res = await daemonCli(["start"], { command: leavesInitFile(await closedPort()) });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("daemon が起動の途中で終わりました（終了コード 1）");
+    expect(res.stderr).not.toContain("もう動いています");
+    expect(blocked).toEqual([]);
+  });
+
+  test("応答すれば、もう動いていると伝える", async () => {
+    const blocked = guardKill();
+    const { info } = await fakeDaemon(1, 1);
+    await rm(daemonFilePath(repo));
+    const res = await daemonCli(["start"], { command: leavesInitFile(info.port) });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain(`daemon はもう動いています (pid 1、http://127.0.0.1:${info.port})`);
+    expect(blocked).toEqual([]);
+  });
+});
+
+describe("環境変数のプロキシ", () => {
+  // Node は NODE_USE_ENV_PROXY=1 (や --use-env-proxy) のとき、fetch と既定の Agent の要求を HTTP_PROXY に送る。
+  // トークンの付いた要求がプロキシに渡らないことを、本物の CLI を別のプロセスで動かして確かめる
+  test("プロキシが設定されていても、daemon への要求はプロキシを通さない", async () => {
+    const seen: string[] = [];
+    const proxy = createHttpServer((req, res) => {
+      seen.push(`${req.method} ${req.url} authorization=${req.headers.authorization}`);
+      res.statusCode = 502;
+      res.end("{}");
+    });
+    proxy.on("connect", (req, socket) => {
+      seen.push(`CONNECT ${req.url}`);
+      socket.end();
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    servers.push(proxy as unknown as Server);
+    const proxyUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+    const mainFile = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+    const env = {
+      ...process.env,
+      NODE_USE_ENV_PROXY: "1",
+      HTTP_PROXY: proxyUrl,
+      http_proxy: proxyUrl,
+      HTTPS_PROXY: proxyUrl,
+      https_proxy: proxyUrl,
+      NO_PROXY: "",
+      no_proxy: "",
+    };
+    /** 本物の CLI を、プロキシを使う設定で動かす (プロキシはこのプロセスの中にいるので、待つ間もイベントループは止めない) */
+    const run = (...args: string[]) =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+        const child = execFile(
+          process.execPath,
+          ["--conditions=source", mainFile, "daemon", ...args, "--repo", repo],
+          { env },
+          (_error, stdout, stderr) => resolve({ code: child.exitCode, stdout, stderr }),
+        );
+      });
+
+    // daemon のふりをするプロセスに対して
+    const { child } = await fakeDaemon(1);
+    const shown = await run("status", "--json");
+    expect(shown.code).toBe(0);
+    expect(JSON.parse(shown.stdout)).toMatchObject({ running: true, responding: true, pid: child.pid });
+    expect((await run("stop")).code).toBe(0);
+    await ended(child.pid);
+
+    // 本物の daemon を起動して、止めるまで
+    const started = await run("start");
+    const info = await readDaemonFile(repo);
+    if (info) pids.add(info.pid);
+    expect(started).toMatchObject({ code: 0, stderr: "" });
+    expect((await run("status")).code).toBe(0);
+    expect((await run("stop")).code).toBe(0);
+
+    expect(seen).toEqual([]);
   });
 });
 
@@ -1605,7 +1773,7 @@ describe("引数", () => {
     for (const s of ["kantoku daemon start", "kantoku daemon stop", "kantoku daemon status"]) {
       expect(stdout).toContain(s);
     }
-    for (const s of ["--foreground", "--host <host>", "--port <n>", "--max-agents <n>"]) {
+    for (const s of ["--foreground", "--host <address>", "--port <n>", "--max-agents <n>"]) {
       expect(stdout).toContain(s);
     }
   });

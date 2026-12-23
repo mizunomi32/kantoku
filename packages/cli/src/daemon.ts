@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { lookup } from "node:dns/promises";
 import { constants, readFileSync } from "node:fs";
 import { type FileHandle, mkdir, open, readFile } from "node:fs/promises";
 import { isIP } from "node:net";
@@ -17,6 +16,7 @@ import {
   startDaemon,
   stopOnSignals,
 } from "@kantoku/daemon";
+import { type DaemonGet, daemonGet } from "./daemon-http.ts";
 import { formatRunList } from "./format.ts";
 
 /** daemon のコマンドが使う入出力。cli.ts の Io のうち、ここで使う部分 */
@@ -43,8 +43,8 @@ export interface DaemonHooks {
   killGraceMs?: number;
   /** このマシンのネットワークインターフェースに付いているアドレス（既定: os.networkInterfaces）*/
   interfaces?: () => string[];
-  /** ホスト名をアドレスに解決する（既定: dns.lookup のすべての結果） */
-  resolveHost?: (host: string) => Promise<string[]>;
+  /** daemon の API への GET（既定: プロキシを通さない node:http） */
+  get?: DaemonGet;
   /** プロセスの確認 (シグナル 0) とシグナルの送信に使う（既定: process.kill） */
   kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
   /** バックグラウンドのプロセスを起動した直後に呼ぶ */
@@ -82,8 +82,10 @@ export type DaemonStatus =
       port: number;
       startedAt: string;
       version: string;
-      /** 実行中の実行。応答しなかったときは空 */
+      /** 実行中の実行。応答しなかったときと、一覧を取得できなかったときは空 */
       activeRuns: RunSummary[];
+      /** /api/health は応答したが、実行の一覧 (/api/runs) を取得できなかった */
+      runsUnavailable?: true;
     };
 
 export const DEFAULT_START_TIMEOUT_MS = 15_000;
@@ -133,19 +135,10 @@ const targetOf = (info: DaemonInfo, connect: Connect): Target => ({
   ...(connect.fallback !== undefined ? { fallbackUrl: urlOf(connect.fallback, info.port) } : {}),
 });
 
-async function apiGet(url: string, token: string, pathname: string, timeoutMs: number, signal?: AbortSignal) {
-  const res = await fetch(`${url}${pathname}`, {
-    headers: { authorization: `Bearer ${token}` },
-    signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
-  });
-  if (!res.ok) throw new Error(`${pathname} が ${res.status} を返しました`);
-  return res.json() as Promise<unknown>;
-}
-
 /** つなげなかった理由が「そのアドレスがこのマシンにない」ことか (断られた・時間切れ・HTTP のエラーは含めない) */
 function addressMissing(e: unknown): boolean {
-  const cause = (e as { cause?: { code?: unknown; errors?: { code?: unknown }[] } })?.cause;
-  const codes = [cause?.code, ...(Array.isArray(cause?.errors) ? cause.errors.map((x) => x?.code) : [])];
+  const error = e as { code?: unknown; errors?: { code?: unknown }[] };
+  const codes = [error?.code, ...(Array.isArray(error?.errors) ? error.errors.map((x) => x?.code) : [])];
   return codes.some((c) => c === "EADDRNOTAVAIL" || c === "ENETUNREACH" || c === "EAFNOSUPPORT");
 }
 
@@ -155,14 +148,15 @@ function addressMissing(e: unknown): boolean {
  */
 async function healthy(
   target: Target,
+  io: DaemonIo,
   timeoutMs = HEALTH_TIMEOUT_MS,
-  signal?: AbortSignal,
 ): Promise<string | undefined> {
+  const get = io.daemon?.get ?? daemonGet;
   const ask = async (url: string) => {
-    const body = (await apiGet(url, target.info.token, "/api/health", timeoutMs, signal)) as {
-      ok?: unknown;
-      pid?: unknown;
-    };
+    const body = (await get(`${url}/api/health`, target.info.token, {
+      timeoutMs,
+      ...(io.signal ? { signal: io.signal } : {}),
+    })) as { ok?: unknown; pid?: unknown };
     return body?.ok === true && body.pid === target.info.pid ? url : undefined;
   };
   try {
@@ -207,100 +201,59 @@ export function canonicalAddress(address: string): string | undefined {
 const systemInterfaces = () =>
   Object.values(networkInterfaces()).flatMap((list) => (list ?? []).map((i) => i.address));
 
-let pendingLookups = 0;
-
-/** 時間切れや中断で待つのをやめた名前の解決が、まだ裏で続いているか。続いている間はプロセスが自然には終わらない */
-export function lookupPending(): boolean {
-  return pendingLookups > 0;
-}
-
-/** 名前を解決する。budgetMs を過ぎるか中断されたら、待つのをやめる (遅れて届いた結果は使わない) */
-function resolveWithin(
-  host: string,
-  io: DaemonIo,
-  budgetMs: number,
-): Promise<string[] | "failed" | "timeout" | "aborted"> {
-  if (io.signal?.aborted) return Promise.resolve("aborted");
-  const resolver =
-    io.daemon?.resolveHost ?? (async (n: string) => (await lookup(n, { all: true })).map((r) => r.address));
-  pendingLookups++;
-  const work = Promise.resolve()
-    .then(() => resolver(host))
-    .then(
-      (addresses) => addresses,
-      () => "failed" as const,
-    )
-    .finally(() => {
-      pendingLookups--;
-    });
-  return new Promise((resolve) => {
-    const done = (value: string[] | "failed" | "timeout" | "aborted") => {
-      clearTimeout(timer);
-      io.signal?.removeEventListener("abort", onAbort);
-      resolve(value);
-    };
-    const timer = setTimeout(() => done("timeout"), Math.max(1, budgetMs));
-    const onAbort = () => done("aborted");
-    io.signal?.addEventListener("abort", onAbort, { once: true });
-    void work.then(done);
-  });
-}
-
 type HostCheck =
   /** このマシンを指している */
   | { kind: "local"; connect: Connect }
   /** このマシンのものではないアドレスを指している */
   | { kind: "other" }
-  /** 名前を解決できなかった (時間切れも含む) */
-  | { kind: "unresolved" }
   /** ゾーン付きのアドレス。URL にできないので対応しない */
   | { kind: "zone" }
-  | { kind: "aborted" };
+  /** IP アドレスではない (名前)。対応しない */
+  | { kind: "name" };
 
 /**
  * host がこのマシンを指しているかを調べ、つなぐ先を決める。start の --host と、daemon.json の host の両方に同じ判断を使う。
  * pid とシグナルはこのマシンの中でしか意味を持たないので、ほかのマシンのアドレスを指す daemon.json にはつながず、シグナルも送らない。
  * このマシンのアドレスとは、ループバック、すべてのアドレス (0.0.0.0 / ::)、ネットワークインターフェースに付いているもの。
  *
+ * 名前には対応しない。CLI が名前を解決して得るアドレスは、daemon の listen が待ち受けたアドレスと同じとは限らず
+ * (複数のアドレスの順番、解決の設定の違い、/etc/hosts の変更)、違えば、トークンを daemon ではない相手に送ってしまう。
+ *
  * つなぐ先は、daemon が必ず待ち受けているアドレス 1 つにする (トークンをほかのアドレスに送らないため):
  * - 0.0.0.0 は IPv4 だけの待ち受けなので 127.0.0.1。[::1] の同じポートは daemon のものではない
  * - :: は [::1]。Node の :: の待ち受けは IPv4 も受ける (dual-stack) ので、::1 がこのマシンにないとき
  *   (インターフェースの一覧にない、または接続が「そのアドレスはない」で失敗した) に限って 127.0.0.1 を試す。
  *   ::1 があるのに断られたのなら、daemon はそこにいないので、ほかのアドレスは試さない
- * - 名前は、解決したすべてのアドレスがこのマシンのものであることを確かめたうえで、最初のアドレス (listen が待ち受けるもの) だけ。
- *   localhost も同じ (名前のままつなぐと、fetch が解決したほかのアドレスも試してしまう)
  */
-async function checkHost(host: string, io: DaemonIo, budgetMs: number): Promise<HostCheck> {
+function checkHost(host: string, io: DaemonIo): HostCheck {
   if (host.includes("%")) return { kind: "zone" };
-  let listed: Set<string | undefined> | undefined;
-  const interfaces = () => {
-    listed ??= new Set((io.daemon?.interfaces ?? systemInterfaces)().map(canonicalAddress));
-    return listed;
-  };
-  const local = (address: string) =>
-    address === "0.0.0.0" ||
-    address === "::" ||
-    address === "::1" ||
-    /^127\.\d+\.\d+\.\d+$/.test(address) ||
-    interfaces().has(address);
-  const connectTo = (address: string): Connect => {
-    if (address === "0.0.0.0") return { host: "127.0.0.1" };
-    if (address === "::") {
-      return interfaces().has("::1") ? { host: "::1", fallback: "127.0.0.1" } : { host: "127.0.0.1" };
-    }
-    return { host: address };
-  };
-  const literal = canonicalAddress(host);
-  if (literal !== undefined) {
-    return local(literal) ? { kind: "local", connect: connectTo(literal) } : { kind: "other" };
+  const address = canonicalAddress(host);
+  if (address === undefined) return { kind: "name" };
+  const interfaces = new Set((io.daemon?.interfaces ?? systemInterfaces)().map(canonicalAddress));
+  if (address === "0.0.0.0") return { kind: "local", connect: { host: "127.0.0.1" } };
+  if (address === "::") {
+    return {
+      kind: "local",
+      connect: interfaces.has("::1") ? { host: "::1", fallback: "127.0.0.1" } : { host: "127.0.0.1" },
+    };
   }
-  const resolved = await resolveWithin(host, io, budgetMs);
-  if (resolved === "aborted") return { kind: "aborted" };
-  if (!Array.isArray(resolved) || resolved.length === 0) return { kind: "unresolved" };
-  const addresses = resolved.map(canonicalAddress);
-  const first = addresses[0];
-  if (first === undefined || !addresses.every((a) => a !== undefined && local(a))) return { kind: "other" };
-  return { kind: "local", connect: connectTo(first) };
+  const local = address === "::1" || /^127\.\d+\.\d+\.\d+$/.test(address) || interfaces.has(address);
+  return local ? { kind: "local", connect: { host: address } } : { kind: "other" };
+}
+
+/**
+ * start の --host を確かめる。IP アドレス (ゾーンなし) だけを受け付ける。localhost だけは 127.0.0.1 に読み替える
+ * (daemon もそのアドレスで起動し、daemon.json にもそれが残る)
+ */
+export function hostOption(value: string): { host: string } | { error: string } {
+  if (value.toLowerCase() === "localhost") return { host: "127.0.0.1" };
+  if (value.includes("%")) return { error: "--host にゾーン（%）付きのアドレスは指定できません" };
+  if (canonicalAddress(value) === undefined) {
+    return {
+      error: `--host には IP アドレスを指定してください（名前には対応していません。localhost だけは 127.0.0.1 として扱います）: ${value}`,
+    };
+  }
+  return { host: value };
 }
 
 /** この CLI を、いまと同じ動かし方（ソースのまま、またはビルドしたもの）で起動するコマンド */
@@ -381,11 +334,10 @@ function alive(kill: Kill, pid: number): boolean {
   return !zombie(pid);
 }
 
-type RemoteReason = "other" | "unresolved" | "zone";
+type RemoteReason = "other" | "zone" | "name";
 
 type Located =
   | { kind: "none" }
-  | { kind: "aborted" }
   /** pid があり得ない値だったので、ファイルを片付けた */
   | { kind: "invalid"; pid: number }
   /** このマシンを指しているとは確かめられなかった。何も確かめず、ファイルも残す */
@@ -396,19 +348,15 @@ type Located =
   | { kind: "init"; info: DaemonInfo; target: Target }
   | { kind: "alive"; info: DaemonInfo; target: Target };
 
-/**
- * daemon.json を読み、pid のプロセスがあるかを確かめる。動いていないと分かったファイルは片付ける。
- * budgetMs は、host の名前の解決にかけてよい時間
- */
-async function locate(repo: string, io: DaemonIo, budgetMs = HEALTH_TIMEOUT_MS): Promise<Located> {
+/** daemon.json を読み、pid のプロセスがあるかを確かめる。動いていないと分かったファイルは片付ける */
+async function locate(repo: string, io: DaemonIo): Promise<Located> {
   const info = await readDaemonFile(repo);
   if (!info) return { kind: "none" };
   if (impossiblePid(info.pid)) {
     await removeDaemonFile(repo, info.pid);
     return { kind: "invalid", pid: info.pid };
   }
-  const host = await checkHost(info.host, io, budgetMs);
-  if (host.kind === "aborted") return { kind: "aborted" };
+  const host = checkHost(info.host, io);
   if (host.kind !== "local") return { kind: "remote", info, reason: host.kind };
   const target = targetOf(info, host.connect);
   if (info.pid === 1) return { kind: "init", info, target };
@@ -422,8 +370,8 @@ async function locate(repo: string, io: DaemonIo, budgetMs = HEALTH_TIMEOUT_MS):
 const REMOTE_REASON: Record<RemoteReason, (info: DaemonInfo) => string> = {
   other: (info) =>
     `.kantoku/daemon.json は、このマシンではないホスト (${hostPort(info)}) の daemon を指しています。pid はこのマシンのものではないので`,
-  unresolved: (info) =>
-    `.kantoku/daemon.json の host (${hostPort(info)}) を解決できず、このマシンの daemon かどうかを確かめられないので`,
+  name: (info) =>
+    `.kantoku/daemon.json の host (${hostPort(info)}) は IP アドレスではなく、対応していないので`,
   zone: (info) =>
     `.kantoku/daemon.json の host (${hostPort(info)}) はゾーン (%) 付きのアドレスで、対応していないので`,
 };
@@ -451,7 +399,7 @@ async function waitHealthy(
   for (;;) {
     if (io.signal?.aborted) return "aborted";
     const budget = Math.max(1, Math.min(HEALTH_TIMEOUT_MS, deadline - Date.now()));
-    const url = await healthy(target, budget, io.signal);
+    const url = await healthy(target, io, budget);
     if (url) return url;
     if (io.signal?.aborted) return "aborted";
     if (opts.stillThere && !opts.stillThere()) return "gone";
@@ -471,14 +419,13 @@ async function clearForStart(
   say: (text: string) => void,
 ): Promise<{ code: number } | { found: Located }> {
   const found = await locate(repo, io);
-  if (found.kind === "aborted") return { code: 130 };
   if (found.kind === "invalid") say(invalidNote(found.pid));
   if (found.kind === "remote") {
     say(`エラー: ${remoteNote(found.info, found.reason)}`);
     return { code: 1 };
   }
   if (found.kind === "init") {
-    const url = await healthy(found.target, HEALTH_TIMEOUT_MS, io.signal);
+    const url = await healthy(found.target, io);
     if (io.signal?.aborted) return { code: 130 };
     if (url) {
       say(`エラー: このリポジトリの daemon はもう動いています (pid 1、${url})\n`);
@@ -496,29 +443,19 @@ async function clearForStart(
 }
 
 /** start の --host が、あとのコマンドでもこのマシンのものと判断されるか。だめなら終了コードを返す */
-async function checkRequestedHost(
+function checkRequestedHost(
   host: string,
   io: DaemonIo,
   say: (text: string) => void,
-): Promise<{ code: number } | { connect: Connect }> {
-  const check = await checkHost(host, io, HEALTH_TIMEOUT_MS);
-  switch (check.kind) {
-    case "local":
-      return { connect: check.connect };
-    case "aborted":
-      return { code: 130 };
-    case "zone":
-      say(`エラー: --host ${host} はゾーン (%) 付きのアドレスで、対応していません\n`);
-      return { code: 1 };
-    case "unresolved":
-      say(`エラー: --host ${host} を解決できません\n`);
-      return { code: 1 };
-    default:
-      say(
-        `エラー: --host ${host} は、このマシンのアドレスではありません（ループバック、0.0.0.0 / ::、このマシンのネットワークインターフェースのアドレスを指定してください）\n`,
-      );
-      return { code: 1 };
-  }
+): { code: number } | { connect: Connect } {
+  const check = checkHost(host, io);
+  if (check.kind === "local") return { connect: check.connect };
+  say(
+    check.kind === "other"
+      ? `エラー: --host ${host} は、このマシンのアドレスではありません（ループバック、0.0.0.0 / ::、このマシンのネットワークインターフェースのアドレスを指定してください）\n`
+      : `エラー: --host ${host} は使えません。ゾーンのない IP アドレスを指定してください\n`,
+  );
+  return { code: 1 };
 }
 
 /** ログを追記用に開く。通常のファイルでなければ開かない */
@@ -574,7 +511,8 @@ function isListenError(e: unknown): e is NodeJS.ErrnoException {
   return e instanceof Error && ["listen", "getaddrinfo"].includes((e as NodeJS.ErrnoException).syscall ?? "");
 }
 
-export async function daemonStart(repo: string, opts: DaemonStartOptions, io: DaemonIo): Promise<number> {
+export async function daemonStart(repo: string, given: DaemonStartOptions, io: DaemonIo): Promise<number> {
+  const opts = given.host?.toLowerCase() === "localhost" ? { ...given, host: "127.0.0.1" } : given;
   return opts.foreground ? startForeground(repo, opts, io) : startBackground(repo, opts, io);
 }
 
@@ -583,15 +521,17 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
   io.releaseSignals?.();
   const say = (text: string) => io.stderr(logLine(text.trimEnd()));
   // daemon.json の pid がこのプロセス自身なら、前の代のもの (コンテナを再起動すると、daemon は前と同じ pid になる。
-  // PID 1 でも、docker run --init などの下の pid 2 以降でも)。このプロセスはまだ daemon を始めていないので、確かめるまでもなく古い
+  // PID 1 でも、docker run --init などの下の pid 2 以降でも)。このプロセスはまだ daemon を始めていないので、確かめるまでもなく古い。
+  // ただし、ほかのマシンのアドレスを指すファイルの pid は、このマシンのものではない (リポジトリを共有する別のコンテナの daemon が、
+  // 同じ pid で動いていることがある)。それは下の確認が、ほかのホストのファイルとして断る
   const own = await readDaemonFile(repo);
-  if (own?.pid === process.pid) {
+  if (own?.pid === process.pid && checkHost(own.host, io).kind === "local") {
     await removeDaemonFile(repo, process.pid);
     say(
       `.kantoku/daemon.json の pid (${process.pid}) はこのプロセス自身なので、前に動いていた daemon が残したものとして片付けました\n`,
     );
   }
-  const requested = await checkRequestedHost(opts.host ?? DEFAULT_HOST, io, say);
+  const requested = checkRequestedHost(opts.host ?? DEFAULT_HOST, io, say);
   if ("code" in requested) return requested.code;
   const cleared = await clearForStart(repo, io, say);
   if ("code" in cleared) return cleared.code;
@@ -610,7 +550,7 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
       return 1;
     }
     if (isListenError(e)) {
-      // ポートが使われている、アドレスが使えない、ホスト名を解決できない、など
+      // ポートが使われている、アドレスが使えない、など
       io.stderr(logLine(`エラー: 待ち受けを始められませんでした: ${e.message}`));
       return 1;
     }
@@ -651,7 +591,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
     return 1;
   };
   const say = (text: string) => io.stderr(text);
-  const requested = await checkRequestedHost(opts.host ?? DEFAULT_HOST, io, say);
+  const requested = checkRequestedHost(opts.host ?? DEFAULT_HOST, io, say);
   if ("code" in requested) return requested.code;
   const cleared = await clearForStart(repo, io, say);
   if ("code" in cleared) return cleared.code;
@@ -727,9 +667,9 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
     if (exit) {
       // 同時に起動したほかの daemon に先を越されたとき
       const other = await locate(repo, io);
-      if ((other.kind === "alive" || other.kind === "init") && other.info.pid !== pid) {
-        return alreadyRunning(other.info);
-      }
+      if (other.kind === "alive" && other.info.pid !== pid) return alreadyRunning(other.info);
+      // PID 1 のプロセスは確かめないので、応答したときだけ「動いている」と言う
+      if (other.kind === "init" && (await healthy(other.target, io))) return alreadyRunning(other.info);
       const how = exit.signal ? `シグナル ${exit.signal}` : `終了コード ${exit.code}`;
       return fail(`daemon が起動の途中で終わりました（${how}）`);
     }
@@ -744,7 +684,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
     // つなぐ先は --host を調べたときの候補にする (あとのコマンドが daemon.json の host から求めるものと同じ)
     const target = info && info.pid === pid ? targetOf(info, requested.connect) : undefined;
     const url = target
-      ? await healthy(target, Math.max(100, Math.min(HEALTH_TIMEOUT_MS, left)), io.signal)
+      ? await healthy(target, io, Math.max(100, Math.min(HEALTH_TIMEOUT_MS, left)))
       : undefined;
     if (info && url) {
       // 端末を閉じても、この CLI が終わっても動き続けるようにする
@@ -768,18 +708,12 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
 
 export async function daemonStop(repo: string, io: DaemonIo): Promise<number> {
   const kill = killOf(io);
-  // 名前の解決と daemon の確認を合わせて、この時間のうちに終える
   const verifyDeadline = Date.now() + (io.daemon?.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS);
-  const found = await locate(repo, io, verifyDeadline - Date.now());
-  const interrupted = (pid?: number) => {
-    io.stderr(
-      pid === undefined
-        ? "中断しました。シグナルは送っていません\n"
-        : `中断しました。daemon (pid ${pid}) にはシグナルを送っていません\n`,
-    );
+  const found = await locate(repo, io);
+  const interrupted = (pid: number) => {
+    io.stderr(`中断しました。daemon (pid ${pid}) にはシグナルを送っていません\n`);
     return 130;
   };
-  if (found.kind === "aborted") return interrupted();
   if (found.kind === "none") {
     io.stdout("daemon は動いていません\n");
     return 0;
@@ -888,7 +822,6 @@ interface Inspected {
 
 async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
   const found = await locate(repo, io);
-  if (found.kind === "aborted") return { status: { running: false }, aborted: true };
   if (found.kind === "invalid") return { status: { running: false }, note: invalidNote(found.pid) };
   if (found.kind === "remote") {
     return {
@@ -918,20 +851,22 @@ async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
         : `daemon のプロセス (pid ${info.pid}) はありますが、${base.url} が応答しません\n` +
           `  起動の途中か、止まりかけているか、pid がほかのプロセスに使われています。ログ: ${path.join(".kantoku", DAEMON_LOG)}\n`,
   };
-  const url = await healthy(target, HEALTH_TIMEOUT_MS, io.signal);
+  const url = await healthy(target, io);
   if (io.signal?.aborted) return { status: { running: false }, aborted: true };
   if (!url) return silent;
+  const verified = { ...base, url, responding: true as const };
   try {
     // 一覧は新しい順。実行中のものは新しい側にあるので、API の上限まで取れば足りる
-    const body = (await apiGet(url, info.token, "/api/runs?limit=200", HEALTH_TIMEOUT_MS, io.signal)) as {
-      runs?: RunSummary[];
-    };
+    const body = (await (io.daemon?.get ?? daemonGet)(`${url}/api/runs?limit=200`, info.token, {
+      timeoutMs: HEALTH_TIMEOUT_MS,
+      ...(io.signal ? { signal: io.signal } : {}),
+    })) as { runs?: RunSummary[] };
     const runs = Array.isArray(body?.runs) ? body.runs : [];
-    return {
-      status: { ...base, url, responding: true, activeRuns: runs.filter((r) => r.status === "running") },
-    };
+    return { status: { ...verified, activeRuns: runs.filter((r) => r.status === "running") } };
   } catch {
-    return io.signal?.aborted ? { status: { running: false }, aborted: true } : silent;
+    if (io.signal?.aborted) return { status: { running: false }, aborted: true };
+    // /api/health で daemon であることは確かめたので、動いているとは言える。分からないのは実行の一覧だけ
+    return { status: { ...verified, activeRuns: [], runsUnavailable: true } };
   }
 }
 
@@ -968,9 +903,11 @@ export async function daemonStatus(repo: string, json: boolean, io: DaemonIo): P
     `daemon は動いています\n  接続先: ${status.url}\n  pid: ${status.pid}\n  開始: ${status.startedAt}\n  バージョン: ${status.version}\n\n`,
   );
   io.stdout(
-    status.activeRuns.length
-      ? `実行中の実行:\n${formatRunList(status.activeRuns)}\n`
-      : "実行中の実行はありません\n",
+    status.runsUnavailable
+      ? "実行の一覧は取得できませんでした（/api/runs が応答しません）\n"
+      : status.activeRuns.length
+        ? `実行中の実行:\n${formatRunList(status.activeRuns)}\n`
+        : "実行中の実行はありません\n",
   );
   return code;
 }
