@@ -884,9 +884,14 @@ export async function daemonStart(repo: string, given: DaemonStartOptions, io: D
 }
 
 async function startForeground(repo: string, opts: DaemonStartOptions, io: DaemonIo): Promise<number> {
-  // 止める合図は daemon が自分で受ける (1 度目で実行を止めて終わり、2 度目でエージェントを強制終了する)
-  io.releaseSignals?.();
   const say = (text: string) => io.stderr(logLine(text.trimEnd()));
+  // 起動の前の確認の間に届いた合図は、呼び出し側が受けて io.signal で伝える。まだ何も始めていないので、そのまま終わる。
+  // 起動したあとの停止と同じく終了コード 0 にする (終了コードを決めるのは daemon なので、呼び出し側の処理は外す)
+  const interrupted = () => {
+    io.releaseSignals?.();
+    say("起動の途中で止める合図を受けたので、起動せずに終わります");
+    return 0;
+  };
   // daemon.json の pid がこのプロセス自身なら、前の代のもの (コンテナを再起動すると、daemon は前と同じ pid になる。
   // PID 1 でも、docker run --init などの下の pid 2 以降でも)。このプロセスはまだ daemon を始めていないので、このプロセスのものではない。
   // ただし、別のコンテナの daemon が、同じ pid で動いていることがある。届くなら応答するので、「そこにいない」と分かったときだけ片付ける。
@@ -901,7 +906,7 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
     // 別のネットワークの名前空間で書かれたファイルの相手には、接続しない (トークンを別の相手に送らないため)。
     // そこの daemon には、どのみちここからは届かないので、「そこにいない」と分かったときと同じに扱う
     const answer = ownSight?.connect === false ? "no" : await probe(ownTarget, io);
-    if (io.signal?.aborted) return 130;
+    if (io.signal?.aborted) return interrupted();
     if (answer === "no") {
       const { left } = await removeInfo(repo, own);
       if (left) {
@@ -923,6 +928,7 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
   const requested = checkRequestedHost(opts.host ?? DEFAULT_HOST, io, say);
   if ("code" in requested) return requested.code;
   const cleared = await clearForStart(repo, io, say);
+  if (io.signal?.aborted) return interrupted();
   if (cleared) return cleared.code;
 
   let finish: (code: number, message: string) => void = () => {};
@@ -934,32 +940,37 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
       ? finish(1, `daemon を止めましたが、${leftNote({ reason: error.reason }).trimEnd()}`)
       : finish(1, `daemon の停止に失敗しました: ${(error as Error)?.message ?? error}`);
 
-  let release = () => {};
+  const starting = startDaemon({
+    repo,
+    ...(opts.host !== undefined ? { host: opts.host } : {}),
+    ...(opts.port !== undefined ? { port: opts.port } : {}),
+    ...(opts.maxAgents !== undefined ? { maxAgents: opts.maxAgents } : {}),
+    log: (m) => io.stderr(logLine(m)),
+  });
+  // 止める合図は、起動の途中から daemon が自分で受ける (1 度目で実行を止めて終わり、2 度目でエージェントを強制終了する)。
+  // 呼び出し側の処理を外すのは、付け終えてから。処理のない間があると、PID 1 ではシグナルが失われ、それ以外では既定の動作で落ちる
+  const release = stopOnSignals(starting, (signal, result) => {
+    if (result.forced) finish(1, `${signal} をもう一度受けたので、エージェントを強制終了して終わります`);
+    else if (result.error) failed(result.error);
+    else finish(0, `${signal} を受けて daemon を止めました`);
+  });
+  io.releaseSignals?.();
   let onAbort = () => {};
   try {
-    const started = await startDaemon({
-      repo,
-      ...(opts.host !== undefined ? { host: opts.host } : {}),
-      ...(opts.port !== undefined ? { port: opts.port } : {}),
-      ...(opts.maxAgents !== undefined ? { maxAgents: opts.maxAgents } : {}),
-      log: (m) => io.stderr(logLine(m)),
-    });
-    io.stdout(
-      logLine(
-        `${STARTED}: ${daemonUrl(started.info)}（pid ${started.info.pid}、リポジトリ: ${started.repo}）`,
-      ),
-    );
-    release = stopOnSignals(started, (signal, result) => {
-      if (result.forced) finish(1, `${signal} をもう一度受けたので、エージェントを強制終了して終わります`);
-      else if (result.error) failed(result.error);
-      else finish(0, `${signal} を受けて daemon を止めました`);
-    });
-    // シグナルを呼び出し側が受けている場合 (組み込みやテスト) は、中断の合図で止める
-    onAbort = () => {
-      started.stop().then(() => finish(0, "daemon を止めました"), failed);
-    };
-    if (io.signal?.aborted) onAbort();
-    else io.signal?.addEventListener("abort", onAbort, { once: true });
+    const started = await Promise.race([starting, finished]);
+    if ("info" in started) {
+      io.stdout(
+        logLine(
+          `${STARTED}: ${daemonUrl(started.info)}（pid ${started.info.pid}、リポジトリ: ${started.repo}）`,
+        ),
+      );
+      // シグナルを呼び出し側が受けている場合 (組み込みやテスト) は、中断の合図で止める
+      onAbort = () => {
+        started.stop().then(() => finish(0, "daemon を止めました"), failed);
+      };
+      if (io.signal?.aborted) onAbort();
+      else io.signal?.addEventListener("abort", onAbort, { once: true });
+    }
     const { code, message } = await finished;
     io.stdout(logLine(message));
     return code;

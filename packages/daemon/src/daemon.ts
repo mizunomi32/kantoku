@@ -245,14 +245,22 @@ async function startOwned(
  * 止めている間にもう一度シグナルが来たら、エージェントのプロセスを SIGKILL で止め、forced: true で呼ぶ。
  * シグナルはプロセス全体に届くので、これはプロセスを終えるためのもの。SIGKILL は、この daemon の実行に限らず、
  * このプロセスの中で core が動かしているエージェントと検証のすべてに送る (1 プロセスに 1 つの daemon を前提とする)。
+ *
+ * 起動中の daemon (startDaemon の Promise) も渡せる。起動中に届いたシグナルは、起動し終えてから止める合図として扱う。
+ * 起動に失敗したときは onStopped を呼ばない (失敗は startDaemon を呼んだ側が受ける)。
  * 解除する関数を返す
  */
 export function stopOnSignals(
-  daemon: Daemon,
+  daemon: Daemon | Promise<Daemon>,
   onStopped: (signal: NodeJS.Signals, result: { forced: boolean; error?: unknown }) => void,
   signals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"],
 ): () => void {
   let stopping = false;
+  const stop = (signal: NodeJS.Signals, started: Daemon) =>
+    started.stop().then(
+      () => onStopped(signal, { forced: false }),
+      (error: unknown) => onStopped(signal, { forced: false, error }),
+    );
   const handler = (signal: NodeJS.Signals) => {
     if (stopping) {
       killAllProcesses("SIGKILL");
@@ -260,10 +268,12 @@ export function stopOnSignals(
       return;
     }
     stopping = true;
-    daemon.stop().then(
-      () => onStopped(signal, { forced: false }),
-      (error: unknown) => onStopped(signal, { forced: false, error }),
-    );
+    if (daemon instanceof Promise) {
+      daemon.then(
+        (started) => stop(signal, started),
+        () => {},
+      );
+    } else void stop(signal, daemon);
   };
   for (const s of signals) process.on(s, handler);
   return () => {

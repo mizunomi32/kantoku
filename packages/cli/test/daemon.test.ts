@@ -17,6 +17,7 @@ import { createServer as createHttpServer } from "node:http";
 import { createServer, type Server } from "node:net";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { processAlive, Store, VERSION } from "@kantoku/core";
@@ -490,6 +491,80 @@ describe("--foreground", () => {
     const [code, signal] = await exited;
     expect({ code, signal, out }).toMatchObject({ code: 0, signal: null });
     expect(out).toContain("SIGTERM を受けて daemon を止めました");
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+
+  test("起動の途中で SIGTERM が届いても、起動し終えてから止まり、終了コード 0 で終わる", async () => {
+    // DB をロックしておき、起動を途中で止める (daemon は DB が開けるまで待つ)
+    await mkdir(path.join(repo, ".kantoku"), { recursive: true });
+    const db = new DatabaseSync(path.join(repo, ".kantoku", "kantoku.db"));
+    db.exec("BEGIN EXCLUSIVE");
+    const mainFile = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+    const child = spawn(
+      process.execPath,
+      [
+        "--conditions=source",
+        mainFile,
+        ...["daemon", "start", "--foreground", "--repo", repo, "--host", "0.0.0.0"],
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    if (child.pid === undefined) throw new Error("起動できませんでした");
+    pids.add(child.pid);
+    let out = "";
+    child.stdout.on("data", (d: Buffer) => (out += d.toString()));
+    child.stderr.on("data", (d: Buffer) => (out += d.toString()));
+    const closed = once(child, "close");
+    try {
+      // 待ち受けの警告は、DB を開く前に出る
+      await until(() => out.includes("0.0.0.0 で待ち受けます") || child.exitCode !== null);
+      child.kill("SIGTERM");
+    } finally {
+      db.close();
+    }
+    const [code, signal] = await closed;
+    expect({ code, signal, out }).toMatchObject({ code: 0, signal: null });
+    expect(out).toContain("SIGTERM を受けて daemon を止めました");
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+
+  test("呼び出し側のシグナルの処理は、daemon の処理を付け終えてから外す", async () => {
+    const count = () => ["SIGTERM", "SIGINT"].map((s) => process.listenerCount(s));
+    const before = count();
+    let atRelease: number[] | undefined;
+    const controller = new AbortController();
+    const io: Io = {
+      cwd: repo,
+      stdout: () => {},
+      stderr: () => {},
+      signal: controller.signal,
+      releaseSignals: () => (atRelease = count()),
+    };
+    const running = main(["daemon", "start", "--foreground"], io);
+    try {
+      await until(async () => (await readDaemonFile(repo)) !== undefined);
+    } finally {
+      controller.abort();
+    }
+    expect(await running).toBe(0);
+    expect(atRelease).toEqual(before.map((n) => n + 1));
+    expect(count()).toEqual(before);
+  });
+
+  test("起動を始める前に止める合図が届いていれば、何も起動せずに終了コード 0 で終わる", async () => {
+    let released = false;
+    let err = "";
+    const io: Io = {
+      cwd: repo,
+      stdout: () => {},
+      stderr: (s) => (err += s),
+      signal: AbortSignal.abort("SIGTERM"),
+      releaseSignals: () => (released = true),
+    };
+    expect(await main(["daemon", "start", "--foreground"], io)).toBe(0);
+    // 外さないと、main.ts が終了コードを 130 にする
+    expect(released).toBe(true);
+    expect(err).toContain("起動せずに終わります");
     expect(await exists(daemonFilePath(repo))).toBe(false);
   });
 });
