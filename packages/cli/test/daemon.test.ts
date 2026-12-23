@@ -613,6 +613,37 @@ describe("daemon start / status / stop", () => {
 });
 
 describe("--foreground", () => {
+  test("ログの行の頭は改行のあとにだけ付け、U+2028 などのあとには付けない", async () => {
+    const id = "run\u2028left\u2029x";
+    const store = Store.forRepo(repo);
+    store.createRun({
+      id,
+      repo,
+      taskFile: "tasks.yaml",
+      concurrency: 1,
+      status: "running",
+      baseRef: "main",
+      baseCommit: "a".repeat(40),
+      pid: deadPid(),
+      startedAt: "2026-12-20T10:00:00.000Z",
+      tasks: [],
+    });
+    store.close();
+    const controller = new AbortController();
+    let err = "";
+    const io: Io = { cwd: repo, stdout: () => {}, stderr: (s) => (err += s), signal: controller.signal };
+    const running = main(["daemon", "start", "--foreground"], io);
+    try {
+      await until(async () => (await readDaemonFile(repo)) !== undefined);
+    } finally {
+      controller.abort();
+    }
+    expect(await running).toBe(0);
+    expect(err).toContain(`interrupted にしました: ${id}\n`);
+    // 改行のあとの行には、これまでどおり付く
+    for (const line of err.trimEnd().split("\n")) expect(line).toMatch(/^\S+Z \[\d+\] /);
+  });
+
   test("その場で動かし、中断の合図で止まる", async () => {
     const controller = new AbortController();
     let out = "";
