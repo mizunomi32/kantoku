@@ -574,7 +574,12 @@ describe("merge がぶつかったまま終わったとき", () => {
   const merge = async (
     after: string,
     versions: (string | Buffer)[] = ["base\n", "main\n", "side\n"],
-    { name = "f" as string | Buffer, ...extra }: Partial<TaskSpec> & { name?: string | Buffer } = {},
+    {
+      name = "f",
+      before = "",
+      by = "git merge -q side",
+      ...extra
+    }: Partial<TaskSpec> & { name?: string | Buffer; before?: string; by?: string } = {},
   ) => {
     const [base, main, side] = versions as [string, string, string];
     const file = Buffer.concat([Buffer.from(`${repo}/`), Buffer.from(name)]);
@@ -589,7 +594,7 @@ describe("merge がぶつかったまま終わったとき", () => {
     await git(repo, ["checkout", "-q", "main"]);
     await put(main);
     // 競合はそのまま残っているので、merge するのは最初の試行だけ
-    const once = `if [ ! -e ${q(path.join(shared, "merged"))} ]; then touch ${q(path.join(shared, "merged"))}; ! git merge -q side >&2; fi`;
+    const once = `if [ ! -e ${q(path.join(shared, "merged"))} ]; then touch ${q(path.join(shared, "merged"))}; ${before} ! ${by} >&2; fi`;
     return run(`${once}; ${after}`, extra);
   };
   const unmerged = () => git(worktree(), ["ls-files", "-u"]);
@@ -614,6 +619,43 @@ describe("merge がぶつかったまま終わったとき", () => {
     expect(await merge("echo both > f")).toMatchObject({ status: "passed" });
     expect(await git(repo, ["show", `${BRANCH}:f`])).toBe("both");
     expect(await git(repo, ["merge-base", "side", BRANCH])).toBe(await rev("side"));
+  });
+
+  test.each([
+    "git merge -q --squash side",
+    "git cherry-pick -n side",
+    "git diff main~1 side | git apply --3way",
+  ])("相手の版を指す参照が残らない操作 (%s) でも、相手の版にもとからある行は印とみなさない", async (by) => {
+    const theirs = "side\n<<<<<<< doc\n";
+    const t = await merge("printf 'both\\n<<<<<<< doc\\n' > f", ["base\n", "main\n", theirs], { by });
+    expect(t).toMatchObject({ status: "passed" });
+    expect(await git(repo, ["show", `${BRANCH}:f`])).toBe("both\n<<<<<<< doc");
+  });
+
+  test("git が警告やトレースを stderr に書いても、解決していればコミットする", async () => {
+    vi.stubEnv("GIT_TRACE", "1");
+    try {
+      expect(await merge("echo both > f")).toMatchObject({ status: "passed" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  describe("sparse-checkout の範囲の外でぶつかったとき", () => {
+    const before = "git sparse-checkout set --no-cone /only/;";
+
+    test("残った競合は、競合として伝える", async () => {
+      const t = await merge("true", undefined, { before });
+      expect(t.status).toBe("error");
+      expect(t.error).toContain("解決していない競合の印");
+    });
+
+    test("解決していれば、範囲の外に書いたファイルごとコミットし、置いていないファイルは消さない", async () => {
+      const t = await merge("echo both > f; echo new > g", undefined, { before });
+      expect(t).toMatchObject({ status: "passed" });
+      expect(existsSync(path.join(worktree(), "README.md"))).toBe(false);
+      expect(await git(repo, ["ls-tree", "--name-only", BRANCH])).toBe("README.md\nf\ng");
+    });
   });
 
   test("ファイルを消して解決してもよい", async () => {

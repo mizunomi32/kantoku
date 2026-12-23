@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -31,6 +32,55 @@ const exists = (p: string) =>
   );
 
 describe("git", () => {
+  test("索引の一覧が 64 MiB を超えるリポジトリでも、解決した競合をコミットする", async () => {
+    // 長いパスを、同じ深いディレクトリに並べる。worktree には置かないので、skip-worktree にする
+    const deep = Array.from({ length: 18 }, () => "d".repeat(200)).join("/");
+    const names = Array.from({ length: 20_000 }, (_, i) => `${deep}/${i}`);
+    const blob = async (text: string) => {
+      await writeFile(path.join(repo, "tmp"), text);
+      return git(repo, ["hash-object", "-w", "tmp"]);
+    };
+    const index = (args: string[], lines: string[]) =>
+      expect(spawnSync("git", ["update-index", ...args], { cwd: repo, input: lines.join("\n") }).status).toBe(
+        0,
+      );
+    await git(repo, ["config", "index.version", "4"]);
+    const [base, ours, theirs] = [await blob("base\n"), await blob("ours\n"), await blob("theirs\n")];
+    await rm(path.join(repo, "tmp"));
+    index(
+      ["--index-info"],
+      [...names, "f"].map((name) => `100644 ${ours}\t${name}`),
+    );
+    index(["--skip-worktree", "--stdin"], names);
+    await git(repo, ["commit", "-qm", "big"]);
+    index(
+      ["--index-info"],
+      [
+        `0 ${"0".repeat(ours.length)}\tf`,
+        ...[base, ours, theirs].map((object, i) => `100644 ${object} ${i + 1}\tf`),
+      ],
+    );
+    await writeFile(path.join(repo, "f"), "both\n");
+    expect(await commitAll(repo, "resolved")).toBe(true);
+    expect(await git(repo, ["show", "HEAD:f"])).toBe("both");
+    expect(await git(repo, ["diff", "--name-only", "HEAD~", "HEAD"])).toBe("f");
+  }, 60_000);
+
+  test("add --sparse のない古い Git でもコミットする", async () => {
+    const bin = await tempDir("bin");
+    const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+    const old = `#!/bin/sh\ncase " $* " in *" --sparse "*) echo "error: unknown option" >&2; exit 129;; esac\nexec '${real}' "$@"\n`;
+    await writeFile(path.join(bin, "git"), old, { mode: 0o755 });
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+    try {
+      await writeFile(path.join(repo, "f"), "x\n");
+      expect(await commitAll(repo, "f")).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(await git(repo, ["show", "HEAD:f"])).toBe("x");
+  });
+
   test("hasUncommittedChanges は、表示を絞る設定があっても未追跡ファイルと submodule の変更を見つける", async () => {
     expect(await hasUncommittedChanges(repo)).toBe(false);
     await git(repo, ["config", "status.showUntrackedFiles", "no"]);
