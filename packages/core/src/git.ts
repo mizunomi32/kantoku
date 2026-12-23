@@ -43,19 +43,41 @@ function gitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-/** git を実行して stdout を返す。シェルは通さない。リポジトリは常に cwd から決める */
-export async function git(cwd: string, args: string[]): Promise<string> {
-  return (await gitOutput(cwd, args)).stdout.trimEnd();
+/** git を実行して stdout を返す。シェルは通さない。リポジトリは cwd から決める。env は、足す環境変数 */
+export async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  return (await gitOutput(cwd, args, env)).stdout.trimEnd();
+}
+
+/**
+ * worktree の場所を決めておく環境変数 (--git-dir と --work-tree を渡すのと同じ)。gitDir は、worktree の登録。
+ * cwd から探させると、worktree の .git がなくなったときに、Git は親をたどって利用者のリポジトリを見つけ、
+ * その HEAD や索引を書き換える。決めておけば、.git や登録が途中でなくなっても、失敗するだけで、ほかを探さない。
+ * worktree の設定の core.worktree や core.bare よりも優先される
+ */
+export function worktreeEnv(worktree: string, gitDir: string): NodeJS.ProcessEnv {
+  const parent = path.dirname(gitDir);
+  const common = path.basename(parent) === "worktrees" ? path.dirname(parent) : gitDir;
+  return { GIT_DIR: gitDir, GIT_COMMON_DIR: common, GIT_WORK_TREE: worktree };
 }
 
 /** git を実行して、stdout と stderr をそのまま返す。成功しても stderr に警告が出ることがある */
-async function gitOutput(cwd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+async function gitOutput(
+  cwd: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+): Promise<{ stdout: string; stderr: string }> {
   try {
-    return await execFileAsync("git", args, { cwd, env: gitEnv(), maxBuffer: 64 * 1024 * 1024 });
+    return await execFileAsync("git", args, {
+      cwd,
+      env: { ...gitEnv(), ...env },
+      maxBuffer: 64 * 1024 * 1024,
+    });
   } catch (e) {
     const err = e as { stderr?: string; message: string; code?: unknown };
     const detail = (err.stderr || err.message).trim();
-    throw new GitError(`git ${args.join(" ")} が失敗しました: ${detail}`, {
+    // kantoku が付けた設定 (-c) は、原因を探す役に立たず、長いので省く
+    const shown = args.join(" ").replace(/^(?:-c \S+ )+/, "");
+    throw new GitError(`git ${shown} が失敗しました: ${detail}`, {
       ...(err.stderr ? { stderr: err.stderr } : {}),
       ...(typeof err.code === "number" ? { exitCode: err.code } : {}),
       cause: e,
@@ -183,17 +205,23 @@ export interface WorktreeStatus {
  * worktree のコミットしていない変更と、無視されているディレクトリを調べる。
  * status.showUntrackedFiles=no や submodule を隠す設定があっても、追跡していない新しいファイルや
  * submodule の中の変更を見落とさない。開けないディレクトリがあると、git status は警告だけを出して成功するので、
- * 確かめられなかったものとして例外を投げる (ほかの警告は、見落としにはつながらないので気にしない)
+ * 確かめられなかったものとして例外を投げる (ほかの警告は、見落としにはつながらないので気にしない)。
+ * gitDir (worktree の登録) を渡すと、cwd からリポジトリを探さない (worktreeEnv)
  */
-export async function worktreeStatus(worktree: string): Promise<WorktreeStatus> {
-  const { stdout, stderr } = await gitOutput(worktree, [
+export async function worktreeStatus(worktree: string, gitDir?: string): Promise<WorktreeStatus> {
+  const args = [
     "status",
     "--porcelain",
     "-z",
     "--untracked-files=normal",
     "--ignore-submodules=none",
     "--ignored=traditional",
-  ]);
+  ];
+  const { stdout, stderr } = await gitOutput(
+    worktree,
+    args,
+    gitDir ? worktreeEnv(worktree, gitDir) : undefined,
+  );
   const unopened = /^warning: could not open directory .*$/m.exec(stderr)?.[0];
   if (unopened) throw new GitError(`開けないディレクトリがあります: ${unopened}`, { stderr });
   const ignoredDirs: string[] = [];
@@ -233,34 +261,81 @@ export async function deleteBranch(repo: string, branch: string, budget?: RetryB
   await readingWorktrees(() => git(repo, ["branch", "-D", "--", branch]), budget);
 }
 
-/** kantoku がコミットするときの作者 */
-export const COMMITTER = ["-c", "user.name=kantoku", "-c", "user.email=kantoku@users.noreply.github.com"];
+/**
+ * kantoku が自分で ref やコミットを作るときの設定。作者を kantoku にし、エージェントの作業を記録するのが目的なので、
+ * リポジトリのフックは走らせない (コミットのフックは git commit を使わないので動かないが、ref の更新や索引の書き込みでも動くものがある)
+ */
+export const KANTOKU_CONFIG = [
+  ...["-c", "user.name=kantoku"],
+  ...["-c", "user.email=kantoku@users.noreply.github.com"],
+  ...["-c", "core.hooksPath=/dev/null"],
+];
+
+/** git commit が終わりに消す印。残すと、次のコミットまで途中の操作が続いて見える */
+const CONCLUDED = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "SQUASH_MSG", "MERGE_MSG"];
+
+const readIfPresent = (file: string) =>
+  readFile(file, "utf8").catch((e: NodeJS.ErrnoException) => {
+    if (e.code === "ENOENT" || e.code === "ENOTDIR") return undefined;
+    throw e;
+  });
+
+export interface CommitOptions {
+  /** worktree の登録。省略すると cwd から探す */
+  gitDir?: string;
+  /** 索引の元になったコミット。新しいコミットの親にし、ref がこれでなければ失敗させる。省略すると HEAD */
+  parent?: string;
+  /** 動かす ref。省略すると、HEAD の指すブランチ (なければ HEAD) */
+  ref?: string;
+  /** コミットするときだけ、ref を動かす直前に呼ぶ。例外を投げたら動かさない */
+  check?: () => Promise<unknown>;
+}
 
 /**
- * 未コミットの変更をすべてコミットする。コミットしたら true。
- * merging は、merge の途中か。変更がなくても、コミットして merge を終える (相手のコミットを履歴に入れるため)。
- * check は、コミットするときだけ、その前に呼ぶ。例外を投げたらコミットしない
+ * 未コミットの変更をすべてコミットする。コミットしたら true。merge の途中なら、変更がなくてもコミットして終える。
+ * git commit は、その時点の HEAD の指すブランチを動かす。確かめたあとでほかのプロセスが HEAD を移すと、
+ * 別のブランチにコミットしてしまうので、コミットを先に作り、決めた ref だけを、parent と比べて動かす
  */
 export async function commitAll(
   worktree: string,
   message: string,
-  opts: { merging?: boolean; check?: () => Promise<unknown> } = {},
+  opts: CommitOptions = {},
 ): Promise<boolean> {
-  const status = await git(worktree, ["status", "--porcelain", "--untracked-files=normal"]);
-  if (!status && !opts.merging) return false;
-  await opts.check?.();
-  await git(worktree, ["add", "-A"]);
-  // エージェントの作業を記録するのが目的なので、リポジトリのフックは走らせない。
-  // --no-verify では prepare-commit-msg などが止まらないため、フックの場所ごと無効にする
-  await git(worktree, [
-    ...COMMITTER,
-    "-c",
-    "core.hooksPath=/dev/null",
-    "commit",
-    "--no-verify",
-    "-m",
-    message,
+  const gitDir = opts.gitDir ?? (await git(worktree, ["rev-parse", "--absolute-git-dir"]));
+  const run = (...args: string[]) =>
+    git(worktree, [...KANTOKU_CONFIG, ...args], worktreeEnv(worktree, gitDir));
+  const status = () => run("status", "--porcelain", "--untracked-files=normal");
+  const merging = (await readIfPresent(path.join(gitDir, "MERGE_HEAD")))?.split("\n").filter(Boolean) ?? [];
+  if (!(await status()) && !merging.length) return false;
+  const parent = opts.parent ?? (await run("rev-parse", "--verify", "HEAD^{commit}"));
+  const ref = opts.ref ?? (await run("symbolic-ref", "-q", "HEAD").catch(() => "HEAD"));
+  await run("add", "-A");
+  const [tree, before, sign] = await Promise.all([
+    run("write-tree"),
+    run("rev-parse", "--verify", `${parent}^{tree}`),
+    // git commit と違い、commit-tree は commit.gpgSign を見ない
+    run("config", "--type=bool", "--default=false", "--get", "commit.gpgSign"),
   ]);
+  if (tree === before && !merging.length) {
+    // ステージだけしたファイルを消したときなど、集めてみたら変更がなかった。残っていれば、コミットできない変更
+    if (!(await status())) return false;
+    throw new Error("変更をコミットに入れられません (submodule の中だけの変更など)");
+  }
+  const commit = await run(
+    "commit-tree",
+    ...(sign === "true" ? ["-S"] : []),
+    ...[parent, ...merging].flatMap((p) => ["-p", p]),
+    ...["-m", message, tree],
+  );
+  await opts.check?.();
+  // --no-deref がないと、直前に別名へ替えられたときに、指す先のブランチを動かす
+  await run("update-ref", "--no-deref", "-m", `commit: ${message}`, ref, commit, parent);
+  for (const name of CONCLUDED) {
+    if ((await readIfPresent(path.join(gitDir, name))) === undefined) continue;
+    // 途中の操作の印だけを消す。コミットは済んでいるので、消せなくても失敗にしない
+    await run("cherry-pick", "--quit").catch(() => {});
+    break;
+  }
   return true;
 }
 
@@ -271,9 +346,14 @@ export interface DiffStat {
   commits: number;
 }
 
-/** base コミットから head (省略すると worktree の HEAD) までの変更量 */
-export async function diffStat(worktree: string, base: string, head = "HEAD"): Promise<DiffStat> {
-  const numstat = await git(worktree, ["diff", "--numstat", `${base}..${head}`]);
+/** base コミットから head (省略すると worktree の HEAD) までの変更量。env は git に渡す (worktreeEnv) */
+export async function diffStat(
+  worktree: string,
+  base: string,
+  head = "HEAD",
+  env?: NodeJS.ProcessEnv,
+): Promise<DiffStat> {
+  const numstat = await git(worktree, ["diff", "--numstat", `${base}..${head}`], env);
   let files = 0;
   let insertions = 0;
   let deletions = 0;
@@ -285,6 +365,6 @@ export async function diffStat(worktree: string, base: string, head = "HEAD"): P
     insertions += Number(add) || 0;
     deletions += Number(del) || 0;
   }
-  const commits = Number(await git(worktree, ["rev-list", "--count", `${base}..${head}`]));
+  const commits = Number(await git(worktree, ["rev-list", "--count", `${base}..${head}`], env));
   return { files, insertions, deletions, commits };
 }

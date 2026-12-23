@@ -356,7 +356,7 @@ function withSaved(status: TaskStatus, error: string | undefined, saved: SavedWo
   const reason = joinReasons(error, saved.problem);
   return {
     status,
-    ...(saved.commit ? { commit: saved.commit } : {}),
+    commit: saved.commit,
     ...(saved.diff ? { diff: saved.diff } : {}),
     ...(reason ? { error: reason } : {}),
   };
@@ -616,8 +616,8 @@ interface RunnerContext {
 
 interface TaskResult {
   status: TaskStatus;
-  /** 作業のあるコミット。passed なら、タスクのブランチに入っていることを確かめたもの */
-  commit?: string;
+  /** 作業のあるコミット。passed なら、タスクのブランチに入っていることを確かめたもの。あるのに undefined なら、分からない */
+  commit?: string | undefined;
   diff?: DiffStat;
   error?: string;
 }
@@ -679,7 +679,9 @@ class TaskRunner {
       if (typeof e === "object" && e !== null && storeFailures.has(e)) throw e;
       result = { status: "error", error: (e as Error).message };
     }
-    const { commit = await this.branches.get(task.id)?.head(), ...outcome } = result;
+    const { commit: work, ...outcome } = result;
+    // 分からないと決めたものを、HEAD で補わない (このタスクの作業ではないコミットを指すことがある)
+    const commit = "commit" in result ? work : await this.branches.get(task.id)?.head();
     store.updateTask(runId, task.id, {
       status: result.status,
       ...(commit ? { commit } : {}),

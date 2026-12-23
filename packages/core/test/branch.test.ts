@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
+import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { TaskBranch } from "../src/branch.ts";
@@ -177,13 +177,27 @@ describe("進められなければ、何も動かさずに、作業のある場�
     expect(await git(worktree(), ["rev-parse", "HEAD"])).toBe(await noted("y"));
   });
 
-  test("cherry-pick の手順が残っている", async () => {
+  test("cherry-pick がぶつかって止まり、手順が残っていれば、衝突の印の入ったファイルをコミットしない", async () => {
     const t = await run(
-      `echo x > f; git add f; git commit -qm x; git checkout -q -b pick HEAD~1; echo y > f; git add f; git commit -qm y; ${commit("z")}; git checkout -q ${BRANCH}; git cherry-pick pick~1 pick || true; echo xy > f`,
+      `echo x > f; git add f; git commit -qm x; ${note("x")}; git checkout -q -b pick HEAD~1; echo y > f; git add f; git commit -qm y; ${commit("z")}; git checkout -q ${BRANCH}; git cherry-pick pick~1 pick || true`,
     );
-    expect(t.status).toBe("error");
-    expect(t.error).toMatch(/^cherry-pick か revert の途中/);
-    expect(await files(BRANCH)).toEqual(["f"]);
+    expect(t).toMatchObject({ status: "error", diff: { files: 1, commits: 1 }, commit: await noted("x") });
+    expect(t.error).toMatch(
+      /^cherry-pick か revert の途中で止まっていて、まだ行っていない手順 \([0-9a-f]+\)/,
+    );
+    expect(await rev(BRANCH)).toBe(await noted("x"));
+    expect(await readFile(path.join(worktree(), "f"), "utf8")).toContain("<<<<<<<");
+  });
+
+  test.each([
+    ["worktree", `W=$PWD; cd ${"$MAIN"}; git worktree remove --force "$W"`],
+    ["worktree の登録", 'rm -rf "$(git rev-parse --git-dir)"'],
+  ])("%s がなくなっても、ブランチに残っているコミットと差分を記録する", async (_, agent) => {
+    const t = await run(`MAIN=${q(repo)}; ${commit("x")}; ${note("x")}; ${agent}`);
+    expect(t).toMatchObject({ status: "error", diff: { files: 1, commits: 1 }, commit: await noted("x") });
+    expect(t.error).toContain(
+      `コミット ${(await noted("x")).slice(0, 12)} までの作業は、タスクのブランチ ${BRANCH} に残っています`,
+    );
   });
 
   test("worktree の .git がなくなっていても、利用者のブランチにコミットしない", async () => {
@@ -191,7 +205,7 @@ describe("進められなければ、何も動かさずに、作業のある場�
     const main = await rev("main");
     const t = await run(`${commit("x")}; echo y > y; rm .git`, { verify: "true" });
     expect(t).toMatchObject({ status: "error", diff: { files: 1 }, commit: await rev(BRANCH) });
-    expect(t.error).toContain(".git がなくなったか");
+    expect(t.error).toContain(".git がありません");
     expect(await rev("main")).toBe(main);
     expect(await git(repo, ["status", "--porcelain"])).toBe(" M README.md");
     expect(existsSync(path.join(worktree(), "y"))).toBe(true);
@@ -205,6 +219,24 @@ describe("進められなければ、何も動かさずに、作業のある場�
     expect(await rev("main")).toBe(main);
   });
 
+  test("タスクのブランチが別名に変えられていても、worktree の HEAD にある作業と差分を記録する", async () => {
+    const t = await run(
+      `git checkout -q --detach; ${commit("x")}; ${note("x")}; git symbolic-ref ${REF} refs/heads/main`,
+    );
+    expect(t).toMatchObject({ status: "error", diff: { files: 1, commits: 1 }, commit: await noted("x") });
+    expect(t.error).toContain((await noted("x")).slice(0, 12));
+  });
+
+  test("作業のコミットが分からなければ、ベースを作業として記録しない", async () => {
+    const t = await run(
+      `${commit("x")}; git checkout -q --detach; git branch -qD ${BRANCH}; git symbolic-ref HEAD ${REF}; rm -r "$(git rev-parse --git-dir)/logs"`,
+    );
+    expect(t.status).toBe("error");
+    expect(t.commit).toBeUndefined();
+    expect(t.diff).toBeUndefined();
+    expect(t.error).toContain("特定できません");
+  });
+
   test("時間切れなどの理由は、作業の場所より先に書く", async () => {
     // どこまで進んだところで止められるかによらないよう、エージェントが動く前に HEAD を移しておく
     const t = await run("sleep 30", { timeoutMinutes: 0.01 }, (e) => {
@@ -216,7 +248,61 @@ describe("進められなければ、何も動かさずに、作業のある場�
   });
 });
 
+describe("やめたか、手で終えた cherry-pick の記録だけが残っていても、エラーにしない", () => {
+  beforeEach(async () => {
+    for (const name of ["side", "side2", "side3"]) {
+      await git(repo, ["checkout", "-q", "-b", name, "main"]);
+      await writeFile(path.join(repo, name), `${name}\n`);
+      await git(repo, ["add", name]);
+      await git(repo, ["commit", "-q", "-m", name]);
+    }
+    await git(repo, ["checkout", "-q", "main"]);
+  });
+  const own = "echo q > side; git add side; git commit -qm q";
+
+  test.each([
+    [
+      "reset --hard でやめた",
+      `${own}; git cherry-pick side side2 || git reset -q --hard; ${commit("x")}`,
+      "side x",
+    ],
+    [
+      "残りを手で行った",
+      `${own}; git cherry-pick side side2 || { echo r > side; git add side; git commit -qm res; git cherry-pick side2; }`,
+      "side side2",
+    ],
+    [
+      "最後の手順が空で止まった",
+      `git cherry-pick side side2; git cherry-pick side3 side || true`,
+      "side side2 side3",
+    ],
+    [
+      "空で止まり、残りの手順の変更ももう入っている",
+      `git cherry-pick side side2; git cherry-pick side2 side || true`,
+      "side side2",
+    ],
+  ])("%s", async (_, agent, expected) => {
+    const t = await run(agent, { verify: "true" });
+    expect(t.error).toBeUndefined();
+    expect(t.status).toBe("passed");
+    expect((await files(BRANCH)).join(" ")).toBe(expected);
+    // 記録が残ったままの場合を試している
+    expect(existsSync(path.join(repo, ".git", "worktrees", "a", "sequencer"))).toBe(true);
+  });
+});
+
 describe("ほかの worktree が使っているブランチは動かさない", () => {
+  test("ほかの worktree の rebase や bisect が、調べている間に終わっても、失敗にしない", async () => {
+    // あるのに読むと ENOENT になるもの (指す先のないリンク) で、確かめてから読むまでに消えたのと同じ様子を作る
+    const other = path.join(shared, "wt");
+    await git(repo, ["worktree", "add", "-q", "--detach", other]);
+    const admin = await git(other, ["rev-parse", "--absolute-git-dir"]);
+    await symlink("gone", path.join(admin, "BISECT_START"));
+    const t = await run("echo x > x");
+    expect(t.error).toBeUndefined();
+    expect(t.status).toBe("passed");
+  });
+
   test.each([
     [
       "ブランチを進めない",
@@ -269,6 +355,66 @@ describe("検証がエージェントの作業を外したら、合格にしな�
   });
 });
 
+test("検証がブランチを巻き戻したことは、.git/info/grafts で履歴を差し替えても見落とさない", async () => {
+  const t = await run(commit("x"), {
+    verify: `X=$(git rev-parse HEAD); git reset -q --hard HEAD~1; ${commit("y")}; echo "$(git rev-parse HEAD) $X" > "$(git rev-parse --git-common-dir)/info/grafts"`,
+  });
+  expect(t.status).toBe("error");
+  expect(t.error).toContain("ブランチから外れました");
+});
+
+describe("利用者の作業ツリーに触れない", () => {
+  let before: { main: string; index: Buffer };
+  beforeEach(async () => {
+    await writeFile(path.join(repo, "README.md"), "# 利用者の変更\n");
+    await writeFile(path.join(repo, "wip"), "wip\n");
+    await git(repo, ["status"]);
+    before = { main: await rev("main"), index: await readFile(path.join(repo, ".git", "index")) };
+  });
+  const expectUntouched = async () => {
+    expect(await git(repo, ["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+    expect(await rev("main")).toBe(before.main);
+    expect((await readFile(path.join(repo, ".git", "index"))).equals(before.index)).toBe(true);
+    expect(await git(repo, ["status", "--porcelain"])).toBe(" M README.md\n?? wip");
+  };
+
+  test.each([
+    ["HEAD を戻す前", `git checkout -q --detach; ${commit("x")}`, ["x"]],
+    ["コミットする前", "echo x > x", ["x"]],
+  ])("残ったプロセスが、%sに worktree の .git を消しても", async (_, agent, saved) => {
+    const proto = TaskBranch.prototype as unknown as { checkIdentity: () => Promise<void> };
+    const real = proto.checkIdentity;
+    vi.spyOn(proto, "checkIdentity").mockImplementationOnce(async function (this: typeof proto) {
+      await real.call(this);
+      rmSync(path.join(worktree(), ".git"));
+    });
+    const t = await run(agent, { verify: `touch ${q(path.join(shared, "verified"))}` });
+    await expectUntouched();
+    expect(await files(BRANCH)).toEqual(saved);
+    // .git のない worktree で検証を動かすと、その git は利用者のリポジトリを動かしてしまう
+    expect(t.status).toBe("error");
+    expect(existsSync(path.join(shared, "verified"))).toBe(false);
+  });
+
+  test("worktree の core.worktree で利用者の作業ツリーを指しても、worktree のファイルをコミットする", async () => {
+    const t = await run(
+      `echo x > x; git config extensions.worktreeConfig true; git config --worktree core.worktree ${q(repo)}`,
+    );
+    expect(t).toMatchObject({ status: "passed", diff: { files: 1 } });
+    expect(await files(BRANCH)).toEqual(["x"]);
+    await expectUntouched();
+  });
+
+  test("worktree の索引を利用者の索引へのリンクに替えても、書き換えない", async () => {
+    const t = await run(
+      `echo x > x; D=$(git rev-parse --git-dir); rm "$D/index"; ln -s ${q(path.join(repo, ".git", "index"))} "$D/index"`,
+    );
+    await expectUntouched();
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("リンクに替わっています");
+  });
+});
+
 test("変更のない merge の途中なら、コミットして終える", async () => {
   await git(repo, ["checkout", "-q", "-b", "side"]);
   await git(repo, ["commit", "-q", "--allow-empty", "-m", "side"]);
@@ -287,6 +433,16 @@ describe("確かめている間に、ほかのプロセスが動かしたとき"
     });
   };
 
+  /** main の次に late を足したコミットを、どのブランチも動かさずに作る */
+  const lateCommit = async () => {
+    const other = path.join(shared, "late");
+    await git(repo, ["worktree", "add", "-q", "--detach", other, "main"]);
+    await writeFile(path.join(other, "late"), "late\n");
+    await git(other, ["add", "late"]);
+    await git(other, ["commit", "-q", "-m", "late"]);
+    return git(other, ["rev-parse", "HEAD"]);
+  };
+
   test("ブランチが動いていたら、進めずに失敗し、どちらのコミットも残す", async () => {
     await git(repo, ["checkout", "-q", "-b", "side"]);
     await git(repo, ["commit", "-q", "--allow-empty", "-m", "side"]);
@@ -298,6 +454,82 @@ describe("確かめている間に、ほかのプロセスが動かしたとき"
     expect(t.error).toContain("進められませんでした");
     expect(await rev(BRANCH)).toBe(side);
     expect(await git(worktree(), ["rev-parse", "HEAD"])).toBe(await noted("x"));
+  });
+
+  test("進める必要がなくても、ブランチが動いていたら、その変更を取り消すコミットをしない", async () => {
+    let late = "";
+    interrupt(async () => {
+      late = await lateCommit();
+      await git(repo, ["update-ref", REF, late]);
+    });
+    const t = await run("git checkout -q --detach; echo x > x");
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("進められませんでした");
+    expect(await rev(BRANCH)).toBe(late);
+  });
+
+  test("コミットする間にブランチが動いたら、その変更を取り消すコミットをしない", async () => {
+    let late = "";
+    interrupt(async () => {
+      late = await lateCommit();
+      await git(repo, ["update-ref", REF, late]);
+    });
+    const t = await run("echo x > x");
+    expect(t.status).toBe("error");
+    expect(await rev(BRANCH)).toBe(late);
+    expect(existsSync(path.join(worktree(), "x"))).toBe(true);
+  });
+
+  test("ブランチがほかの worktree から動かされ、ファイルが古いままなら、取り消すコミットをしない", async () => {
+    const other = q(path.join(shared, "wt"));
+    const t = await run(
+      `git worktree add -q --detach ${other}; (cd ${other}; ${commit("x")}; git update-ref ${REF} HEAD)`,
+      { verify: "true" },
+    );
+    expect(t).toMatchObject({ status: "error", diff: { files: 1 }, commit: await rev(BRANCH) });
+    expect(t.error).toContain("worktree の外から");
+    expect(await files(BRANCH)).toEqual(["x"]);
+  });
+
+  test.each([
+    ["ブランチを進める", `git checkout -q --detach; ${commit("x")}`],
+    ["コミットする", "echo x > x"],
+  ])(
+    "%s間に、ほかの worktree がブランチをチェックアウトしたら、成功にせず、場所を伝える",
+    async (_, agent) => {
+      const other = path.join(shared, "wt");
+      interrupt(() => git(repo, ["worktree", "add", "-q", "--force", other, BRANCH]));
+      const t = await run(agent);
+      expect(t).toMatchObject({ status: "error", diff: { files: 1 }, commit: await rev(BRANCH) });
+      expect(t.error).toContain(other);
+      expect(t.error).toContain((await rev(BRANCH)).slice(0, 12));
+    },
+  );
+
+  test("コミットする間に HEAD がほかのブランチへ移っても、そのブランチを動かさない。署名と merge の親は残す", async () => {
+    await git(repo, ["branch", "other"]);
+    await git(repo, ["checkout", "-q", "-b", "side"]);
+    await git(repo, ["commit", "-q", "--allow-empty", "-m", "side"]);
+    await git(repo, ["checkout", "-q", "main"]);
+    const gpg = path.join(shared, "gpg");
+    await writeFile(
+      gpg,
+      '#!/bin/sh\ncat > /dev/null\nprintf "\\n[GNUPG:] SIG_CREATED \\n" >&2\nprintf -- "-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n"\n',
+    );
+    await chmod(gpg, 0o755);
+    await git(repo, ["config", "gpg.format", "openpgp"]);
+    await git(repo, ["config", "gpg.program", gpg]);
+    await git(repo, ["config", "commit.gpgSign", "true"]);
+    const other = await rev("other");
+    interrupt(() => git(worktree(), ["symbolic-ref", "HEAD", "refs/heads/other"]));
+    const t = await run("git merge -q --no-commit --no-ff side; echo x > x");
+    expect(await rev("other")).toBe(other);
+    expect(t).toMatchObject({ status: "error", diff: { files: 1 }, commit: await rev(BRANCH) });
+    expect(t.error).toContain("動きました");
+    expect(await files(BRANCH)).toEqual(["x"]);
+    expect(await rev(`${BRANCH}^2`)).toBe(await rev("side"));
+    expect(await git(repo, ["cat-file", "commit", BRANCH])).toContain("gpgsig -----BEGIN PGP SIGNATURE");
+    expect(existsSync(path.join(repo, ".git", "worktrees", "a", "MERGE_HEAD"))).toBe(false);
   });
 
   test("ブランチのない HEAD に続けてコミットされていたら、そのコミットの場所を伝える", async () => {

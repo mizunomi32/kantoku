@@ -306,7 +306,7 @@ describe("runTasks", () => {
     const t = record.tasks[0];
     expect(t).toMatchObject({ status: "error", diff: { files: 1 } });
     expect(t?.error).toMatch(
-      /^検証コマンドを起動できません: spawn .*ENOENT。変更のコミットに失敗しました: git rev-parse .*ENOENT$/,
+      /^検証コマンドを起動できません: spawn .*ENOENT。worktree .* を使えないため、変更をコミットしていません \(開けません: ENOENT.*コミット [0-9a-f]{12} までの作業は、タスクのブランチ kantoku\/run-1\/a に残っています$/,
     );
     expect(t?.attempts).toHaveLength(1);
     expect(t?.attempts[0]?.error).toMatch(/^検証コマンドを起動できません: spawn .*ENOENT$/);
@@ -501,7 +501,7 @@ describe("runTasks", () => {
       try {
         const t = await retry(breakGit, false, store);
         expect(t?.error).toMatch(
-          /^プロセスを記録できません: pid を書けない。変更のコミットに失敗しました: git /,
+          /^プロセスを記録できません: pid を書けない。worktree .* を使えないため、変更をコミットしていません \(\.git の中身が壊れています\)。コミット /,
         );
         expect(t?.diff).toEqual({ files: 1, insertions: 1, deletions: 0, commits: 1 });
       } finally {
@@ -512,7 +512,7 @@ describe("runTasks", () => {
     test("起動できず、git も失敗したら、両方の理由を書き、前の試行で数えた差分を残す", async () => {
       const t = await retry(breakGit, true);
       expect(t?.error).toMatch(
-        /^エージェントを起動できません: spawn .*ENOENT。変更のコミットに失敗しました: git /,
+        /^エージェントを起動できません: spawn .*ENOENT。worktree .* を使えないため、変更をコミットしていません \(\.git の中身が壊れています\)。コミット /,
       );
       expect(t?.diff).toEqual({ files: 1, insertions: 1, deletions: 0, commits: 1 });
     });
@@ -614,7 +614,9 @@ describe("runTasks", () => {
   test("エージェントを止められず、変更のコミットにも失敗したら、止められなかった理由に続けて書く", async () => {
     // worktree の .git を壊し、git を失敗させる
     const { t, error } = await runUnstoppable("echo a > a.txt; echo broken > .git; sleep 30");
-    expect(t?.error?.startsWith(`${error}。変更のコミットに失敗しました: git rev-parse `)).toBe(true);
+    expect(
+      t?.error?.startsWith(`${error}。worktree ${worktreePath(repo, "run-1", "a")} を使えないため、`),
+    ).toBe(true);
     // コミットはできていないが、差分は worktree の .git を使わずに数えられる
     expect(t?.diff).toEqual({ files: 0, insertions: 0, deletions: 0, commits: 0 });
     expect(t?.attempts[0]?.error).toBe(error);

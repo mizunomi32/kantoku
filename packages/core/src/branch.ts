@@ -1,12 +1,21 @@
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { COMMITTER, commitAll, type DiffStat, diffStat, GitError, git, resolveCommit } from "./git.ts";
-import { listWorktrees, operationInProgress, pathPresent } from "./worktree.ts";
+import {
+  commitAll,
+  type DiffStat,
+  diffStat,
+  GitError,
+  git,
+  KANTOKU_CONFIG,
+  resolveCommit,
+  worktreeEnv,
+} from "./git.ts";
+import { adminRoot, checkLink, isMissing, listWorktrees, operationInProgress } from "./worktree.ts";
 
 /** 作業を残した結果。git が失敗しても例外にせず、problem に理由を入れる */
 export interface SavedWork {
-  /** 作業のあるコミット。problem がなければ、タスクのブランチの先頭 */
-  commit?: string;
+  /** 作業のあるコミット。problem がなければ、タスクのブランチの先頭。分からなければ undefined */
+  commit?: string | undefined;
   /** commit までの差分。数え直せなければ、前に数えたもの */
   diff?: DiffStat;
   /** コミットか集計に失敗したか、作業がタスクのブランチに入っていないときの理由 */
@@ -16,23 +25,34 @@ export interface SavedWork {
 /** 作業がタスクのブランチに入っていない。work は、いま分かっている、作業のあるコミット */
 class MisplacedWorkError extends Error {
   override name = "MisplacedWorkError";
-  readonly work: string | undefined;
-  constructor(message: string, work: string | undefined) {
+  /** null なら、どのコミットか分からない (undefined なら、worktree の HEAD とブランチから決める) */
+  readonly work: string | null | undefined;
+  constructor(message: string, work: string | null | undefined) {
     super(message);
     this.work = work;
   }
 }
 
-/** ref を動かすときの設定。自動コミットと同じく、リポジトリのフック (reference-transaction) を走らせない */
-const MOVING = [...COMMITTER, "-c", "core.hooksPath=/dev/null"];
 const NO_COMMIT = /^0+$/;
 const short = (commit: string) => commit.slice(0, 12);
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** ancestor が commit と同じか、その祖先か。git replace で差し替えた履歴は信じない */
+/** ファイルの中身。なければ undefined。ほかの Git が消すことがあるので、あるかを先に確かめず、直接読む */
+async function readIfPresent(file: string): Promise<string | undefined> {
+  try {
+    return await readFile(file, "utf8");
+  } catch (e) {
+    if (isMissing(e)) return undefined;
+    throw e;
+  }
+}
+
+/** ancestor が commit と同じか、その祖先か。git replace や .git/info/grafts で差し替えた履歴は信じない */
 async function contains(repo: string, commit: string, ancestor: string): Promise<boolean> {
   try {
-    await git(repo, ["--no-replace-objects", "merge-base", "--is-ancestor", ancestor, commit]);
+    await git(repo, ["--no-replace-objects", "merge-base", "--is-ancestor", ancestor, commit], {
+      GIT_GRAFT_FILE: "/dev/null",
+    });
     return true;
   } catch (e) {
     if (e instanceof GitError && e.exitCode === 1) return false;
@@ -55,8 +75,10 @@ export class TaskBranch {
   private readonly baseCommit: string;
   /** worktree の登録 (.git/worktrees/<名前>) */
   private readonly gitDir: string;
-  /** 最後に確かめた、ブランチの先頭 */
-  private known: string;
+  /** worktree で動かす git に渡す、場所の指定 */
+  private readonly env: NodeJS.ProcessEnv;
+  /** 最後に確かめた、ブランチの先頭。まだなければ undefined (ベースは、このタスクの作業ではない) */
+  private known: string | undefined;
 
   private constructor(repo: string, worktree: string, branch: string, baseCommit: string, gitDir: string) {
     this.repo = repo;
@@ -64,13 +86,21 @@ export class TaskBranch {
     this.branch = branch;
     this.baseCommit = baseCommit;
     this.gitDir = gitDir;
-    this.known = baseCommit;
+    this.env = worktreeEnv(worktree, gitDir);
   }
 
   /** baseCommit から作ったばかりの worktree を受け持つ。エージェントを動かす前に呼ぶ */
   static async open(repo: string, worktree: string, branch: string, baseCommit: string): Promise<TaskBranch> {
-    const gitDir = await git(worktree, ["rev-parse", "--absolute-git-dir"]);
-    return new TaskBranch(repo, worktree, branch, baseCommit, gitDir);
+    // git に worktree の中から探させない (作ったときのフックが .git を消していると、利用者のリポジトリが見つかる)
+    const real = await realpath(worktree);
+    const link = await checkLink(await adminRoot(repo), real);
+    if (link.kind !== "ok") throw new Error(`作った worktree を使えません: ${link.reason}`);
+    return new TaskBranch(repo, real, branch, baseCommit, link.admin);
+  }
+
+  /** worktree で git を動かす。場所はいつも決めて渡し、cwd からは探させない */
+  private git(...args: string[]): Promise<string> {
+    return git(this.worktree, args, this.env);
   }
 
   private get ref(): string {
@@ -91,22 +121,37 @@ export class TaskBranch {
     } catch (e) {
       const misplaced = e instanceof MisplacedWorkError;
       problems.push(misplaced ? e.message : `変更のコミットに失敗しました: ${messageOf(e)}`);
-      commit = (misplaced ? e.work : undefined) ?? (await this.head());
+      const work = misplaced ? e.work : undefined;
+      const tip = await this.tip().catch(() => undefined);
+      const head = await this.head();
+      // worktree を使えないときのブランチは、ベースのままなら、このタスクの作業があるとは言えない
+      const left = tip === this.baseCommit ? undefined : tip;
+      commit = work === null ? undefined : (work ?? head ?? left ?? this.known);
+      if (commit === undefined) {
+        problems.push("作業のあるコミットを特定できません");
+      } else if (work === undefined && (misplaced || head === undefined)) {
+        // worktree か登録がなくなったか、替わっている。コミットした分が残っている場所を伝える
+        const onBranch = tip && (await contains(this.repo, tip, commit).catch(() => false));
+        const where = onBranch ? `タスクのブランチ ${this.branch}` : "リポジトリ";
+        problems.push(`コミット ${short(commit)} までの作業は、${where} に残っています`);
+      }
       // 検証が HEAD をほかの所へ移しただけなら、HEAD にあるのはエージェントの作業ではない
       const { must } = opts;
       if (must && !(commit && (await contains(this.repo, commit, must).catch(() => false)))) commit = must;
     }
-    try {
-      if (commit === undefined) throw new Error("worktree の HEAD のコミットを読めません");
-      // .git が壊れていても数えられるよう、worktree を使えなければリポジトリで数える (コミットは共有している)
-      diff = await diffStat(this.worktree, this.baseCommit, commit).catch(() =>
-        diffStat(this.repo, this.baseCommit, commit as string),
-      );
-    } catch (e) {
-      problems.push(`差分の集計に失敗しました: ${messageOf(e)}`);
+    if (commit !== undefined) {
+      const work = commit;
+      try {
+        // worktree を使えなければリポジトリで数える (コミットは共有している)
+        diff = await diffStat(this.worktree, this.baseCommit, work, this.env).catch(() =>
+          diffStat(this.repo, this.baseCommit, work),
+        );
+      } catch (e) {
+        problems.push(`差分の集計に失敗しました: ${messageOf(e)}`);
+      }
     }
     return {
-      ...(commit ? { commit } : {}),
+      commit,
       ...(diff ? { diff } : {}),
       ...(problems.length ? { problem: problems.join("。") } : {}),
     };
@@ -115,7 +160,9 @@ export class TaskBranch {
   /** worktree の HEAD のコミット。なければ (まだコミットのないブランチなど) undefined */
   async head(): Promise<string | undefined> {
     try {
-      // worktree の .git がなくなっていると、cwd からは元の作業ツリーの HEAD を読んでしまう
+      // 登録がリンクに替わっていたら、指す先はほかの worktree か、元の作業ツリーのもの
+      if ((await realpath(this.gitDir)) !== this.gitDir) return undefined;
+      // worktree のディレクトリがなくても読めるよう、リポジトリで動かす
       return await git(this.repo, [`--git-dir=${this.gitDir}`, "rev-parse", "--verify", "HEAD^{commit}"]);
     } catch {
       return undefined;
@@ -125,7 +172,7 @@ export class TaskBranch {
   /** HEAD の指すブランチ (refs/heads/ から始まる)。どのブランチも指していなければ undefined */
   private async headRef(): Promise<string | undefined> {
     try {
-      return await git(this.worktree, ["symbolic-ref", "-q", "HEAD"]);
+      return await this.git("symbolic-ref", "-q", "HEAD");
     } catch (e) {
       if (e instanceof GitError && e.exitCode === 1) return undefined;
       throw e;
@@ -140,9 +187,12 @@ export class TaskBranch {
       if (name !== this.ref) continue;
       // ほかのブランチの別名にされていると、コミットしたときに、そのブランチが動いてしまう
       if (target) {
+        // HEAD が別名か、その指す先を指していれば、HEAD からは別名の先のコミットが読める。作業は reflog でしか分からない
+        const on = await this.headRef();
+        const work = on === this.ref || on === target ? await this.lastHead() : await this.head();
         throw new MisplacedWorkError(
-          `タスクのブランチ ${this.branch} が ${target} の別名 (symbolic ref) に変えられているため、変更をコミットしていません`,
-          commit,
+          `タスクのブランチ ${this.branch} が ${target} の別名 (symbolic ref) に変えられているため、変更をコミットしていません。${work ? `worktree の最後のコミットは ${short(work)} です` : `worktree は ${this.worktree} です`}`,
+          work ?? null,
         );
       }
       return commit;
@@ -151,16 +201,30 @@ export class TaskBranch {
   }
 
   /**
-   * worktree の Git の情報が、作ったときのままか確かめる。.git がなくなっていると、Git は親をたどって
-   * 元の作業ツリーを見つけるので、利用者のブランチに、利用者の変更をコミットしてしまう
+   * worktree と登録が、作ったときのままか確かめる。git には場所を決めて渡すので、なくなっていても利用者のリポジトリは
+   * 見つからない。ここでは、リンクなどで利用者のものに替わっていないことと、次に動かすエージェントや検証が
+   * 中で git を使えることを確かめる (.git がなければ、そこでの git は利用者のリポジトリを動かしてしまう)
    */
   private async checkIdentity(): Promise<void> {
-    const gitDir = await git(this.worktree, ["rev-parse", "--absolute-git-dir"]);
-    if (gitDir === this.gitDir) return;
-    throw new MisplacedWorkError(
-      `worktree の .git がなくなったか、別のリポジトリに替わっているため、変更をコミットしていません (いまは ${gitDir})。作業は ${this.worktree} にあります`,
-      undefined,
-    );
+    const fail = (reason: string): never => {
+      throw new MisplacedWorkError(
+        `worktree ${this.worktree} を使えないため、変更をコミットしていません (${reason})`,
+        undefined,
+      );
+    };
+    const real = await realpath(this.worktree).catch((e) => fail(`開けません: ${messageOf(e)}`));
+    if (real !== this.worktree) fail(`${real} へのリンクに替わっています`);
+    const link = await checkLink(path.dirname(this.gitDir), this.worktree);
+    if (link.kind !== "ok") return fail(link.reason);
+    if (link.admin !== this.gitDir) fail(`.git が、別の登録を指しています: ${link.admin}`);
+    for (const name of ["HEAD", "index"]) {
+      const file = path.join(this.gitDir, name);
+      const linked = await lstat(file).then(
+        (st) => st.isSymbolicLink(),
+        (e) => !isMissing(e),
+      );
+      if (linked) fail(`登録の中の ${name} が、ほかのファイルへのリンクに替わっています`);
+    }
   }
 
   /**
@@ -168,12 +232,16 @@ export class TaskBranch {
    * チェックアウトしているものに加えて、rebase や bisect の途中のものも数える (終えるとブランチに戻る)
    */
   private async otherUser(): Promise<string | undefined> {
-    const own = await realpath(this.worktree);
     for (const e of await listWorktrees(this.repo)) {
-      if (e.branch === this.ref && (await realpath(e.path).catch(() => undefined)) !== own) return e.path;
+      if (e.branch !== this.ref) continue;
+      if ((await realpath(e.path).catch(() => undefined)) !== this.worktree) return e.path;
     }
     const root = path.dirname(this.gitDir);
-    const names = await readdir(root);
+    // どの登録も、ほかの Git が同時に消すことがある。なくなっていれば、もう使っていない
+    const names = await readdir(root).catch((e) => {
+      if (isMissing(e)) return [];
+      throw e;
+    });
     for (const dir of [path.dirname(root), ...names.map((n) => path.join(root, n))]) {
       if (dir === this.gitDir) continue;
       for (const [file, name] of [
@@ -182,9 +250,8 @@ export class TaskBranch {
         ["rebase-apply/head-name", this.ref],
         ["BISECT_START", this.branch],
       ] as const) {
-        const target = path.join(dir, file);
-        if (!(await pathPresent(target))) continue;
-        if ((await readFile(target, "utf8")).split(/\r?\n/).includes(name)) return dir;
+        const text = await readIfPresent(path.join(dir, file));
+        if (text?.split(/\r?\n/).includes(name)) return dir;
       }
     }
     return undefined;
@@ -206,18 +273,59 @@ export class TaskBranch {
     return `作業は worktree ${this.worktree}${head ? ` (HEAD は ${short(head)})` : ""} にあります`;
   }
 
+  /** worktree の HEAD の reflog の、最後のコミット。読めなければ undefined */
+  private async lastLogged(): Promise<string | undefined> {
+    const text = await readIfPresent(path.join(this.gitDir, "logs", "HEAD"));
+    const [from = "", to = ""] = (text?.trimEnd().split("\n").at(-1) ?? "").split(" ");
+    return (NO_COMMIT.test(to) ? from : to) || undefined;
+  }
+
   /**
    * ブランチのなくなった HEAD が、最後に指していたコミット。ブランチを消すとその reflog も消えるが、
-   * worktree の HEAD の reflog は残る。Git は、指す先のない HEAD の reflog を読めないので、ファイルを読む
+   * worktree の HEAD の reflog は残る。Git は、指す先のない HEAD の reflog を読めないので、ファイルを読む。
+   * 分からなければ undefined
    */
-  private async lastHead(): Promise<string> {
-    try {
-      const lines = (await readFile(path.join(this.gitDir, "logs", "HEAD"), "utf8")).trimEnd().split("\n");
-      const [from = "", to = ""] = (lines.at(-1) ?? "").split(" ");
-      return await resolveCommit(this.repo, NO_COMMIT.test(to) ? from : to);
-    } catch {
-      return this.known;
+  private async lastHead(): Promise<string | undefined> {
+    const logged = await this.lastLogged().catch(() => undefined);
+    // reflog が読めなければ、前の試行までに確かめたもの。それもなければ分からない
+    return logged ? resolveCommit(this.repo, logged).catch(() => this.known) : this.known;
+  }
+
+  /**
+   * 途中で止まった cherry-pick か revert の、まだ行っていない手順。
+   * 手順の記録 (sequencer) は、reset --hard でやめたり、残りを手で行ったりしたあとにも残る。いま行っている手順の印
+   * (CHERRY_PICK_HEAD など) がなければ、やめたものとして数えない。変更がもう入っている手順も数えない
+   */
+  private async stepsLeft(head: string): Promise<string[]> {
+    const read = (...name: string[]) => readIfPresent(path.join(this.gitDir, ...name));
+    const current = ((await read("CHERRY_PICK_HEAD")) ?? (await read("REVERT_HEAD")))?.trim();
+    const todo = current && (await read("sequencer", "todo"));
+    if (!current || !todo) return [];
+    const steps = [...todo.matchAll(/^(p|pick|r|revert)\s+([0-9a-f]+)/gm)].map((m) => ({
+      revert: m[1]?.startsWith("r"),
+      commit: m[2] as string,
+    }));
+    const at = steps.findIndex((s) => current.startsWith(s.commit));
+    // 記録にない手順なら、やめたあとに始めた別の操作の途中
+    if (at < 0) return [];
+    const mainline = /^\s*mainline\s*=\s*(\d+)/m.exec((await read("sequencer", "opts")) ?? "")?.[1];
+    const left: string[] = [];
+    for (const { revert, commit } of steps.slice(at + 1)) {
+      const before = `${commit}^${mainline ?? ""}`;
+      try {
+        // 同じ変更のコミットが、もうある
+        if (!revert && !mainline && !(await this.git("cherry", head, commit, before)).startsWith("+"))
+          continue;
+        // 行っても、何も変わらない
+        const [base, theirs] = revert ? [commit, before] : [before, commit];
+        const tree = await this.git("merge-tree", "--write-tree", `--merge-base=${base}`, head, theirs);
+        if (tree === (await this.git("rev-parse", `${head}^{tree}`))) continue;
+      } catch {
+        // ぶつかる (まだ行っていない) か、確かめられない (merge-tree の古い Git)
+      }
+      left.push(short(commit));
     }
+    return left;
   }
 
   /** HEAD がタスクのブランチになく、ブランチも進められない。何も動かさずに (HEAD がブランチになければコミットはして)、場所を伝える */
@@ -226,7 +334,12 @@ export class TaskBranch {
     // ブランチのない HEAD にコミットしても、どのブランチも動かない。HEAD がたどれるので、コミットも失わない
     if (on === undefined) {
       try {
-        await commitAll(this.worktree, message, { merging: await this.merging() });
+        const parent = await this.head();
+        await commitAll(this.worktree, message, {
+          gitDir: this.gitDir,
+          ref: "HEAD",
+          ...(parent ? { parent } : {}),
+        });
         left = "";
       } catch (e) {
         left = `変更のコミットにも失敗しました: ${messageOf(e)}`;
@@ -237,13 +350,13 @@ export class TaskBranch {
     const where = on ? `ブランチ ${on.replace(/^refs\/heads\//, "")}` : "ブランチのない HEAD (detached HEAD)";
     const at = head && `${where} のコミット ${short(head)}`;
     let state: string;
-    let work = head;
+    let work: string | null | undefined = head;
     if (!head) {
-      work = tip ?? (await this.lastHead());
+      work = tip ?? (await this.lastHead()) ?? null;
       state = `HEAD が、まだコミットのない${where} に移っています。${
         tip
           ? `タスクのブランチ ${this.branch} は ${short(tip)} のままです`
-          : `タスクのブランチ ${this.branch} はなくなっています。最後のコミットは ${short(work)} です`
+          : `タスクのブランチ ${this.branch} はなくなっています${work ? `。最後のコミットは ${short(work)} です` : ""}`
       }`;
     } else if (!tip) {
       state = `タスクのブランチ ${this.branch} がなくなっています (消されたか、名前を変えられた)。HEAD は${at} にあります`;
@@ -256,37 +369,24 @@ export class TaskBranch {
     throw new MisplacedWorkError([state, left].filter(Boolean).join("。"), work);
   }
 
-  private merging(): Promise<boolean> {
-    return pathPresent(path.join(this.gitDir, "MERGE_HEAD"));
-  }
-
   /** ブランチを前に進めて (tip から head へ)、HEAD をブランチに付ける。ファイルと索引は、同じコミットなので変わらない */
   private async attach(tip: string, head: string): Promise<void> {
-    if (tip !== head) {
-      try {
-        // --no-deref がないと、直前に別名へ替えられたとき、指す先のブランチを動かす。tip から動いていれば失敗する
-        await git(this.repo, [
-          ...MOVING,
-          "update-ref",
-          "--no-deref",
-          "-m",
-          "kantoku: fast-forward",
-          this.ref,
-          head,
-          tip,
-        ]);
-      } catch (e) {
-        throw new MisplacedWorkError(
-          `タスクのブランチ ${this.branch} を、作業のあるコミット ${short(head)} まで進められませんでした: ${messageOf(e)}`,
-          head,
-        );
-      }
+    try {
+      // 同じコミットでも、確かめたあとに動いていないことを比べる。--no-deref がないと、直前に別名へ替えられたとき、
+      // 指す先のブランチを動かす
+      const args = ["update-ref", "--no-deref", "-m", "kantoku: fast-forward", this.ref, head, tip];
+      await git(this.repo, [...KANTOKU_CONFIG, ...args]);
+    } catch (e) {
+      throw new MisplacedWorkError(
+        `タスクのブランチ ${this.branch} を、作業のあるコミット ${short(head)} まで進められませんでした: ${messageOf(e)}`,
+        head,
+      );
     }
     const note = "kantoku: attach to the task branch";
-    await git(this.worktree, [...MOVING, "symbolic-ref", "-m", note, "HEAD", this.ref]);
+    await this.git(...KANTOKU_CONFIG, "symbolic-ref", "-m", note, "HEAD", this.ref);
     // HEAD の付け替えには比較がない。直前にほかのプロセスがコミットしていたら、そのコミットは reflog からしかたどれない
     // (reflog を残さない設定では確かめられない)
-    const log = await git(this.worktree, ["log", "-g", "-n", "2", "--format=%H %gs", "HEAD"]).catch(() => "");
+    const log = await this.git("log", "-g", "-n", "2", "--format=%H %gs", "HEAD").catch(() => "");
     const [last, before] = log.split("\n");
     const lost = before?.split(" ")[0];
     if (last?.endsWith(note) && lost && !(await contains(this.repo, head, lost))) {
@@ -316,43 +416,75 @@ export class TaskBranch {
         ahead ? head : tip,
       );
     }
+    const head = await this.head();
+    const left = head ? await this.stepsLeft(head) : [];
+    if (left.length) {
+      throw new MisplacedWorkError(
+        `cherry-pick か revert の途中で止まっていて、まだ行っていない手順 (${left.join(", ")}) が残っているため、変更をコミットしていません。${await this.place()}`,
+        tip && head && (await contains(this.repo, head, tip)) ? head : tip,
+      );
+    }
     const on = await this.headRef();
+    // ここから先、索引とファイルは head を元にしている。ブランチがほかへ動いていたら、比較で失敗させる
     if (on !== this.ref) {
-      const head = await this.head();
       if (tip === undefined || head === undefined || !(await contains(this.repo, head, tip))) {
         return this.misplaced(on, message);
       }
       await this.checkUnused();
       await this.attach(tip, head);
-    } else if (tip === undefined) {
+    } else if (tip === undefined || head === undefined) {
       const last = await this.lastHead();
       throw new MisplacedWorkError(
-        `タスクのブランチ ${this.branch} が消されているため、変更をコミットしていません。最後のコミットは ${short(last)} です。${await this.place()}`,
-        last,
+        `タスクのブランチ ${this.branch} が消されているため、変更をコミットしていません。${last ? `最後のコミットは ${short(last)} です。` : ""}${await this.place()}`,
+        last ?? null,
       );
     }
-    await commitAll(this.worktree, message, {
-      merging: await this.merging(),
-      check: () => this.checkUnused(),
+    const logged = on === this.ref ? await this.lastLogged() : undefined;
+    const committed = await commitAll(this.worktree, message, {
+      gitDir: this.gitDir,
+      ref: this.ref,
+      parent: head,
+      check: async () => {
+        if (logged && logged !== head) {
+          throw new MisplacedWorkError(
+            `タスクのブランチ ${this.branch} が、worktree の外から ${short(head)} に動かされています。worktree のファイルは前のコミットのもので、コミットすると作業を取り消してしまうため、変更をコミットしていません。${await this.place()}`,
+            head,
+          );
+        }
+        if ((await this.headRef()) !== this.ref) {
+          throw new MisplacedWorkError(
+            `コミットする間に、ほかのプロセスが HEAD をタスクのブランチ ${this.branch} から移しました。変更はコミットしていません。${await this.place()}`,
+            head,
+          );
+        }
+        await this.checkUnused();
+      },
     });
-    return this.confirm(must);
+    return this.confirm(must, committed || tip !== head ? tip : undefined);
   }
 
-  /** コミットしたあとで、作業がブランチに入っていることを確かめる */
-  private async confirm(must: string | undefined): Promise<string> {
+  /** コミットしたあとで、作業がブランチに入っていることを確かめる。from は、ブランチを動かしたときの、元のコミット */
+  private async confirm(must: string | undefined, from: string | undefined): Promise<string> {
+    // 確かめている間に .git がなくなっていたら、次に動かす検証やエージェントの git は、利用者のリポジトリを動かしてしまう
+    await this.checkIdentity();
     const head = await this.head();
     const tip = await this.tip();
     if (!head || tip !== head || (await this.headRef()) !== this.ref) {
+      // コミットはタスクのブランチに足したので、HEAD がその先にあるときのほかは、ブランチのほうに作業がある
+      const ahead = head && (!tip || (await contains(this.repo, head, tip)));
+      const at = tip ? `タスクのブランチは ${short(tip)} です。` : "";
       throw new MisplacedWorkError(
-        `確かめている間に、HEAD かタスクのブランチ ${this.branch} が動きました。${await this.place()}`,
-        head,
+        `確かめている間に、HEAD かタスクのブランチ ${this.branch} が動きました。${at}${await this.place()}`,
+        ahead ? head : tip,
       );
     }
-    this.known = tip;
-    const operation = await operationInProgress(this.gitDir, ["sequencer"]);
-    if (operation) {
+    this.known = tip === this.baseCommit ? undefined : tip;
+    // 使われていないことを確かめてから動かすまでに、ほかの worktree がチェックアウトすることは防げない。
+    // 元には戻さない。動かしたあとにチェックアウトしたのなら、戻すとその worktree のほうが合わなくなる
+    const user = from && (await this.otherUser());
+    if (user) {
       throw new MisplacedWorkError(
-        `${operation} の途中のままです。残りの手順の作業は、タスクのブランチ ${this.branch} (${short(tip)}) に入っていません。${await this.place()}`,
+        `タスクのブランチ ${this.branch} を ${short(tip)} に進める間に、ほかの worktree (${user}) がこのブランチを使い始めました。作業は ${short(tip)} にあり、ブランチに入っています。その worktree のファイルは、前のコミット ${short(from)} のままかもしれません`,
         tip,
       );
     }

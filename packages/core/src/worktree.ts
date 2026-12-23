@@ -100,7 +100,7 @@ export type WorktreeState =
   | { kind: "foreign"; reason: string };
 
 const codeOf = (e: unknown) => (e as NodeJS.ErrnoException | null)?.code;
-const isMissing = (e: unknown) => codeOf(e) === "ENOENT" || codeOf(e) === "ENOTDIR";
+export const isMissing = (e: unknown) => codeOf(e) === "ENOENT" || codeOf(e) === "ENOTDIR";
 /** UTF-8 として読めなかった文字がある。このままのパスでファイルを探すと、あるものもないように見える */
 const undecodable = (p: string) => p.includes("\uFFFD");
 
@@ -159,7 +159,7 @@ async function registration(where: string, admin?: string, locked?: string): Pro
 }
 
 /** worktree の登録 (.git/worktrees/<名前>) を置くディレクトリの、実体のパス */
-async function adminRoot(repo: string): Promise<string> {
+export async function adminRoot(repo: string): Promise<string> {
   const common = await realpath(path.resolve(repo, await git(repo, ["rev-parse", "--git-common-dir"])));
   return path.join(common, "worktrees");
 }
@@ -220,8 +220,8 @@ export async function refreshRegistrations(before: Registrations): Promise<Regis
   return { ...before, linked: await readAdmins(before.root) };
 }
 
-/** worktree の .git が、このリポジトリの dir の登録を指しているか */
-async function checkLink(
+/** worktree (親までを実体のパスにした場所) の .git が、このリポジトリの dir の登録を指しているか */
+export async function checkLink(
   root: string,
   dir: string,
 ): Promise<{ kind: "ok"; admin: string } | { kind: "broken" | "foreign"; reason: string }> {
