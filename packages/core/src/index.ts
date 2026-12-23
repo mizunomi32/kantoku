@@ -6,3 +6,4 @@ export * from "./git.ts";
 export * from "./orchestrator.ts";
 export * from "./process.ts";
 export * from "./store.ts";
+export * from "./worktree.ts";
