@@ -341,6 +341,27 @@ describe("ログの状態", () => {
     expect(await res.json()).toMatchObject({ error: { code: "log_not_found" } });
   });
 
+  test("ログの置き場を作れなかった試行も、ファイルがないものとして答える", async () => {
+    // 実行のディレクトリの場所にファイルがあると、ログを開くときのエラーは ENOENT ではなく ENOTDIR になる
+    const runDir = path.dirname(path.dirname(attemptLogPath(repo, "run-1", "a", 1, "agent")));
+    await rm(runDir, { recursive: true, force: true });
+    await mkdir(path.dirname(runDir), { recursive: true });
+    await writeFile(runDir, "");
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "incomplete", reason: "ENOTDIR: not a directory" },
+      endedAt: ended,
+    });
+    const res = await app().request(url(), { headers: auth });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error: { code: "log_not_found" } });
+    expect(await endOf("?follow=1")).toEqual({
+      offset: 0,
+      state: "incomplete",
+      reason: "ENOTDIR: not a directory",
+      missing: true,
+    });
+  });
+
   test("追従の途中でファイルが消えたときも、end でファイルがないことを伝える", async () => {
     const file = await writeLog("one\n");
     const res = await app().request(url("?follow=1"), { headers: auth });

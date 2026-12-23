@@ -70,7 +70,8 @@ export interface LogChunk {
 }
 
 /**
- * offset バイト目から最大 limit バイトを読む。ファイルがなければ undefined。
+ * offset バイト目から最大 limit バイトを読む。ファイルがなければ undefined
+ * (置き場を作れず、途中のパスがディレクトリでないときの ENOTDIR も、ファイルがないことに含める)。
  * 末尾の文字が途中で切れているときは、続きが来るまで次の読み出しに回す。
  * ただし final (もう書き足されない) なら、ファイルの最後まで返す (切れた文字は U+FFFD になる)
  */
@@ -84,7 +85,8 @@ export async function readLogChunk(
   try {
     handle = await open(file, "r");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    const { code } = e as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
     throw e;
   }
   try {

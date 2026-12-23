@@ -2,11 +2,14 @@ import { spawnSync } from "node:child_process";
 import { closeSync, constants, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
+  appendLog,
   groupState,
   killAllProcesses,
   type LogIssue,
+  type LogSink,
   MAX_LINE_CHARS,
   MAX_TIMEOUT_MS,
   OUTPUT_CUT_REASON,
@@ -612,7 +615,8 @@ describe("runProcess", () => {
       const pidFile = path.join(dir, "child.pid");
       const res = await runProcess(
         // 孫も含めて止まることを確かめる
-        sh(`echo first; sleep 30 & echo $! > ${pidFile}; wait; echo second`),
+        // (出力するとすぐ止められるので、pid を先に書く)
+        sh(`sleep 30 & echo $! > ${pidFile}; echo first; wait; echo second`),
         opts({
           openLog: faultyLog({ writeAfter: 0 }),
           onLogIssue: () => {
@@ -628,6 +632,52 @@ describe("runProcess", () => {
       expect(res.tail).toBe("first\n");
       await new Promise((r) => setTimeout(r, 100));
       expect(isAlive(Number(await readFile(pidFile, "utf8")))).toBe(false);
+    });
+
+    test("ログを開けず、起動も例外で失敗したら、その例外だけを返す", async () => {
+      // 引数の NUL 文字は、spawn が起動の前に例外を投げる。ログの error を誰も受けないと、kantoku ごと落ちる
+      const unhandled = vi.fn();
+      process.on("uncaughtException", unhandled);
+      try {
+        await expect(
+          runProcess(
+            { command: "true", args: ["a\0b"], shell: false },
+            opts({ logFile: path.join(dir, "no-such-dir", "out.log") }),
+          ),
+        ).rejects.toThrow(/null bytes/);
+        await new Promise((r) => setTimeout(r, 100));
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        process.off("uncaughtException", unhandled);
+      }
+    });
+
+    test("起動が例外で失敗したら、開いたログを閉じる", async () => {
+      const logs: LogSink[] = [];
+      const open = faultyLog({});
+      await expect(
+        runProcess(
+          { command: "true", args: ["a\0b"], shell: false },
+          opts({
+            openLog: (file) => {
+              const log = open(file);
+              logs.push(log);
+              return log;
+            },
+          }),
+        ),
+      ).rejects.toThrow(/null bytes/);
+      expect(logs.map((l) => l.destroyed)).toEqual([true]);
+    });
+
+    test("appendLog は、書き込みが進まなければ待つのをやめて理由を返す", async () => {
+      const stuck = Object.assign(new Writable({ write: () => {} }), { bytesWritten: 0 });
+      const reason = await Promise.race([
+        appendLog(path.join(dir, "out.log"), "理由\n", () => stuck, 50),
+        new Promise((r) => setTimeout(r, 1000, "返らない")),
+      ]);
+      expect(reason).toMatch(/50 ミリ秒のあいだ進みません/);
+      expect(stuck.destroyed).toBe(true);
     });
 
     test("ログを開けず、そのことも記録できないときも、プロセスを止める", async () => {

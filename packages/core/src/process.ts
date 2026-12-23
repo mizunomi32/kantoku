@@ -1,6 +1,6 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, type ChildProcessByStdio, spawn } from "node:child_process";
 import { createWriteStream, readdirSync, readFileSync } from "node:fs";
-import { finished, Writable } from "node:stream";
+import { finished, type Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 
 /**
@@ -55,12 +55,14 @@ function discardSink(): LogSink {
 
 /**
  * ログに 1 回だけ書き足して閉じる。書けなかったときは理由を返す (例外は投げない)。
- * プロセスを起動せずにログへ理由だけを残すときに使う
+ * プロセスを起動せずにログへ理由だけを残すときに使う。
+ * ファイルシステムが応答しなくてもタスクが止まり続けないよう、stallMs たっても終わらなければ、待つのをやめる
  */
 export function appendLog(
   file: string,
   text: string,
   openLog: OpenLog = openLogFile,
+  stallMs = 2_000,
 ): Promise<string | undefined> {
   return new Promise((resolve) => {
     let log: LogSink;
@@ -71,7 +73,15 @@ export function appendLog(
       return;
     }
     // 閉じ終わるまで待つ。閉じるときの失敗 (close) は、書き終えた知らせ (finish) の後に届く
-    finished(log, (err) => resolve(err ? reasonOf(err, "ログを書き込めませんでした") : undefined));
+    // 応答しない間は destroy しても閉じ終わらないことがあるので、閉じるのを待たずに返す
+    const timer = setTimeout(() => {
+      resolve(`ログの書き込みが ${stallMs} ミリ秒のあいだ進みません`);
+      log.destroy();
+    }, stallMs);
+    finished(log, (err) => {
+      clearTimeout(timer);
+      resolve(err ? reasonOf(err, "ログを書き込めませんでした") : undefined);
+    });
     log.end(text);
   });
 }
@@ -352,6 +362,9 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       openError = reasonOf(e, "ログを開けませんでした");
       log = discardSink();
     }
+    // 起動が例外で失敗すると、下の本来の受け手を付けないまま終わる。そのときに、後から届く
+    // 開く処理の失敗で kantoku ごと落ちないよう、先に空の受け手を付けておく
+    log.on("error", () => {});
     const events: unknown[] = [];
     const headEvents: unknown[] = [];
     let tail = "";
@@ -415,13 +428,20 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       opts.onEvent?.(event);
     });
 
-    const child = spawn(spec.command, spec.shell ? [] : spec.args, {
-      cwd: opts.cwd,
-      shell: spec.shell,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, ...spec.env },
-    });
+    let child: ChildProcessByStdio<null, Readable, Readable>;
+    try {
+      child = spawn(spec.command, spec.shell ? [] : spec.args, {
+        cwd: opts.cwd,
+        shell: spec.shell,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ...spec.env },
+      });
+    } catch (e) {
+      // 引数が長すぎる (E2BIG)、NUL 文字が入っているなど、プロセスを作る前の失敗
+      log.destroy();
+      throw e;
+    }
     active.add(child);
     const stop = () => {
       kill("SIGTERM");

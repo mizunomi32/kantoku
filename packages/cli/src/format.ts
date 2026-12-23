@@ -127,9 +127,9 @@ export function formatRun(run: RunRecord): string {
         const log = kind === "agent" ? a.agentLog : a.verifyLog;
         if (!log || log.state === "complete") return [];
         const reason = log.reason ? `: ${visible(log.reason)}` : "";
-        return [
-          `  ${t.id} 試行 ${a.attempt} の${LOG_KIND_LABEL[kind]}のログは${LOG_STATE_LABEL[log.state]}${reason}`,
-        ];
+        // エラーになった試行では、ログの失敗が原因のこともあるので、「結果には影響しません」とは書かない
+        const label = a.error && log.state === "incomplete" ? LOG_INCOMPLETE : LOG_STATE_LABEL[log.state];
+        return [`  ${t.id} 試行 ${a.attempt} の${LOG_KIND_LABEL[kind]}のログは${label}${reason}`];
       }),
     ),
   );

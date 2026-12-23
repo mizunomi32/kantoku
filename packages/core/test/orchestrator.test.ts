@@ -1361,7 +1361,7 @@ describe("ログの欠け", () => {
       const started = Date.now();
       // 止めなければ、エージェントは 30 秒後に late を作って終わる
       const { record, events } = await run(
-        config([task("a", `echo out; echo a > a.txt; sleep 30; touch ${q(late)}`, { verify: "true" })]),
+        config([task("a", `echo a > a.txt; echo out; sleep 30; touch ${q(late)}`, { verify: "true" })]),
         { store, openLog: faultyLog({ writeAfter: 0, only: isAgentLog }) },
       );
       expect(Date.now() - started).toBeLessThan(10_000);

@@ -114,6 +114,29 @@ describe("formatRun", () => {
     expect(text).not.toContain("\x1b");
   });
 
+  test("エラーになった試行のログには、結果に影響しないとは書かない", () => {
+    // ログの失敗を記録できずに止めた試行は、ログが原因でエラーになっている
+    const bad = run.tasks[1] as RunRecord["tasks"][number];
+    const text = formatRun({
+      ...run,
+      tasks: [
+        {
+          ...bad,
+          attempts: [
+            {
+              attempt: 1,
+              startedAt: "x",
+              error: "ログを書き込めません: ENOSPC",
+              agentLog: { state: "incomplete", reason: "ENOSPC" },
+            },
+          ],
+        },
+      ],
+    });
+    expect(text).toContain("書き込みに失敗し、欠けているかもしれません: ENOSPC");
+    expect(text).not.toContain("影響しません");
+  });
+
   test("成功したタスクがなければマージの手順は出さない", () => {
     const text = formatRun({ ...run, tasks: [run.tasks[1] as RunRecord["tasks"][number]] });
     expect(text).not.toContain("git merge");
