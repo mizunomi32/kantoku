@@ -9,6 +9,7 @@ import { type ExecutorMark, ownExecutorMark } from "./identity.ts";
 import {
   appendLog,
   cutLogReason,
+  LOG_STALL_MS,
   type LogIssue,
   type OpenLog,
   OUTPUT_CUT_REASON,
@@ -310,6 +311,22 @@ function combineFailures(errors: unknown[]): AggregateError {
 }
 
 const now = () => new Date().toISOString();
+
+/** operation が (失敗も含めて) 終わるのを、ms まで待つ。signal で中断されたら、そこで待つのをやめる */
+async function settledWithin(operation: Promise<unknown>, ms: number, signal?: AbortSignal): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const stop = () => resolve();
+  const timer = setTimeout(stop, ms);
+  signal?.addEventListener("abort", stop, { once: true });
+  if (signal?.aborted) stop();
+  operation.then(stop, stop);
+  try {
+    await promise;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
+}
 
 /**
  * 締切を過ぎていて検証を起動しなかったときの結果。ログにも理由を残す。
@@ -719,8 +736,8 @@ class TaskRunner {
     const worktree = worktreePath(repo, runId, task.id);
     const taskDir = taskLogDir(repo, runId, task.id);
     // ログの置き場を作れなくても、タスクは動かす。作れなかった理由は、ログを開くとき (openLogFileInNewDir) に作り直して確かめ、
-    // 試行ごとに、ログが欠けた理由として記録する
-    await mkdir(taskDir, { recursive: true }).catch(() => {});
+    // 試行ごとに、ログが欠けた理由として記録する。応答しないマウントでは終わらないので、待つのはログの書き込みと同じ時間まで
+    await settledWithin(mkdir(taskDir, { recursive: true }), opts.logStallMs ?? LOG_STALL_MS, opts.signal);
     const openTaskLog = opts.openLog ?? openLogFileInNewDir;
     const branch = branchName(runId, task.id);
     // 作り始めることを、先に印と一緒に記録する。created を記録する前に落ちても、clean が、同じ印の付いたブランチを見つけて

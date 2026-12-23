@@ -1855,6 +1855,49 @@ describe("ログの欠け", () => {
     expect(await readFile(attemptLogPath(repo, "run-1", "a", 2, "agent"), "utf8")).toBe("out\n");
   });
 
+  describe("タスクの始めに、ログの置き場を作る処理が終わらないとき (応答しないマウントなど)", () => {
+    const hang = async <T>(body: () => Promise<T>): Promise<T> => {
+      const taskDir = path.dirname(attemptLogPath(repo, "run-1", "a", 1, "agent"));
+      const real = fs.promises.mkdir;
+      const hung = vi
+        .spyOn(fs.promises, "mkdir")
+        .mockImplementation(((...args: Parameters<typeof real>) =>
+          args[0] === taskDir ? new Promise(() => {}) : real(...args)) as typeof real);
+      syncBuiltinESMExports();
+      try {
+        const result = await body();
+        expect(hung.mock.calls.map(([dir]) => dir)).toContain(taskDir);
+        return result;
+      } finally {
+        hung.mockRestore();
+        syncBuiltinESMExports();
+      }
+    };
+    const one = () => config([task("a", "echo a > a.txt")]);
+
+    test("待ち続けずに、タスクを始める", async () => {
+      const record = await hang(() =>
+        runTasks(one(), { taskFile: "k.yaml", runId: "run-1", logStallMs: 200 }),
+      );
+      expect(record.tasks[0]?.status).toBe("passed");
+    });
+
+    test("中断されたら、上限まで待たずに終わる", async () => {
+      const ac = new AbortController();
+      const record = await hang(() => {
+        const done = runTasks(one(), { taskFile: "k.yaml", runId: "run-1", signal: ac.signal });
+        const poll = setInterval(() => {
+          if (!vi.mocked(fs.promises.mkdir).mock.calls.some(([dir]) => String(dir).endsWith("run-1/a")))
+            return;
+          clearInterval(poll);
+          ac.abort();
+        }, 10);
+        return done.finally(() => clearInterval(poll));
+      });
+      expect(record.tasks[0]?.status).toBe("interrupted");
+    });
+  });
+
   test("ログの置き場を作る処理が止まっても、ほかの処理を止めず、動いている間に知らせてタスクを終える", async () => {
     const taskDir = path.dirname(attemptLogPath(repo, "run-1", "a", 1, "agent"));
     const go = path.join(shared, "go");
