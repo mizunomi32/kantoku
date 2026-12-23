@@ -766,6 +766,39 @@ describe("追いかけている途中の接続", () => {
   });
 });
 
+describe("参照用のトークンの SSE の上限がふさがっているとき", () => {
+  const LIMIT = "同時に開ける SSE の接続の上限に達しています";
+
+  test("run・status --watch・logs -f は、理由を伝え、記録とファイルを読んで最後まで追う", async () => {
+    const daemon = await startDaemon({ repo, killGraceMs: 200, log: () => {}, streamLimits: { read: 0 } });
+    cleanups.push(() => daemon.stop());
+    const gate = path.join(await tempDir("gate"), "go");
+    await tasks({ a: `echo one; ${waitForFile(gate)}; echo two; echo a > a.txt` });
+    const timing = { ...TIMING, logPollMs: 20 };
+    const run = startCli(repo, ["run", "kantoku.yaml"], { timing });
+    let others: ReturnType<typeof startCli>[] = [];
+    try {
+      await vi.waitFor(() => expect(run.stderr).toContain("[a] 試行 1 を開始"), { timeout: 10_000 });
+      others = [
+        ["status", "--watch"],
+        ["logs", "a", "-f"],
+      ].map((argv) => startCli(repo, argv, { timing }));
+      await vi.waitFor(() => expect(others[0]?.stdout).toContain("実行中"), { timeout: 10_000 });
+      await vi.waitFor(() => expect(others[1]?.stdout).toBe("one\n"), { timeout: 10_000 });
+    } finally {
+      await writeFile(gate, "");
+    }
+    const results = await Promise.all([run, ...others].map((p) => p.done));
+    for (const res of results) {
+      expect(res.code).toBe(0);
+      expect(res.stderr).toContain(LIMIT);
+    }
+    expect(progressLines(results[0]?.stderr ?? "").at(-1)).toBe("[a] 成功（1 files +1 -0）");
+    expect(results[1]?.stdout).toContain("（完了）");
+    expect(results[2]?.stdout).toBe("one\ntwo\n");
+  });
+});
+
 describe("createProgress", () => {
   const at = "2026-12-20T10:00:00.000Z";
   test("記録で先に進んだ分は、あとから届いたイベントで 2 度出さない", () => {

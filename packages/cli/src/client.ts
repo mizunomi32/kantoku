@@ -56,7 +56,7 @@ export const DEFAULT_RECONNECT_MS = 1000;
 /** daemon との接続が、この回数だけ続けて失敗したら、DB やファイルを直接読む */
 export const DEFAULT_MAX_FAILURES = 3;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
-/** daemon はイベントの SSE に 15 秒ごとに接続を保つ行を送る。3 回分届かなければ、切れたものとして扱う */
+/** daemon は SSE に 15 秒ごとに接続を保つ行を送る。3 回分届かなければ、切れたものとして扱う */
 export const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
 
 /** SSE で、決めた時間のあいだ何も届かなかった (接続を保つ行も来ない) */

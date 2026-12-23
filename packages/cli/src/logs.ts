@@ -285,7 +285,8 @@ async function followDaemon(
         }
       } catch (e) {
         // 接続が切れた、または届いたものの形が正しくない。下で繋ぎ直す。
-        // ログの追従には接続を保つ行がないので、何も届かないのは、書き込みがないだけのことが多い。失敗には数えない
+        // 前の版の daemon は、ログの追従に接続を保つ行を送らない。何も届かないのは、書き込みがないだけのこともあるので、
+        // 失敗には数えない
         idle = e instanceof IdleTimeoutError;
       } finally {
         connection.abort();

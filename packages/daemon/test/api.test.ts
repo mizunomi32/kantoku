@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { connect } from "node:net";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { sseReader } from "../../api/test/helpers.ts";
 import { type Daemon, startDaemon } from "../src/daemon.ts";
 import { initRepo } from "./helpers.ts";
@@ -241,6 +242,38 @@ describe("daemon の API", () => {
     expect(await res.json()).toMatchObject({ error: { code: "daemon_stopping" } });
     await stopping;
     expect(daemon.store.getRun(runId)?.status).toBe("interrupted");
+  });
+
+  test("SSE の上限は、本物の接続がどう切れても戻る (応答の前、読まずに、途中で)", async () => {
+    await daemon.stop();
+    daemon = await startDaemon({ repo, log: () => {}, streamLimits: { total: 2, read: 1 } });
+    const { port, readToken } = daemon.info;
+    const headers = { Authorization: `Bearer ${readToken}` };
+    const get = () => fetch(`${daemon.url}/api/events`, { headers });
+    const raw = `GET /api/events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${readToken}\r\n\r\n`;
+    for (const how of ["応答の前", "FIN", "RST"]) {
+      const socket = connect(port, "127.0.0.1");
+      socket.on("error", () => {});
+      await new Promise<void>((resolve) => socket.once("connect", () => resolve()));
+      if (how === "応答の前") {
+        socket.write(raw, () => socket.destroy());
+        await new Promise((resolve) => socket.once("close", resolve));
+      } else {
+        const answered = new Promise((resolve) => socket.once("data", resolve));
+        socket.write(raw);
+        await answered;
+        expect((await get()).status).toBe(429);
+        if (how === "FIN") socket.destroy();
+        else socket.resetAndDestroy();
+      }
+      const res = await vi.waitFor(async () => {
+        const again = await get();
+        expect(again.status, how).toBe(200);
+        return again;
+      });
+      await res.body?.cancel();
+      await vi.waitFor(() => expect(daemon.hub.subscriberCount).toBe(0));
+    }
   });
 
   test("daemon を止めると、止めた実行の run.finished まで送ってから end を送り、接続を閉じる", async () => {
