@@ -587,6 +587,8 @@ describe("processesUsingDir", () => {
         [empty, []],
       ]),
     );
+    // 同じディレクトリを 2 度渡しても、pid は 1 度だけ返す
+    expect(processesUsingDirs([a, a], root)).toEqual(new Map([[a, [10, 12]]]));
     expect(processesUsingDirs([], root)).toEqual(new Map());
     expect(processesUsingDirs([a], path.join(dir, "no-proc"))).toBeUndefined();
   });

@@ -209,8 +209,10 @@ export function processesUsingDirs(
   } catch {
     return undefined;
   }
+  // 同じディレクトリを 2 度渡されても、pid を 2 度返さない
+  const unique = [...new Set(dirs)];
   // /proc のリンクは解決済みのパスを指すので、比べる側もシンボリックリンクを解決する
-  const reals = dirs.map((dir) => {
+  const reals = unique.map((dir) => {
     try {
       return realpathSync(dir);
     } catch {
@@ -256,7 +258,7 @@ export function processesUsingDirs(
       }
     }
   };
-  const result = new Map<string, number[]>(dirs.map((dir) => [dir, []]));
+  const result = new Map<string, number[]>(unique.map((dir) => [dir, []]));
   for (const pid of entries) {
     if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
     const hits = new Set<number>();
@@ -274,7 +276,7 @@ export function processesUsingDirs(
       scanCwd(base, hits);
       scanFds(base, hits, seen);
     }
-    for (const i of hits) result.get(dirs[i] as string)?.push(Number(pid));
+    for (const i of hits) result.get(unique[i] as string)?.push(Number(pid));
   }
   return result;
 }
