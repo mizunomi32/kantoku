@@ -143,6 +143,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 | `agents.ts`       | エージェントごとのアダプター（起動するコマンドと、出力からの結果の読み取り）                  |
 | `store.ts`        | 実行・タスク・試行の記録（`node:sqlite`、WAL モード）                                         |
 | `orchestrator.ts` | 並列実行、検証、再試行。進捗はイベントで通知する                                              |
+| `rerun.ts`        | 終わった実行を、残した設定でもう一度動かす内容を作る                                          |
 
 ### タスクの状態
 
@@ -273,6 +274,15 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - DB の移行は、書き込みのロックを取ってから版を読み直して行う。CLI と daemon が同時に古い DB を開いても、移行は 1 度だけ行われる
 - 移行したあとの DB を、この版より前の kantoku で使わない（切り戻さない）。前の版の `clean` は `running` でない実行の worktree をコミットしていない変更ごと消すので、`recoverInterrupted` が `interrupted` にした実行の作業を失う（worktree を使っているプロセスも確かめない）。どうしても戻すときは、先に `.kantoku/worktrees` の中を退避する
 - 実行を動かすプロセスを見分ける値と `creationMark` は、移行で足した列に入れる。前からある行では無い。移行のときに開いたままの前の版が登録した行にも無く、pid だけで決める。前の版は、新しい版の行も pid だけで判断する
+- 再実行のために、検証して既定値を埋めた設定を `run_configs` に JSON で残す（`encodeConfig`。移行 11）。再実行で作った実行は、元の実行の ID を `runs.rerun_of` に持つ
+  - あとの版で既定値が変わっても同じ動かし方になるよう、アダプターが起動のときに埋める既定値（`permissionMode`、`sandbox`）も埋めて残す。`repo` は残さない（リポジトリを移せるように、再実行するときの担当リポジトリを使う）
+  - `runs` の列にしないのは、設定が数 MB になることがあり、状態を読み書きするたびに一緒に読み書きするため
+  - `defaults` などの共通の値は `RunConfig` では全部のタスクに入っているので、`verify` とエージェントの設定は 1 度だけ残し、タスクからは番号で指す。そのまま並べると、1 MiB に収まるタスクファイルでも、タスクの数だけ増えて 1 GB を超えることがある
+  - 上限は 4 MiB（`MAX_STORED_CONFIG_BYTES`）。大きさは文字列にする前に数え、超えたら、大きすぎたことだけを残して実行は登録する。再実行はその理由で断る。読むときも、上限を超えるものは読み込まない
+  - 読むときに検証し直す（`decodeConfig`）。知らない項目があれば断る。新しい版が足した指定を無視して、違う動かし方をしないため
+  - 移行 11 より前の版の実行と、移行したあとの DB を前の版が開いて登録した実行には、設定の行がない。再実行できない
+  - `planRerun` は、元の実行が終わっていること、設定を使えること、タスクの ID、ベースをいま解決できることを確かめて、`prepareRun` に渡すものを返す。できなければ `RerunError`（`code` に理由）。daemon と CLI の両方が使う
+  - `Store.getRun` は、`details` を渡したときだけ、設定から分かること（`rerunnable`、タスクごとの `prompt` と `verify`）を入れる。設定の全体（`agents.command.run` など）は返さない。`prompt` と `verify` は、実行全体で合わせて 100 万文字ほど（`MAX_DETAIL_CHARS`）まで。先に全部のタスクの `prompt` を、残りに `verify` を入れ、収まらないものは省いて、そのタスクに `textOmitted: true` を付ける
 - DB は WAL モードで `busy_timeout` を 5 秒にしている。別のプロセスが書き込んでいる間も読め、書き込みはロックが外れるまで待つ
 - まだ WAL でない DB（新しい DB など）を WAL に切り替えるときは、別の接続が書き込みのロックを持っていると、SQLite は `busy_timeout` を使わずにすぐ `SQLITE_BUSY` を返す。複数のプロセスが新しい DB を同時に開いても失敗しないように、`Store` は切り替えを 5 秒を上限にやり直す。ほかの種類のロック（`EXCLUSIVE` など）で 1 回の試みが `busy_timeout` いっぱいまで待ち、上限を過ぎることがないように、切り替えの間だけ `busy_timeout` を 0 にする
 - `Store` を開く途中で失敗したら（ロックが外れない、移行に失敗したなど）、DB を閉じてから元のエラーを投げる
@@ -327,7 +337,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 照合: 示されたトークンと 2 つのトークンは、それぞれハッシュをとってから `timingSafeEqual` で比べる。片方が合っても、参照用のトークンがなくても、必ず両方と比べるので、どちらに近かったかは時間から分からない。どちらとも合わなければ、種類を区別せず 401 `unauthorized`
   - `ApiDeps.readToken` は省略できる。省略するか空文字なら、参照用のトークンは使えない（空のトークンを示されても合わない）。`token` と同じ値にすると `createApp` が例外を投げる
   - `GET /api/health` は `{ ok, scope, idempotencyKey, version, repo, pid }` を返す。`scope` は示したトークンの種類で、`"full"` か `"read"`。参照用のトークンにも `repo` と `pid` を返す（`repo` は実行の記録からも分かり、`pid` だけでは何もできないので、隠しても守れるものがない）
-- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`forbidden`（403、参照用のトークンで `GET` と `HEAD` 以外を呼んだ）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）、SSE の同時接続数の上限を超えると `too_many_streams`（429）を返す。daemon が起動の途中（前の実行の片付け）で失敗すると、待たせていた要求に、認証の前に `daemon_start_failed`（503）を返す
+- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`forbidden`（403、参照用のトークンで `GET` と `HEAD` 以外を呼んだ）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`idempotency_key_reused`（422）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）、SSE の同時接続数の上限を超えると `too_many_streams`（429）を返す。daemon が起動の途中（前の実行の片付け）で失敗すると、待たせていた要求に、認証の前に `daemon_start_failed`（503）を返す
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
 - 実行の投入: `POST /api/runs`
@@ -343,6 +353,13 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 本文の `baseDir`（省略できる。絶対パス）は、タスクファイルの `repo` の相対パスの基準。省略すると担当リポジトリ。CLI はタスクファイルのあるディレクトリを入れる（CLI の中で実行するときと同じ場所を指すように）。解決した先が担当と違うリポジトリなら `repo_mismatch` で断る
   - 本文の形が正しくなければ `invalid_request`。タスクファイルの検証エラーは `invalid_config` で、`ConfigError` の文言をそのまま返す。ベースのコミットなどを git が解決できないとき（`GitError`）も `invalid_config` で、git のメッセージを返す。担当と違うリポジトリは `repo_mismatch`、停止を始めた daemon は `daemon_stopping`（503）
   - 入力の検証は zod の `safeParse` を自前で呼ぶ（`@hono/zod-validator` は使わない）。エラーの形を API のほかのエラーとそろえ、メッセージを日本語にするため。本文の型は hono の validator と同じ形で付けているので、`hc` からは型付きで呼べる
+- 実行の詳細（`GET /api/runs/:runId`）には、一覧にない次の項目がある。`rerunnable`（再実行できるか。終わっていて、残した設定をこの版で使える。ベースがまだあるかは確かめない）、`rerunOf`（再実行で作った実行の、元の実行の ID）、タスクごとの `prompt` と `verify`（設定を残していない実行には無い。合わせて大きすぎる分は省き、そのタスクに `textOmitted: true` が付く）。参照用のトークンでも見えるので、タスクファイルに秘密を書かない
+- 再実行: `POST /api/runs/:runId/rerun`
+  - 終わった実行を、記録に残した設定で、新しい実行として登録する。元の実行は変えない。202 と新しい `{ runId }` を返す
+  - 本文は `{ tasks? }`。`tasks` は動かすタスクの ID の配列（1 件以上）で、省略すると（本文ごと省いても）全部。知らないキーは断る。書き間違えたキーを無視すると、全部を動かしてしまうため
+  - ベースは、元の `base_ref` をいま解決したコミット
+  - `Idempotency-Key` の扱いは投入と同じ。比べる内容は、元の実行の ID とタスクの ID の集合（順と重なりは問わない）。投入のハッシュとは項目の数が違うので、投入に使ったキーを再実行に（逆も）使い回すと 422 になる。送り直しは、元の実行を再実行できるかを確かめる前に見分けるので、そのあいだにベースが消えていても、前の実行 ID を返す
+  - 断る理由: `run_not_found`（404）、`run_not_finished`（409、記録が `running`）、`rerun_unavailable`（409、設定を残していないか、この版では使えない）、`base_not_found`（409）、`unknown_task`（400）
 - 実行の取り消し: `POST /api/runs/:runId/cancel`
   - この daemon が動かしている実行なら、止め始めて 202 と `{ runId }` を返す（止まるのは待たない。終わりは `run.finished` のイベントか `GET /api/runs/:runId` で確かめる）
   - 終わっている実行は 409 `run_not_running`、記録がなければ 404 `run_not_found`
@@ -577,7 +594,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 「動いていない」は、`daemon.json` がないか、`daemon` のコマンドと同じ判断（`sight` と `/api/health`）で、そのプロセスがもういないと分かったときだけ。CLI の中で実行するのは、このときと `--local` のときだけ
   - 「使える」は、`/api/health` が `daemon.json` と同じ pid と、同じリポジトリを答え、つなぐ先がループバックのとき。`daemon.json` を書いたプロセスがここにはもういないと分かる（`sight` が `"other"`）のに応答する相手は、使わない（`daemon status` は動いているものとして扱うが、ポートを使い直した別の相手かもしれないので、すべてを許すトークンは送らない）
   - それ以外は「使えない」。理由を伝えて止まり、`--local` を案内する。中身を読み取れない `daemon.json` もここに入れる（`daemon start` は壊れたファイルを置き換えるが、`run` は daemon がいないとは言えない）
-- すべてを許すトークンを送るのは、投入（`POST /api/runs`）と取り消し（`POST /api/runs/:runId/cancel`）の要求だけ。`/api/health` を含むほかの要求には、参照用のトークンを使う（`daemon` のコマンドの `/api/health` と `/api/runs` も同じ。参照用のトークンのない前の版の `daemon.json` のときだけ、すべてを許すトークンを使う）
+- すべてを許すトークンを送るのは、投入（`POST /api/runs`）、再実行（`POST /api/runs/:runId/rerun`）、取り消し（`POST /api/runs/:runId/cancel`）の要求だけ。`/api/health` を含むほかの要求には、参照用のトークンを使う（`daemon` のコマンドの `/api/health` と `/api/runs` も同じ。参照用のトークンのない前の版の `daemon.json` のときだけ、すべてを許すトークンを使う）
 - 投入は、`kantoku run` の 1 回ごとに作る UUID を `Idempotency-Key` に入れて送る
   - 応答が分からなければ（時間切れ、切断、読めない応答、500 など）、daemon を探し直して、同じキーで送り直す（1 秒おき、合わせて 3 回まで。応答は 15 秒まで待つ）。探し直すのは、daemon が再起動してポートとトークンが変わっていることがあるため
   - それでも分からなければ、記録（DB）をキーで調べる。登録されていれば、その実行を追う。なければ、結果が分からないことと確かめ方を伝えて終わる
@@ -592,6 +609,11 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - `run.finished` のあとで状態を取り、`status` と同じ表を出す。取れなければ、繋ぎ直して取り直す。表の前に、まだ出していない行を記録から補う（DB の読み直しや `reset` で終わりを知ったときは、最後の行がまだ出ていない）
 - 終了コード: 最後まで見たら 0（すべて `passed`）か 2。Ctrl-C と SIGTERM で表示をやめたら 130（端末が閉じたら、止めるものがないので SIGHUP で終わる）。実行は続いていて結果はまだないので、0 や 2 と区別できる値にする。実行を止めていないことと、続きの見方・止め方を標準エラー出力に出す。動かしていたプロセスがいなくなったら 1
 - `--detach` は、標準出力に実行 ID だけを出す（スクリプトから使えるように。ほかの文は標準エラー出力）。投入できれば 0。ただし、実行 ID を記録から見つけたときと、`Idempotency-Replayed` の付いた応答で受け取ったときは、投入してから時間がたっているので、記録を読んで確かめる。`interrupted` か、動かしていたプロセスがもういなければ（記録を読めないときも）、ID を出したうえで、そう伝えて 1 で終わる
+- `kantoku rerun` は、送り先と本文が違うだけで、`run` と同じ処理を通る（キーと送り直し、結果が分からないときは CLI の中で動かさないこと、進み具合の表示、`--local`）
+  - 省略された実行 ID と `--failed` のタスクは、送る前に記録から 1 度だけ決めて、送り直しでも同じものを送る。送り直すときに、できたばかりの実行を「最新」として選ばないため
+  - 送る前に CLI の中でも `planRerun` で確かめ、daemon がなくても同じ理由で断る。ベースのコミットは、daemon が登録のときに解決し直す
+  - 効かないオプション（`--run`、`-j` など）は、無視せずに断る。違うものを動かして費用をかけないため
+  - ルートのない前の版の daemon（404 `not_found`）には、起動し直すよう伝えて止まる
 - `-j` は、daemon に任せるときも CLI の中で実行するときも、タスクファイルの `concurrency` と同じ 1〜32（core の `MAX_CONCURRENCY`）だけを受け付ける
 - `cancel` は、実行 ID を省略すると、記録が `running` の最新のものを選ぶ。それが daemon の動かしているものでなくても、別の実行を黙って選び直さない（選んだ ID と、止められない理由を伝える）
   - 応答を受け取れなかったときは、送り直さずに、届いたかどうか分からないことを伝える

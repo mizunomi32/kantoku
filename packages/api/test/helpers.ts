@@ -4,6 +4,7 @@ import type { EventFeed, RunControl } from "../src/runs.ts";
 export const idle: { runs: RunControl; events: EventFeed } = {
   runs: {
     submit: () => Promise.reject(new Error("このテストでは実行を投入しません")),
+    rerun: () => Promise.reject(new Error("このテストでは実行を投入しません")),
     cancel: () => false,
     manages: () => false,
   },
