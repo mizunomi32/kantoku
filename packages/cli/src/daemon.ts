@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
-import { type FileHandle, mkdir, open, readFile } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, readFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
@@ -11,6 +11,7 @@ import {
   DaemonAlreadyRunningError,
   type DaemonInfo,
   DEFAULT_HOST,
+  daemonFilePath,
   ownIdentity,
   type ProcessIdentity,
   parseStartTime,
@@ -19,6 +20,7 @@ import {
   startDaemon,
   stopOnSignals,
 } from "@kantoku/daemon";
+import { isLoopbackHost } from "./client.ts";
 import { type DaemonGet, DaemonResponseError, daemonGet } from "./daemon-http.ts";
 import { formatRunList } from "./format.ts";
 
@@ -151,14 +153,14 @@ const targetOf = (info: DaemonInfo, connect: Connect): Target => ({
 });
 
 /** つなげなかった理由が「そのアドレスがこのマシンにない」ことか (断られた・時間切れ・HTTP のエラーは含めない) */
-function addressMissing(e: unknown): boolean {
+export function addressMissing(e: unknown): boolean {
   const error = e as { code?: unknown; errors?: { code?: unknown }[] };
   const codes = [error?.code, ...(Array.isArray(error?.errors) ? error.errors.map((x) => x?.code) : [])];
   return codes.some((c) => c === "EADDRNOTAVAIL" || c === "ENETUNREACH" || c === "EAFNOSUPPORT");
 }
 
 /** 断られた (そのポートで待ち受けているものがない) か */
-function refused(e: unknown): boolean {
+export function refused(e: unknown): boolean {
   const error = e as { code?: unknown; errors?: { code?: unknown }[] };
   const codes = [error?.code, ...(Array.isArray(error?.errors) ? error.errors.map((x) => x?.code) : [])];
   return (
@@ -170,22 +172,25 @@ function refused(e: unknown): boolean {
 
 /**
  * /api/health に尋ねた結果。
- * - url: daemon.json のトークンを受け付けて、daemon.json と同じ pid を答えた
+ * - url: daemon.json のトークンを受け付けて、daemon.json と同じ pid を答えた (body はその応答)
  * - "no": そこに、その daemon はいない (断られた、アドレスがない、daemon ではない応答)
  * - "unknown": 分からない (時間切れ、中断、そのほかの失敗)。動いていないとは言えない
  */
-type Probe = { url: string } | "no" | "unknown";
+type Probe = { url: string; body: Record<string, unknown> } | "no" | "unknown";
+
+/** 読むだけの要求に使うトークン。参照用のトークンを書かない前の版の daemon.json のときだけ、すべてを許すトークンを使う */
+const readTokenOf = (info: DaemonInfo) => info.readToken ?? info.token;
 
 /** fallbackUrl は、url のアドレスがこのマシンにないと分かったときだけ試す */
 async function probe(target: Target, io: DaemonIo, timeoutMs = HEALTH_TIMEOUT_MS): Promise<Probe> {
   const get = io.daemon?.get ?? daemonGet;
   const ask = async (url: string): Promise<Probe | "missing"> => {
     try {
-      const body = (await get(`${url}/api/health`, target.info.token, {
+      const body = (await get(`${url}/api/health`, readTokenOf(target.info), {
         timeoutMs,
         ...(io.signal ? { signal: io.signal } : {}),
-      })) as { ok?: unknown; pid?: unknown };
-      return body?.ok === true && body.pid === target.info.pid ? { url } : "no";
+      })) as Record<string, unknown> | null;
+      return body?.ok === true && body.pid === target.info.pid ? { url, body } : "no";
     } catch (e) {
       if (io.signal?.aborted) return "unknown";
       if (addressMissing(e)) return "missing";
@@ -648,6 +653,87 @@ const silentNote = (info: DaemonInfo, target: Target, confirmed: boolean) =>
     : `pid ${info.pid} のプロセスはありますが、このリポジトリの daemon としては応答しません (${target.url})。\n` +
       "  起動の途中か止まりかけの daemon か、daemon が落ちたあとに同じ pid を別のプロセスが使っているのかもしれません。\n" +
       `  ps -p ${info.pid} でプロセスを確かめ、daemon でなければ .kantoku/daemon.json を消してください\n`;
+
+/** 実行を任せる daemon を探した結果。kind の意味は client.ts の DaemonAccess と同じ */
+export type ResolvedDaemon =
+  | { kind: "none"; note?: string }
+  | { kind: "aborted" }
+  | { kind: "unusable"; reason: string }
+  | { kind: "usable"; info: DaemonInfo; url: string; idempotencyKey: boolean };
+
+/**
+ * 実行の投入と取り消しを頼む daemon を探す。「動いていない」(none) と言うのは、そう分かったときだけ。
+ * 使える (usable) のは、次のすべてを確かめられたとき。
+ * - daemon のコマンドが接続してよいと判断し (sight、checkHost)、/api/health が daemon.json と同じ pid を答えた
+ * - つなぐ先がループバック。投入の内容とすべてを許すトークンを、暗号化せずに外へ送らない
+ * - daemon.json を書いたプロセスがここにはもういない (sight が other) のではない。応答していても、ポートを使い直した別の相手かもしれない
+ * - 担当のリポジトリが repo と同じ
+ */
+export async function resolveDaemon(repo: string, io: DaemonIo): Promise<ResolvedDaemon> {
+  let found: Located;
+  try {
+    found = await locate(repo, io);
+    if (found.kind === "none" && (await lstat(daemonFilePath(repo)).catch(() => undefined))) {
+      return {
+        kind: "unusable",
+        reason:
+          ".kantoku/daemon.json の中身を、daemon の接続情報として読み取れません。daemon が動いているかどうかは分かりません。\n" +
+          "  daemon が動いていなければ、.kantoku/daemon.json を消してください\n",
+      };
+    }
+  } catch (e) {
+    if (!(e instanceof DaemonFileError)) throw e;
+    return { kind: "unusable", reason: `${e.message}。daemon が動いているかどうかは分かりません\n` };
+  }
+  switch (found.kind) {
+    case "aborted":
+      return { kind: "aborted" };
+    case "none":
+    case "stale":
+      return { kind: "none" };
+    case "invalid":
+      return { kind: "none", note: invalidNote(found.pid) };
+    case "remote":
+      return { kind: "unusable", reason: remoteNote(found.info, found.reason) };
+    case "unsure":
+      return { kind: "unusable", reason: unsureNote(found) };
+    default:
+  }
+  const { info, target } = found;
+  if (!isLoopbackHost(new URL(target.url).hostname)) {
+    return {
+      kind: "unusable",
+      reason: `daemon の接続先 (${shownHostPort(info)}) はループバックではないので、実行の投入や取り消しには使いません（トークンとタスクの内容を、暗号化せずに送らないため）\n`,
+    };
+  }
+  const answer = await probe(target, io);
+  if (io.signal?.aborted) return { kind: "aborted" };
+  if (typeof answer !== "object") {
+    return {
+      kind: "unusable",
+      reason:
+        found.kind === "alive"
+          ? silentNote(info, target, found.confirmed)
+          : `daemon (${target.url}) が応答しなくなりました\n`,
+    };
+  }
+  if (found.kind === "unseen" && sight(io, info) === "other") {
+    return {
+      kind: "unusable",
+      reason:
+        `${answer.url} は応答しますが、.kantoku/daemon.json を書いた daemon のプロセス (pid ${info.pid}) は確かめられません。\n` +
+        "  同じポートを別のプロセスが使っているのかもしれないので、すべての操作を許すトークンは送りません。\n" +
+        "  kantoku daemon status で確かめてください\n",
+    };
+  }
+  if (answer.body.repo !== repo) {
+    return {
+      kind: "unusable",
+      reason: `.kantoku/daemon.json の daemon (${answer.url}) は、このリポジトリ (${visible(repo)}) ではなく ${visible(String(answer.body.repo))} を担当しています\n`,
+    };
+  }
+  return { kind: "usable", info, url: answer.url, idempotencyKey: answer.body.idempotencyKey === true };
+}
 
 /**
  * daemon が /api/health に答えるまで、deadline まで待つ。答えた URL を返す。
@@ -1213,7 +1299,7 @@ async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
   const note = found.kind === "unseen" ? unseenNote(info, url) : undefined;
   try {
     // 一覧は新しい順。実行中のものは新しい側にあるので、API の上限まで取れば足りる
-    const body = (await (io.daemon?.get ?? daemonGet)(`${url}/api/runs?limit=200`, info.token, {
+    const body = (await (io.daemon?.get ?? daemonGet)(`${url}/api/runs?limit=200`, readTokenOf(info), {
       timeoutMs: HEALTH_TIMEOUT_MS,
       ...(io.signal ? { signal: io.signal } : {}),
     })) as { runs?: RunSummary[] };

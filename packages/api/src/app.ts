@@ -232,8 +232,9 @@ export function createApp(deps: ApiDeps) {
         const repo = deps.info.repo;
         let config: RunConfig;
         try {
-          // タスクファイルの中の相対パス (repo) は、担当リポジトリを基準に解決する
-          config = parseConfig(body.config, repo);
+          // タスクファイルの中の相対パス (repo) は、baseDir か、なければ担当リポジトリを基準に解決する。
+          // 解決した先が担当と違うリポジトリなら、submit が断る
+          config = parseConfig(body.config, body.baseDir ?? repo);
         } catch (e) {
           const rejection = submitRejection(e);
           if (!rejection) throw e;
@@ -290,7 +291,7 @@ export function createApp(deps: ApiDeps) {
         const managed = deps.runs.manages(runId);
         const run = deps.store.getRun(runId);
         if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
-        // 別のプロセス (kantoku run など) が動かしている実行のイベントは、この daemon には届かない。
+        // 別のプロセス (kantoku run --local など) が動かしている実行のイベントは、この daemon には届かない。
         // 受け付けると、完了のイベントをいつまでも待たせることになる
         if (run.status === "running" && !managed) {
           return c.json(

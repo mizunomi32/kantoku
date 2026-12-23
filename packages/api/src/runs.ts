@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import type { OrchestratorEvent, RunConfig, Submission } from "@kantoku/core";
 import { z } from "zod";
 
@@ -52,6 +53,15 @@ export const SubmitBody = z.strictObject({
   config: z.string().min(1, "config にタスクファイルの YAML を指定してください"),
   /** 履歴に残す表示用のパス。相対パスは担当リポジトリを基準にする */
   taskFile: z.string().min(1).max(4096).optional(),
+  /**
+   * タスクファイルの repo の相対パスの基準 (絶対パス)。省略すると担当リポジトリ。
+   * CLI は、手元で実行するときと同じ意味になるよう、タスクファイルのあるディレクトリを入れる
+   */
+  baseDir: z
+    .string()
+    .max(4096)
+    .refine((p) => path.isAbsolute(p), "baseDir は絶対パスにしてください")
+    .optional(),
   /** タスクファイルの concurrency を上書きする */
   concurrency: z.int().min(1).max(32).optional(),
 });
@@ -69,7 +79,7 @@ export const isIdempotencyKey = (key: string): boolean => IDEMPOTENCY_KEY.test(k
  * 届いた内容だけから作る (ベースの HEAD などは、送り直すまでに動くことがあるので含めない)
  */
 export function submissionDigest(body: SubmitBody): string {
-  const content = [body.config, body.taskFile ?? null, body.concurrency ?? null];
+  const content = [body.config, body.taskFile ?? null, body.baseDir ?? null, body.concurrency ?? null];
   return createHash("sha256").update(JSON.stringify(content)).digest("hex");
 }
 

@@ -204,6 +204,10 @@ export function formatRunList(runs: RunSummary[]): string {
   return formatTable(rows);
 }
 
+/** run の終了コード。すべてのタスクが成功していれば 0、そうでなければ 2。CLI の中で実行しても、daemon に任せても同じ */
+export const runExitCode = (run: RunRecord): number =>
+  run.tasks.every((t) => t.status === "passed") ? 0 : 2;
+
 /** 実行中の進捗を 1 行で表す。表示しないイベントは undefined */
 export function formatEvent(e: OrchestratorEvent): string | undefined {
   const text = eventText(e);

@@ -1,4 +1,4 @@
-import { processAlive, type RunRecord, type Store } from "@kantoku/core";
+import { processAlive, type RunRecord, type RunSummary, type Store } from "@kantoku/core";
 import {
   type DaemonClient,
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -9,6 +9,7 @@ import {
   openStream,
   readApiError,
   readSse,
+  type SseMessage,
   withTimeout,
 } from "./client.ts";
 import { formatRun, RUN_STATUS_LABEL, STATUS_LABEL } from "./format.ts";
@@ -31,7 +32,7 @@ export function abandonedMessage(run: RunRecord): string {
   return `実行 ${sanitizeLine(run.id)} を動かしていたプロセス（pid ${run.pid}）はもう動いていません。記録は実行中のままです`;
 }
 
-type Outcome =
+export type Outcome =
   /** 実行が終わった */
   | { kind: "finished"; run: RunRecord }
   /** Ctrl-C などで中断された */
@@ -41,7 +42,7 @@ type Outcome =
   /** 見続けられない (記録が消えた、動かしていたプロセスがいない) */
   | { kind: "failed"; message: string };
 
-interface WatchContext {
+export interface WatchContext {
   runId: string;
   store: Store;
   io: Io;
@@ -51,6 +52,14 @@ interface WatchContext {
   last: { run?: RunRecord };
   /** 画面の下に出す、いまの更新の方式 */
   mode: { text: string };
+  /** 最初の接続で Last-Event-ID に入れる id。この id より後のイベントから受け取る。省略すると、いまから後のもの */
+  since?: string;
+  /**
+   * 実行のイベントを受け取る (run が進み具合を表示するのに使う)。返り値は、状態を取り直すか。
+   * 指定すると、イベントのたびや繋ぎ直しのたびには状態を取り直さない (続きを受け取れなければ reset が届くので、そのときに取り直す)。
+   * 形の違うイベントでは例外を投げてよい (接続の失敗として数える)
+   */
+  onEvent?: (message: SseMessage) => boolean;
 }
 
 /** DB を一定の間隔で読み直す */
@@ -113,7 +122,10 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
       }, io.timing?.tickMs ?? DEFAULT_TICK_MS)
     : undefined;
 
-  let lastEventId: string | undefined;
+  let lastEventId = ctx.since;
+  // 繋ぎ直したときに、状態を取り直すか。onEvent があるときは、前の接続で状態を取れなかったときだけ
+  const always = ctx.onEvent === undefined;
+  let stale = always;
   let failures = 0;
   // 前の接続が end で終わった。止まりかけの daemon は繋ぐたびに end を返すので、
   // 続きのイベントが届くまでは、繋ぎ直せても失敗の数を戻さない
@@ -148,7 +160,7 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
         });
         if (!res.ok) {
           const error = await readApiError(res, requestTimeoutMs);
-          // run_not_managed: 別のプロセス (kantoku run など) が動かしている実行。イベントは届かない
+          // run_not_managed: 別のプロセス (kantoku run --local など) が動かしている実行。イベントは届かない
           painter.note(
             error.code === "run_not_managed"
               ? "この実行は daemon が動かしているものではないので、記録を読み直して表示します"
@@ -157,8 +169,9 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
           return { kind: "fallback" };
         }
         // 繋ぎ直したときは ready が来ない。届くイベントがなくても、ここで状態を取り直す
-        if (lastEventId !== undefined) {
+        if (lastEventId !== undefined && stale) {
           const finished = await refresh(!afterEnd);
+          stale = always;
           if (finished) return { kind: "finished", run: finished };
         }
         for await (const message of readSse(res, idleTimeoutMs)) {
@@ -170,7 +183,16 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
           }
           // ready・reset・実行のイベントのどれでも、状態を取り直して描く
           const mark = message.event === "ready" || message.event === "reset";
+          // このイベントを扱い終える前に失敗したら (形が違う、状態を取れない)、同じイベントはもう届かないので、状態を取り直す
+          stale = true;
+          if (!mark && ctx.onEvent && !ctx.onEvent(message)) {
+            stale = false;
+            failures = 0;
+            afterEnd = false;
+            continue;
+          }
           const finished = await refresh(!mark || !afterEnd);
+          stale = always;
           if (!mark) afterEnd = false;
           if (finished) return { kind: "finished", run: finished };
         }
@@ -193,9 +215,9 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
 }
 
 const RUN_STATUSES: readonly string[] = Object.keys(RUN_STATUS_LABEL);
-const TASK_STATUSES: readonly string[] = Object.keys(STATUS_LABEL);
+export const TASK_STATUSES: readonly string[] = Object.keys(STATUS_LABEL);
 const LOG_STATES: readonly string[] = ["complete", "incomplete", "cut"];
-const isObject = (v: unknown): v is Record<string, unknown> =>
+export const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const optional = (v: unknown, type: "string" | "number") => v === undefined || typeof v === type;
 
@@ -236,6 +258,24 @@ export function isRunRecord(v: unknown): v is RunRecord {
   );
 }
 
+/** 一覧に描ける形の、実行の要約か */
+export function isRunSummary(v: unknown): v is RunSummary {
+  return (
+    isObject(v) &&
+    typeof v.id === "string" &&
+    RUN_STATUSES.includes(v.status as string) &&
+    typeof v.startedAt === "string" &&
+    typeof v.taskCount === "number" &&
+    typeof v.passedCount === "number"
+  );
+}
+
+/** 実行が終わるまで追う。client があれば daemon のイベントで、なければ (使えなくなったら) DB を読み直して追う */
+export async function track(ctx: WatchContext, client: DaemonClient | undefined): Promise<Outcome> {
+  const outcome: Outcome = client ? await watchByEvents(ctx, client) : { kind: "fallback" };
+  return outcome.kind === "fallback" ? await watchByPolling(ctx) : outcome;
+}
+
 /** kantoku status --watch。実行が終わるか、中断されるまで状態を表示し続ける */
 export async function watchStatus(opts: {
   repo: string;
@@ -267,8 +307,7 @@ export async function watchStatus(opts: {
     }
     const lookup = await findDaemon(opts.repo, io);
     if (lookup.note) painter.note(lookup.note);
-    outcome = lookup.client ? await watchByEvents(ctx, lookup.client) : { kind: "fallback" };
-    if (outcome.kind === "fallback") outcome = await watchByPolling(ctx);
+    outcome = await track(ctx, lookup.client);
   } catch (e) {
     painter.close();
     throw e;

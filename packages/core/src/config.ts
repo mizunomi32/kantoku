@@ -186,15 +186,18 @@ export function parseConfig(text: string, baseDir: string): RunConfig {
   return resolveConfig(result.data, baseDir);
 }
 
-export async function loadConfig(file: string): Promise<RunConfig> {
-  let text: string;
+/** タスクファイルの中身を読む。検証はしない (parseConfig に渡す) */
+export async function readTaskFile(file: string): Promise<string> {
   try {
-    text = await readFile(file, "utf8");
+    return await readFile(file, "utf8");
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT") throw new ConfigError(`タスクファイルが見つかりません: ${file}`);
     if (code === "EISDIR") throw new ConfigError(`タスクファイルではなくディレクトリです: ${file}`);
     throw e;
   }
-  return parseConfig(text, path.dirname(path.resolve(file)));
+}
+
+export async function loadConfig(file: string): Promise<RunConfig> {
+  return parseConfig(await readTaskFile(file), path.dirname(path.resolve(file)));
 }

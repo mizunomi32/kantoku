@@ -3,7 +3,7 @@
 **kantoku（監督）** は、Claude Code や Codex などのコーディングエージェントを Linux サーバー上で並列に動かし、まとめて管理するためのオーケストレーターです。
 
 > [!NOTE]
-> 現在は MVP（CLI が中心の最小限の版）です。daemon と、実行の投入・取り消し・状態・ログ・イベントを扱う HTTP の API まであり、Web UI はこれから作ります（CLI の `kantoku run` は、まだ daemon を通さずに自分で実行します）。方針は [docs/architecture.md](docs/architecture.md) にまとめています。
+> 現在は MVP（CLI が中心の最小限の版）です。daemon と、実行の投入・取り消し・状態・ログ・イベントを扱う HTTP の API まであり、Web UI はこれから作ります（daemon が動いていれば、CLI の `kantoku run` は daemon に実行を任せます）。方針は [docs/architecture.md](docs/architecture.md) にまとめています。
 
 ## 目指すもの
 
@@ -91,20 +91,21 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 
 ### コマンド
 
-| コマンド                         | 内容                                                                                                                                                                   |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kantoku init [file]`            | タスクファイルの雛形を作る                                                                                                                                             |
-| `kantoku run <file>`             | タスクを実行する。`-j N` で並列数を変える。`--dry-run` で計画だけ表示する                                                                                              |
-| `kantoku status [runId]`         | 実行の結果を表示する（省略すると最新）。`--json` で JSON を出す                                                                                                        |
-| `kantoku status --watch [runId]` | 実行が終わるまで、状態を表示し続ける                                                                                                                                   |
-| `kantoku logs <taskId>`          | タスクの試行のログを表示する。`-f` で追記される分を表示し続ける                                                                                                        |
-| `kantoku list`                   | 過去の実行を一覧する                                                                                                                                                   |
-| `kantoku clean <runId>`          | worktree を片付ける。`--delete-branches` でブランチも消す。コミットしていない変更がある worktree と、使っているプロセスが残っている worktree は `--force` なしでは残す |
-| `kantoku daemon start`           | daemon をバックグラウンドで起動する。`--foreground` でその場で動かす。`--host`（IP アドレス）、`--port`、`--max-agents` を指定できる                                   |
-| `kantoku daemon stop`            | daemon を止める。動いている実行は中断する                                                                                                                              |
-| `kantoku daemon status`          | daemon が動いているか、接続先、実行中の実行を表示する。`--json` で JSON を出す                                                                                         |
+| コマンド                         | 内容                                                                                                                                                                                                        |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kantoku init [file]`            | タスクファイルの雛形を作る                                                                                                                                                                                  |
+| `kantoku run <file>`             | タスクを実行する。daemon が動いていれば daemon に任せて進み具合を表示する。`-j N` で並列数を変える。`--dry-run` で計画だけ表示する。`--detach` で投入だけして終わる。`--local` で daemon を使わずに実行する |
+| `kantoku cancel [runId]`         | daemon に任せた実行を止める（省略すると、実行中の最新のもの）                                                                                                                                               |
+| `kantoku status [runId]`         | 実行の結果を表示する（省略すると最新）。`--json` で JSON を出す                                                                                                                                             |
+| `kantoku status --watch [runId]` | 実行が終わるまで、状態を表示し続ける                                                                                                                                                                        |
+| `kantoku logs <taskId>`          | タスクの試行のログを表示する。`-f` で追記される分を表示し続ける                                                                                                                                             |
+| `kantoku list`                   | 過去の実行を一覧する                                                                                                                                                                                        |
+| `kantoku clean <runId>`          | worktree を片付ける。`--delete-branches` でブランチも消す。コミットしていない変更がある worktree と、使っているプロセスが残っている worktree は `--force` なしでは残す                                      |
+| `kantoku daemon start`           | daemon をバックグラウンドで起動する。`--foreground` でその場で動かす。`--host`（IP アドレス）、`--port`、`--max-agents` を指定できる                                                                        |
+| `kantoku daemon stop`            | daemon を止める。動いている実行は中断する                                                                                                                                                                   |
+| `kantoku daemon status`          | daemon が動いているか、接続先、実行中の実行を表示する。`--json` で JSON を出す                                                                                                                              |
 
-実行中に Ctrl-C を押すと、動いているエージェントを止めます。それまでの変更はブランチに残ります。
+CLI の中で実行しているとき（daemon が動いていないとき、または `--local`）に Ctrl-C を押すと、動いているエージェントを止めます。それまでの変更はブランチに残ります。daemon に任せた実行では、Ctrl-C は表示をやめるだけです（[実行を daemon に任せる](#実行を-daemon-に任せる)）。
 
 `kantoku clean` は、worktree の中で動いているプロセス（作業ディレクトリが worktree の中にあるか、中のファイルを開いているもの）を見つけると、その pid を表示して worktree を残します。プロセスを止めてからやり直してください（`--force` はプロセスを止めずに worktree を消します）。Linux の `/proc` で確かめるので、macOS などでは確かめられません。その場合は、動かしていたプロセスが落ちたあとに daemon が `interrupted` にした実行だけを残します。プロセスが止まっていることを確かめてから `--force` を付けてください（`--force` はコミットしていない変更も消します）。`--force` は使っているプロセスが見つかっても消しますが、その pid を警告として表示します。
 
@@ -154,13 +155,13 @@ Claude Code のログ（`stream-json`）は、アシスタントの文とツー�
 ■ 完了  12 ターン、3分05秒、$0.42
 ```
 
-リポジトリの daemon が動いていれば（`.kantoku/daemon.json` があり、応答すれば）、`status --watch` と `logs -f` は daemon から更新を受け取ります。動いていなければ、記録とログのファイルを一定の間隔で読み直します。どちらでも表示は同じです。daemon には、このマシンのループバック（`127.0.0.1` / `::1`）でだけ繋ぎ、環境変数のプロキシ（`HTTP_PROXY`）は通しません。
+リポジトリの daemon が動いていれば（`.kantoku/daemon.json` があり、応答すれば）、`status --watch` と `logs -f` は daemon から更新を受け取り、`status` と `list` も daemon から記録を読みます。動いていなければ、記録とログのファイルを一定の間隔で読み直します。どちらでも表示は同じです。daemon には、このマシンのループバック（`127.0.0.1` / `::1`）でだけ繋ぎ、環境変数のプロキシ（`HTTP_PROXY`）は通しません。
 
 `kantoku logs add-login | head` のように出力の受け手が先に閉じたときは、静かに終了コード 0 で終わります。`kantoku run` は、出力の受け手が閉じても実行を止めません。
 
 ### daemon
 
-daemon は、1 つのリポジトリを担当する常駐プロセスです。HTTP の API で、実行の投入（`POST /api/runs`）と取り消し（`POST /api/runs/:runId/cancel`）を受け付け、実行の状態・ログ・イベント（`GET /api/events`、SSE）を配信します。CLI から daemon に実行を頼むコマンドはまだありません。`kantoku run` は daemon を通さず、そのプロセスの中で実行します。API の詳細は [docs/architecture.md](docs/architecture.md) にあります。
+daemon は、1 つのリポジトリを担当する常駐プロセスです。HTTP の API で、実行の投入（`POST /api/runs`）と取り消し（`POST /api/runs/:runId/cancel`）を受け付け、実行の状態・ログ・イベント（`GET /api/events`、SSE）を配信します。daemon が動いていれば、`kantoku run` は実行を daemon に任せます。API の詳細は [docs/architecture.md](docs/architecture.md) にあります。
 
 ```bash
 kantoku daemon start
@@ -225,6 +226,28 @@ TimeoutStopSec=30
 [Install]
 WantedBy=default.target
 ```
+
+#### 実行を daemon に任せる
+
+daemon が動いているリポジトリで `kantoku run` を実行すると、CLI は実行を daemon に投入して、進み具合を表示します。CLI や端末を閉じても、実行は続きます。
+
+```bash
+kantoku run kantoku.yaml # daemon に任せて、終わるまで進み具合を表示する
+kantoku run kantoku.yaml --detach # 任せたら、実行 ID だけを標準出力に出して終わる
+kantoku run kantoku.yaml --local # daemon があっても、CLI の中で実行する
+kantoku cancel # 実行中の最新のものを止める
+```
+
+- 任せる相手は、タスクファイルの `repo` のリポジトリを担当する daemon です（カレントディレクトリのものではありません）。`repo` の相対パスは、CLI の中で実行するときと同じく、タスクファイルの場所から解決します
+- **Ctrl-C は表示をやめるだけで、実行は止めません。** 続きは `kantoku status --watch <runId>` で見られます。止めるには `kantoku cancel <runId>` を使います
+- 終了コードは、最後まで見たときは CLI の中で実行したときと同じです（すべて成功なら 0、そうでなければ 2）。Ctrl-C で表示をやめたときは 130 で、実行の結果は表しません。`--detach` は投入できれば 0 です
+- 追いかけている途中で daemon につながらなくなったら、記録を読んで続きを表示します。daemon が落ちて、実行の記録が「実行中」のまま残っているときは、そう伝えて終了コード 1 で終わります
+- エージェントと検証コマンドは、`kantoku run` を実行した端末ではなく、daemon の環境変数で動きます。同時に動く数は、`concurrency` に加えて、daemon の `--max-agents` でも制限されます
+- daemon が動いていなければ、これまでどおり CLI の中で実行します。`--detach` は、任せる相手がいないのでエラーになります
+- daemon が動いているかもしれないのに使えないとき（応答しない、`daemon.json` を読めない、ほかのホストや別の名前空間のもので確かめられない、ループバック以外で待ち受けている、安全な送り直しに対応していない前の版、など）は、理由を伝えて終了コード 1 で終わります。CLI の中で実行してよければ `--local` を付けてください
+- 投入の応答を受け取れなかったときは、同じ投入だと分かる印を付けて送り直すので、二重には登録されません。それでも結果が分からなければ、CLI の中では実行せずに（二重に動かさないため）、確かめ方を伝えて終了コード 1 で終わります
+
+`kantoku cancel` は、止めるよう daemon に頼んで、止まるのを待たずに終わります。止められるのは、いま動いている daemon が動かしている実行だけです。別の端末の `kantoku run`（`--local` など）が動かしている実行は止めずに、そう伝えて終了コード 1 で終わります。もう終わっている実行や、記録にない実行を指定したときも 1 です。
 
 ### タスクファイル
 
