@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { type OrchestratorEvent, Store } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { DaemonClosedError, RepoMismatchError, RunManager } from "../src/manager.ts";
+import { DaemonClosedError, RepoMismatchError, RunManager, SubmissionConflictError } from "../src/manager.ts";
 import { config, initRepo, maxConcurrent, q, task, tempDir } from "./helpers.ts";
 
 let repo: string;
@@ -28,6 +28,66 @@ afterEach(async () => {
 });
 
 describe("RunManager", () => {
+  test("同じ印の投入は、同時に来ても 1 つだけ登録し、どちらにも同じ実行 ID を返す", async () => {
+    const submission = { key: "k".repeat(16), digest: "d1" };
+    const submit = (digest = "d1") =>
+      manager.submit(config(repo, [task("a", "echo a >> a.txt")]), {
+        taskFile: "k.yaml",
+        submission: { ...submission, digest },
+      });
+    const first = submit();
+    const second = submit();
+    // 登録している途中でも、違う内容は断る
+    await expect(submit("d2")).rejects.toBeInstanceOf(SubmissionConflictError);
+    const { runId } = await first;
+    expect(await second).toEqual({ runId, replayed: true });
+    await manager.wait(runId);
+    // 終わったあとも、停止を始めたあとも、前の実行 ID を返す
+    expect(await submit()).toEqual({ runId, replayed: true });
+    await manager.shutdown();
+    expect(await submit()).toEqual({ runId, replayed: true });
+    await expect(submit("d2")).rejects.toBeInstanceOf(SubmissionConflictError);
+    expect(store.listRuns()).toHaveLength(1);
+    expect(events.filter((e) => e.type === "run.started")).toHaveLength(1);
+  });
+
+  test("登録に失敗した印は残らず、同じ印でもう一度投入できる", async () => {
+    const submission = { key: "k".repeat(16), digest: "d1" };
+    const bad = { ...config(repo, [task("a", "echo a > a.txt")]), base: "no-such-branch" };
+    await expect(manager.submit(bad, { taskFile: "k.yaml", submission })).rejects.toThrow();
+    const again = await manager.submit(config(repo, [task("a", "echo a > a.txt")]), {
+      taskFile: "k.yaml",
+      submission,
+    });
+    expect(again.replayed).toBeUndefined();
+    await manager.wait(again.runId);
+  });
+
+  test("別の接続が先に同じ印で登録していたら、その実行 ID を返して何も動かさない", async () => {
+    const submission = { key: "k".repeat(16), digest: "d1" };
+    const other = Store.forRepo(repo);
+    const elsewhere = new RunManager({ repo, store: other, killGraceMs: 200 });
+    try {
+      // 確認 (findSubmission) と登録の間に、ほかの登録が済んだときと同じにする
+      const { runId } = await elsewhere.submit(config(repo, [task("a", "echo a > a.txt")]), {
+        taskFile: "k.yaml",
+        submission,
+      });
+      await elsewhere.wait(runId);
+      const find = store.findSubmission.bind(store);
+      let calls = 0;
+      store.findSubmission = (key) => (++calls === 1 ? undefined : find(key));
+      expect(
+        await manager.submit(config(repo, [task("a", "echo a > a.txt")]), { taskFile: "k.yaml", submission }),
+      ).toEqual({ runId, replayed: true });
+      expect(events).toEqual([]);
+      expect(store.listRuns()).toHaveLength(1);
+    } finally {
+      await elsewhere.shutdown();
+      other.close();
+    }
+  });
+
   test("submit は実行 ID をすぐ返し、裏で動かす", async () => {
     const { runId } = await manager.submit(config(repo, [task("a", "sleep 0.5; echo a > a.txt")]), {
       taskFile: "kantoku.yaml",

@@ -25,12 +25,14 @@ import {
   type EventFeed,
   eventId,
   type FeedEvent,
+  isIdempotencyKey,
   MAX_PENDING_EVENTS,
   MAX_SUBMIT_BYTES,
   parseLastEventId,
   parseSubmitBody,
   type RunControl,
   type SubmitBody,
+  submissionDigest,
   submitRejection,
 } from "./runs.ts";
 
@@ -187,7 +189,10 @@ export function createApp(deps: ApiDeps) {
     })
     // scope は、示されたトークンで許される範囲。参照用のトークンにも repo と pid を返す
     // (実行の記録から repo は分かり、pid だけでは何もできないので、隠しても守れるものがない)
-    .get("/health", (c) => c.json({ ok: true as const, scope: c.get("scope"), ...deps.info }))
+    // idempotencyKey は、投入の Idempotency-Key を扱うこと。扱わない前の版には、送り直すと二重に登録される
+    .get("/health", (c) =>
+      c.json({ ok: true as const, scope: c.get("scope"), idempotencyKey: true as const, ...deps.info }),
+    )
     .get("/runs", (c) => {
       const limit = parseLimit(c.req.query("limit"));
       if (limit === undefined) {
@@ -204,7 +209,8 @@ export function createApp(deps: ApiDeps) {
       if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
       return c.json({ run }, 200);
     })
-    // 実行を投入する。記録を作った時点で実行 ID を返し、実行は裏で進む
+    // 実行を投入する。記録を作った時点で実行 ID を返し、実行は裏で進む。
+    // Idempotency-Key が前の投入と同じなら、新しく登録せずに前の実行 ID を返す (Idempotency-Replayed: true を付ける)
     .post(
       "/runs",
       bodyLimit({
@@ -215,6 +221,14 @@ export function createApp(deps: ApiDeps) {
       submitBody,
       async (c) => {
         const body = c.req.valid("json");
+        // 空のヘッダーも「付いていない」とは扱わない (付けたつもりの相手に、二重の登録をさせないため)
+        const key = c.req.header("Idempotency-Key");
+        if (key !== undefined && !isIdempotencyKey(key)) {
+          return c.json(
+            apiError("invalid_request", "Idempotency-Key は、英数字と - _ の 16〜128 文字にしてください"),
+            400,
+          );
+        }
         const repo = deps.info.repo;
         let config: RunConfig;
         try {
@@ -228,7 +242,11 @@ export function createApp(deps: ApiDeps) {
         if (body.concurrency !== undefined) config = { ...config, concurrency: body.concurrency };
         const taskFile = path.resolve(repo, body.taskFile ?? "(api)");
         try {
-          const { runId } = await deps.runs.submit(config, { taskFile });
+          const { runId, replayed } = await deps.runs.submit(config, {
+            taskFile,
+            ...(key !== undefined ? { submission: { key, digest: submissionDigest(body) } } : {}),
+          });
+          if (replayed) c.header("Idempotency-Replayed", "true");
           return c.json({ runId }, 202);
         } catch (e) {
           const rejection = submitRejection(e);

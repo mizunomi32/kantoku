@@ -220,14 +220,20 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 参照用のトークンの制限は、認証のすぐあとのミドルウェア 1 か所で、メソッドだけを見て決める（`GET` と `HEAD` 以外は断る）。ルートごとには決めないので、あとから足した `POST` などのルートは何もしなくても断られる。そのかわり、`GET` のルートでは状態を変えない。`/api` の下では、ルートのないパスでも、`GET` と `HEAD` 以外は 404 ではなく 403 になる（`/api` の外は、トークンに関係なく 404）。SSE の同時接続数には上限がないので、参照用のトークンを持つ人は、接続を大量に開いて daemon の資源を使い切ることができる（#38）
   - 照合: 示されたトークンと 2 つのトークンは、それぞれハッシュをとってから `timingSafeEqual` で比べる。片方が合っても、参照用のトークンがなくても、必ず両方と比べるので、どちらに近かったかは時間から分からない。どちらとも合わなければ、種類を区別せず 401 `unauthorized`
   - `ApiDeps.readToken` は省略できる。省略するか空文字なら、参照用のトークンは使えない（空のトークンを示されても合わない）。`token` と同じ値にすると `createApp` が例外を投げる
-  - `GET /api/health` は `{ ok, scope, version, repo, pid }` を返す。`scope` は示したトークンの種類で、`"full"` か `"read"`。参照用のトークンにも `repo` と `pid` を返す（`repo` は実行の記録からも分かり、`pid` だけでは何もできないので、隠しても守れるものがない）
+  - `GET /api/health` は `{ ok, scope, idempotencyKey, version, repo, pid }` を返す。`scope` は示したトークンの種類で、`"full"` か `"read"`。参照用のトークンにも `repo` と `pid` を返す（`repo` は実行の記録からも分かり、`pid` だけでは何もできないので、隠しても守れるものがない）
 - エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`forbidden`（403、参照用のトークンで `GET` と `HEAD` 以外を呼んだ）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）を返す。daemon が起動の途中（前の実行の片付け）で失敗すると、待たせていた要求に、認証の前に `daemon_start_failed`（503）を返す
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
 - 実行の投入: `POST /api/runs`
   - 本文は JSON の `{ config, taskFile?, concurrency? }`。`config` はタスクファイルの YAML、`taskFile` は履歴に残す表示用のパス（省略すると、担当リポジトリの下の `(api)`）、`concurrency` はタスクファイルの値の上書き（1〜32）。知らないキーは断る。本文は 1 MiB まで（超えたら 413）
   - タスクファイルの中の `repo` と `taskFile` の相対パスは、daemon の担当リポジトリを基準に解決する。daemon はファイルを読まない（クライアントが YAML の中身を送る）
-  - 記録を作った時点で 202 と `{ runId }` を返し、実行は裏で進む。応答が失われると、依頼した側は、どの実行が自分の投入かを確実には知れない（`GET /api/runs` の一覧には出るが、投入と結び付ける情報がない）。送り直すと別の実行が登録される（安全に送り直す仕組みは #36）
+  - 記録を作った時点で 202 と `{ runId }` を返し、実行は裏で進む。応答が失われたときは、下の `Idempotency-Key` を付けて送り直せば、前の実行 ID を受け取れる
+  - `Idempotency-Key` ヘッダー（省略できる）: 投入ごとに変わる印。英数字と `-` `_` の 16〜128 文字（短いと別の投入とたまたま同じになりやすい）。形が違えば、空のものも含めて 400 `invalid_request`（付けたつもりの相手に、二重の登録をさせないため）
+    - 同じキーで同じ内容の投入には、新しく登録せずに、前の実行 ID を 202 で返し、`Idempotency-Replayed: true` を付ける。前の実行が終わっていても、daemon を再起動したあとでも、停止を始めた daemon でも同じ。登録に失敗した投入のキーは残らないので、同じキーで送り直せる
+    - 同じキーで内容が違えば、前の実行 ID は返さずに 422 `idempotency_key_reused` にする。比べるのは、届いた本文の各項目のハッシュ（SHA-256）。ベースのコミットのように、送り直すまでに動くものは比べない
+    - キーと内容のハッシュは `runs` の列に入れ、`UNIQUE` の索引を付ける。同じキーがないことの確認と登録は、1 つの書き込みトランザクションで行う（`Store.createRun`）。daemon の中で登録の途中に届いた同じキーの投入は、その登録の結果を待って同じものを返す。キーを消す仕組みはない（実行の記録と一緒に残る）。キーは API の応答には出さない
+    - キーを付けない投入は、これまでどおり毎回登録する
+    - `GET /api/health` の `idempotencyKey: true` は、この daemon がキーを扱うことを示す。扱わない前の版は、ヘッダーを無視して二重に登録するので、送り直す側はこれを確かめる
   - 本文の形が正しくなければ `invalid_request`。タスクファイルの検証エラーは `invalid_config` で、`ConfigError` の文言をそのまま返す。ベースのコミットなどを git が解決できないとき（`GitError`）も `invalid_config` で、git のメッセージを返す。担当と違うリポジトリは `repo_mismatch`、停止を始めた daemon は `daemon_stopping`（503）
   - 入力の検証は zod の `safeParse` を自前で呼ぶ（`@hono/zod-validator` は使わない）。エラーの形を API のほかのエラーとそろえ、メッセージを日本語にするため。本文の型は hono の validator と同じ形で付けているので、`hc` からは型付きで呼べる
 - 実行の取り消し: `POST /api/runs/:runId/cancel`

@@ -1,8 +1,8 @@
-import { type OrchestratorEvent, type RunConfig, Store } from "@kantoku/core";
+import { type OrchestratorEvent, type RunConfig, Store, type Submission } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EventHub } from "../../daemon/src/events.ts";
 import { createApp } from "../src/app.ts";
-import { MAX_PENDING_EVENTS, MAX_SUBMIT_BYTES, type RunControl } from "../src/runs.ts";
+import { MAX_PENDING_EVENTS, MAX_SUBMIT_BYTES, type RunControl, submissionDigest } from "../src/runs.ts";
 import { sseReader } from "./helpers.ts";
 
 const TOKEN = "test-token_0123456789";
@@ -14,7 +14,7 @@ const YAML =
 
 let store: Store;
 let hub: EventHub;
-let submitted: { config: RunConfig; taskFile: string }[];
+let submitted: { config: RunConfig; taskFile: string; submission?: Submission }[];
 let runs: RunControl;
 const active = new Set<string>();
 
@@ -40,7 +40,7 @@ beforeEach(() => {
   active.clear();
   runs = {
     submit: async (config, opts) => {
-      submitted.push({ config, taskFile: opts.taskFile });
+      submitted.push({ config, ...opts });
       return { runId: "run-new" };
     },
     cancel: (runId) => active.delete(runId),
@@ -88,6 +88,41 @@ describe("POST /api/runs", () => {
     expect(res.status).toBe(202);
     expect(submitted[0]?.taskFile).toBe("/repo/plans/k.yaml");
     expect(submitted[0]?.config.concurrency).toBe(7);
+  });
+
+  test("Idempotency-Key は、内容のハッシュと一緒に渡す。付けなければ渡さない", async () => {
+    const key = "A-valid_key-0123";
+    expect((await post({ config: YAML }, { ...json, "Idempotency-Key": key })).status).toBe(202);
+    expect((await post({ config: YAML })).status).toBe(202);
+    expect(submitted[0]?.submission).toEqual({ key, digest: submissionDigest({ config: YAML }) });
+    expect(submitted[1]).not.toHaveProperty("submission");
+  });
+
+  test("内容のハッシュは、どの項目が違っても変わる", () => {
+    const digests = [
+      { config: YAML },
+      { config: `${YAML} ` },
+      { config: YAML, taskFile: "a.yaml" },
+      { config: YAML, taskFile: "b.yaml" },
+      { config: YAML, concurrency: 2 },
+      { config: YAML, concurrency: 3 },
+    ].map(submissionDigest);
+    expect(new Set(digests).size).toBe(digests.length);
+  });
+
+  test.each([
+    ["空", ""],
+    ["15 文字", "a".repeat(15)],
+    ["129 文字", "a".repeat(129)],
+    ["使えない文字", "0123456789abcdef!"],
+    ["2 つつながった形", "0123456789abcdef, 0123456789abcdef"],
+  ])("Idempotency-Key の形が正しくなければ 400 で、投入しない (%s)", async (_name, key) => {
+    const res = await post({ config: YAML }, { ...json, "Idempotency-Key": key });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      error: { code: "invalid_request", message: expect.stringContaining("Idempotency-Key") },
+    });
+    expect(submitted).toHaveLength(0);
   });
 
   test("トークンがなければ 401 で、投入しない", async () => {

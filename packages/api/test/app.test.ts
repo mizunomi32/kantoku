@@ -86,7 +86,7 @@ describe("ルート", () => {
   test("GET /api/health は daemon の情報を返す", async () => {
     const res = await app().request("/api/health", { headers: auth });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, scope: "full", ...info });
+    expect(await res.json()).toEqual({ ok: true, scope: "full", idempotencyKey: true, ...info });
   });
 
   test("GET /api/runs は新しい順の一覧を返し、limit で絞れる", async () => {
