@@ -198,7 +198,7 @@ export function createApp(deps: ApiDeps) {
         409,
       );
     })
-    // 実行のイベントを SSE で流す。id は連番 (seq)、event はイベントの種類、data はイベントの JSON
+    // 実行のイベントを SSE で流す。id は <起動の印>-<連番>、event はイベントの種類、data はイベントの JSON
     .get("/events", (c) => {
       // hono は HEAD も GET のハンドラーで処理し、本文を読まずに捨てる。流れが閉じられないので、購読が残り続ける
       if (c.req.method !== "GET") return c.json(apiError("method_not_allowed", SSE_GET_ONLY), 405);
@@ -214,7 +214,7 @@ export function createApp(deps: ApiDeps) {
       const { epoch } = deps.events;
       const lastEventId = parseLastEventId(c.req.header("Last-Event-ID"), epoch);
       const toSSE = (e: FeedEvent) => ({ event: e.type, id: eventId(epoch, e.seq), data: JSON.stringify(e) });
-      const mark = (event: "ready" | "reset", seq: number) => ({
+      const mark = (event: "ready" | "reset" | "end", seq: number) => ({
         event,
         id: eventId(epoch, seq),
         data: JSON.stringify({ seq }),
@@ -226,17 +226,26 @@ export function createApp(deps: ApiDeps) {
         let pending: FeedEvent[] = [];
         let overflow = false;
         let wake: (() => void) | undefined;
-        const unsubscribe = deps.events.subscribe((e) => {
-          if (!wanted(e)) return;
-          if (pending.length >= MAX_PENDING_EVENTS) {
-            // 送るのが追いつかない。ためずに捨て、状態を取り直させる
-            pending = [];
-            overflow = true;
-          } else if (!overflow) {
-            pending.push(e);
-          }
-          wake?.();
-        });
+        // 配信元が閉じた (daemon が止まる)。たまっている分を送ったら、end を送って閉じる
+        let ended = false;
+        const unsubscribe = deps.events.subscribe(
+          (e) => {
+            if (!wanted(e)) return;
+            if (pending.length >= MAX_PENDING_EVENTS) {
+              // 送るのが追いつかない。ためずに捨て、状態を取り直させる
+              pending = [];
+              overflow = true;
+            } else if (!overflow) {
+              pending.push(e);
+            }
+            wake?.();
+          },
+          () => {
+            ended = true;
+            wake?.();
+          },
+        );
+        if (deps.events.closed) ended = true;
         const ac = new AbortController();
         stream.onAbort(() => {
           ac.abort();
@@ -282,6 +291,10 @@ export function createApp(deps: ApiDeps) {
               await stream.writeSSE(toSSE(e));
             }
             if (ac.signal.aborted || overflow || pending.length) continue;
+            if (ended) {
+              await stream.writeSSE(mark("end", sent));
+              return;
+            }
             // 次のイベントか、接続を保つ時間になるまで待つ
             const timedOut = await new Promise<boolean>((resolve) => {
               const timer = setTimeout(() => resolve(true), keepAliveMs);

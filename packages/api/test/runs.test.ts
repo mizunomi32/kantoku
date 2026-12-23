@@ -201,7 +201,7 @@ describe("GET /api/events", () => {
     return { res, sse: sseReader(res) };
   };
 
-  test("ready のあと、イベントを id=seq / event=種類 / data=JSON で流す", async () => {
+  test("ready のあと、イベントを id=<起動の印>-<連番> / event=種類 / data=JSON で流す", async () => {
     hub.publish(event("run-1"));
     const { res, sse } = await open();
     expect(res.status).toBe(200);
@@ -249,11 +249,40 @@ describe("GET /api/events", () => {
     await sse.cancel();
   });
 
-  test("Last-Event-ID: 0 なら、残っている最初から送る", async () => {
+  test("Last-Event-ID: 0 なら、最初のイベントから送る。最初の分が消えていれば reset", async () => {
     hub.publish(event("run-1", 1));
     const { sse } = await open("", { "Last-Event-ID": "0" });
     expect(await sse.nextEvent()).toMatchObject({ event: "task.attempt", id: id(1) });
     await sse.cancel();
+
+    // 残すのは 5 件。6 件目で 1 が消える
+    for (let i = 2; i <= 6; i++) hub.publish(event("run-1", i));
+    const later = await open("", { "Last-Event-ID": "0" });
+    expect(await later.sse.nextEvent()).toMatchObject({ event: "reset", id: id(6) });
+    await later.sse.cancel();
+  });
+
+  test("配信元が閉じたら、たまっている分を送ってから end を送って閉じる", async () => {
+    const { sse } = await open();
+    await sse.nextEvent();
+    hub.publish(event("run-1", 1));
+    hub.publish(event("run-1", 2));
+    hub.close();
+    expect(await sse.nextEvent()).toMatchObject({ id: id(1) });
+    expect(await sse.nextEvent()).toMatchObject({ id: id(2) });
+    expect(await sse.nextEvent()).toEqual({ event: "end", id: id(2), data: JSON.stringify({ seq: 2 }) });
+    expect(await sse.next()).toBeUndefined();
+    expect(hub.subscriberCount).toBe(0);
+  });
+
+  test("閉じたあとの配信元に繋ぐと、すぐ end を送って閉じる", async () => {
+    hub.publish(event("run-1", 1));
+    hub.close();
+    const { sse } = await open();
+    expect(await sse.nextEvent()).toMatchObject({ event: "ready" });
+    expect(await sse.nextEvent()).toMatchObject({ event: "end", id: id(1) });
+    expect(await sse.next()).toBeUndefined();
+    expect(hub.subscriberCount).toBe(0);
   });
 
   test("続きを runId で絞っても、連番は進める", async () => {

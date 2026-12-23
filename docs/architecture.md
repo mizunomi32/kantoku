@@ -184,7 +184,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 `packages/api` の `createApp(deps)` が Hono のアプリを返す。サーバーの起動は daemon が行い、api は daemon の実装ではなく `ApiDeps`（トークン、実行の記録を読む `store`、実行を投入・取り消しする `runs`、イベントの配信元の `events`、daemon の情報）だけに依存する。daemon は `runs` に RunManager を、`events` に EventHub をそのまま渡す。
 
 - 認証: `/api/health` を含め、すべての `/api/*` で `Authorization: Bearer <token>` を確かめる。トークンはハッシュをとってから `timingSafeEqual` で比べる。`/api/health` も認証するのは、リポジトリのパスや pid を他のユーザーに見せないため。CLI は `.kantoku/daemon.json` からトークンを読めるので困らない
-- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`payload_too_large`（413）、SSE を `GET` 以外で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）を返す
+- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）を返す
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
 - 実行の投入: `POST /api/runs`
@@ -200,11 +200,12 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - イベント: `GET /api/events?runId=` は SSE を返す
   - `id` に `<起動の印>-<連番>`、`event` にイベントの種類（`run.started` など）、`data` にイベントの JSON（連番の `seq` を含む）を入れる。連番は daemon の起動のたびに 1 から振り直すので、`id` には起動ごとに変わる印（EventHub の `epoch`）を付け、前の起動で振った `id` と区別する。クライアントは `id` の中身を解釈せず、そのまま `Last-Event-ID` に入れる。`runId` を指定すると、その実行のイベントだけを流す（連番は全実行で共通なので、飛ぶことがある）。記録にない `runId` は 404
   - 新しい接続には、まず `event: ready`（`data: { seq }`）を送る。購読はこの時点で始まっているので、`ready` を受け取ってから `GET /api/runs/:runId` などで状態を取れば、以後のイベントと合わせて取りこぼしがない。接続より前のイベントは送らない
-  - `Last-Event-ID` があれば、リングバッファ（既定 1000 件）からその続きを送り、そのまま以後のイベントを流す。`Last-Event-ID: 0` だけは、起動の印がなくても受け付け、残っている最初から送る
+  - `Last-Event-ID` があれば、リングバッファ（既定 1000 件）からその続きを送り、そのまま以後のイベントを流す。`Last-Event-ID: 0` だけは、起動の印がなくても受け付け、いまの daemon の最初のイベントから送る（最初の分がバッファから消えていれば、下の `reset` になる）
   - 続きがバッファから消えていたとき、前の起動で振った `id` のとき（daemon が再起動した）、連番が daemon の持つものより大きいとき、`Last-Event-ID` の形式が違うときは、`event: reset`（`data: { seq }`）を送る。クライアントは状態を取り直す。`reset` のあとは、その `seq` より後のイベントが届く
   - クライアントが読むのが追いつかず、送っていないイベントが 1000 件たまったときも、ためずに捨てて `reset` を送る
   - 15 秒ごとにコメント行（`: keep-alive`）を送って接続を保つ。切断されたら購読を外す。実行が終わっても接続は閉じない（クライアントが `run.finished` を見て閉じる）
-  - `GET` だけを受け付ける。`HEAD` は 405 `method_not_allowed`（本文を読まない要求で購読を始めると、閉じられずに残るため）。ログの追従（`?follow=1`）も同じ
+  - daemon が止まるときは、止めた実行の `run.finished` までを送ってから `event: end`（`data: { seq }`）を送って閉じる。daemon は、実行を止め終えてから EventHub を閉じ（`close`）、接続が閉じるのを 1 秒（`closeGraceMs`）まで待って、残った接続を切る。読むのが遅い接続は `end` を受け取れずに切られることがある
+  - `HEAD` は 405 `method_not_allowed`（本文を読まない要求で購読を始めると、閉じられずに残るため）。ログの追従（`?follow=1`）も同じ
 - ログ: `GET /api/runs/:runId/tasks/:taskId/attempts/:attempt/log?kind=agent|verify&offset=`
   - `offset` バイト目から最大 1 MiB を `text/plain` で返す。次に読む位置を `X-Log-Offset`、ファイルの大きさを `X-Log-Size` で返す
   - 文字の途中では切らないので、`offset` は常に UTF-8 の文字の境目になる。ただし試行が終わっていて、ファイルの最後が文字の途中で終わっている（エージェントが書き込みの途中で止められた）ときは、最後まで返す（切れた文字は U+FFFD になる）。読み終わりは `X-Log-Offset` が `X-Log-Size` に届いたことで分かる

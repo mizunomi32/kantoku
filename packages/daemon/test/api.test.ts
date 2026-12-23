@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { sseReader } from "../../api/test/helpers.ts";
 import { type Daemon, startDaemon } from "../src/daemon.ts";
 import { initRepo } from "./helpers.ts";
@@ -92,7 +92,8 @@ describe("daemon の API", () => {
     // エージェントが動き始めてから取り消す
     for (;;) {
       const message = await sse.nextEvent();
-      if (message?.event === "task.attempt") break;
+      if (!message) throw new Error("task.attempt の前に閉じられました");
+      if (message.event === "task.attempt") break;
     }
     const cancel = () => fetch(`${daemon.url}/api/runs/${runId}/cancel`, { method: "POST", headers: auth });
     const res = await cancel();
@@ -139,13 +140,31 @@ describe("daemon の API", () => {
     expect(daemon.store.getRun(runId)?.status).toBe("interrupted");
   });
 
-  test("daemon を止めると、イベントの接続も閉じる", async () => {
+  test("daemon を止めると、止めた実行の run.finished まで送ってから end を送り、接続を閉じる", async () => {
     const sse = await events();
     await sse.nextEvent();
-    expect(daemon.hub.subscriberCount).toBe(1);
+    const { runId } = (await (await submit({ config: yaml("exec sleep 30") })).json()) as { runId: string };
+    for (;;) {
+      const message = await sse.nextEvent();
+      if (!message) throw new Error("task.attempt の前に閉じられました");
+      if (message.event === "task.attempt") break;
+    }
+    const stopped = daemon.stop();
+    const seen = await untilFinished(sse, runId);
+    expect(seen.at(-1)?.data).toMatchObject({ status: "interrupted" });
+    expect(await sse.nextEvent()).toMatchObject({ event: "end" });
+    expect(await sse.next()).toBeUndefined();
+    await stopped;
+    expect(daemon.hub.subscriberCount).toBe(0);
+  });
+
+  test("読まれない接続が残っていても、daemon は止まる", async () => {
+    const res = await fetch(`${daemon.url}/api/events`, { headers: auth });
+    expect(res.status).toBe(200);
+    // 本文を読まないまま止める。待つのは短い猶予だけ
+    const started = Date.now();
     await daemon.stop();
-    // 接続は、閉じられるか切られるかのどちらかで終わる
-    expect(await sse.next().catch(() => undefined)).toBeUndefined();
-    await vi.waitFor(() => expect(daemon.hub.subscriberCount).toBe(0));
+    expect(Date.now() - started).toBeLessThan(5000);
+    await res.body?.cancel().catch(() => {});
   });
 });

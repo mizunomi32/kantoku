@@ -25,8 +25,10 @@ export interface EventFeed {
   readonly lastSeq: number;
   /** after より後のイベント。complete が false なら、古いものが消えていて続きを送れない */
   since(after: number): { events: FeedEvent[]; complete: boolean };
-  /** 以後のイベントを受け取る。解除する関数を返す */
-  subscribe(listener: (event: FeedEvent) => unknown): () => void;
+  /** 配信元が閉じていて、もうイベントが来ないか (daemon の停止時) */
+  readonly closed: boolean;
+  /** 以後のイベントを受け取る。解除する関数を返す。onClose は、購読のあとで配信元が閉じたときに呼ばれる */
+  subscribe(listener: (event: FeedEvent) => unknown, onClose?: () => void): () => void;
 }
 
 /** POST /api/runs の本文の上限 (バイト) */

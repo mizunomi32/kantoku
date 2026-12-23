@@ -18,7 +18,8 @@ export interface Replay {
 export class EventHub {
   private readonly capacity: number;
   private readonly buffer: SeqEvent[] = [];
-  private readonly listeners = new Set<(event: SeqEvent) => unknown>();
+  private readonly listeners = new Map<(event: SeqEvent) => unknown, (() => void) | undefined>();
+  private isClosed = false;
   private seq = 0;
   /**
    * この配信元 (daemon の 1 回の起動) の印。連番は起動のたびに 1 から振り直すので、
@@ -42,7 +43,7 @@ export class EventHub {
     const seqEvent = { ...event, seq: ++this.seq };
     this.buffer.push(seqEvent);
     if (this.buffer.length > this.capacity) this.buffer.shift();
-    for (const listener of this.listeners) {
+    for (const listener of this.listeners.keys()) {
       // 1 つの購読者の失敗 (同期の例外も、返した Promise の拒否も) で、他への配信や実行を止めない
       try {
         Promise.resolve(listener(seqEvent)).catch(() => {});
@@ -63,10 +64,30 @@ export class EventHub {
     return { events, complete };
   }
 
-  /** 以後のイベントを受け取る。解除する関数を返す */
-  subscribe(listener: (event: SeqEvent) => unknown): () => void {
-    this.listeners.add(listener);
+  /**
+   * 以後のイベントを受け取る。解除する関数を返す。
+   * onClose は、配信元が閉じたとき (close) に 1 度呼ぶ。すでに閉じていれば呼ばないので、closed を見る
+   */
+  subscribe(listener: (event: SeqEvent) => unknown, onClose?: () => void): () => void {
+    this.listeners.set(listener, onClose);
     return () => this.listeners.delete(listener);
+  }
+
+  /** もうイベントが来ないことを購読者に伝える (daemon の停止時)。購読は、購読者が解除するまで残す */
+  close(): void {
+    if (this.isClosed) return;
+    this.isClosed = true;
+    for (const onClose of [...this.listeners.values()]) {
+      try {
+        onClose?.();
+      } catch {
+        // 1 つの購読者の失敗で、他への通知を止めない
+      }
+    }
+  }
+
+  get closed(): boolean {
+    return this.isClosed;
   }
 
   get subscriberCount(): number {

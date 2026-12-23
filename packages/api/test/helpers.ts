@@ -9,6 +9,7 @@ export const idle: { runs: RunControl; events: EventFeed } = {
   events: {
     epoch: "test",
     lastSeq: 0,
+    closed: false,
     since: () => ({ events: [], complete: true }),
     subscribe: () => () => {},
   },
