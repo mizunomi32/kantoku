@@ -100,14 +100,54 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 | `kantoku status --watch [runId]` | 実行が終わるまで、状態を表示し続ける                                                                                                                                                                                 |
 | `kantoku logs <taskId>`          | タスクの試行のログを表示する。`-f` で追記される分を表示し続ける                                                                                                                                                      |
 | `kantoku list`                   | 過去の実行を一覧する                                                                                                                                                                                                 |
-| `kantoku clean <runId>`          | worktree を片付ける。`--delete-branches` でブランチも消す。コミットしていない変更がある worktree と、使っているプロセスが残っている worktree は `--force` なしでは残す                                               |
+| `kantoku clean <runId>`          | worktree を片付ける。`--delete-branches` でブランチも消す。変更やプロセスが残っている worktree は `--force` なしでは残す（[残すもの](#worktree-を片付ける)）                                                         |
 | `kantoku daemon start`           | daemon をバックグラウンドで起動する。`--foreground` でその場で動かす。`--host`（IP アドレス）、`--port`、`--max-agents` を指定できる                                                                                 |
 | `kantoku daemon stop`            | daemon を止める。動いている実行は中断する                                                                                                                                                                            |
 | `kantoku daemon status`          | daemon が動いているか、接続先、実行中の実行を表示する。`--json` で JSON を出す                                                                                                                                       |
 
 CLI の中で実行しているとき（daemon が動いていないとき、または `--local`）に Ctrl-C を押すと、動いているエージェントを止めます。それまでの変更はブランチに残ります。daemon に任せた実行では、Ctrl-C は表示をやめるだけです（[実行を daemon に任せる](#実行を-daemon-に任せる)）。
 
-`kantoku clean` は、worktree の中で動いているプロセス（作業ディレクトリが worktree の中にあるか、中のファイルを開いているもの）を見つけると、その pid を表示して worktree を残します。プロセスを止めてからやり直してください（`--force` はプロセスを止めずに worktree を消します）。Linux の `/proc` で確かめるので、macOS などでは確かめられません。その場合は、動かしていたプロセスが落ちたあとに daemon が `interrupted` にした実行だけを残します。プロセスが止まっていることを確かめてから `--force` を付けてください（`--force` はコミットしていない変更も消します）。`--force` は使っているプロセスが見つかっても消しますが、その pid を警告として表示します。
+### worktree を片付ける
+
+`kantoku clean <runId>` は、その実行のために kantoku が作った worktree を消します。ブランチは残します。`--delete-branches` を付けると、worktree を片付けられたタスクのブランチも消します。
+
+次のものは残し、理由を表示して終了コード 1 で終わります。1 つを残しても、ほかの worktree の片付けは続けます。
+
+| 残すもの                                                                                                                 | `--force` を付けると |
+| ------------------------------------------------------------------------------------------------------------------------ | -------------------- |
+| 実行中として記録されている実行（使っているプロセスの pid を表示して、何も消さない）                                      | 消す                 |
+| コミットしていない変更がある worktree                                                                                    | 消す                 |
+| どのブランチにもないコミットがある worktree                                                                              | 消す                 |
+| rebase、merge、am、cherry-pick、revert、bisect の途中の worktree（退避した変更が、Git の登録の中にだけあることがある）   | 消す                 |
+| submodule を初期化した worktree。手で消したものも含む（submodule のコミットは、worktree の登録の中にだけあることがある） | 中のコミットごと消す |
+| 無視されるディレクトリ（`node_modules` を除く）の中に、別のリポジトリがある worktree                                     | 中身ごと消す         |
+| 使っているプロセスがいる worktree（作業ディレクトリが中にあるか、中のファイルを開いているもの）                          | pid を警告して消す   |
+| 止められないプロセス（`sudo` で動くものなど）が残った試行の worktree。プロセスが終われば消せる                           | 警告して消す         |
+| プロセスを確かめられない環境（macOS など）で、動かしていたプロセスが落ちたあとに閉じた実行の worktree                    | 警告して消す         |
+| `.git` がないか、壊れている worktree（変更の有無を確かめられない）                                                       | 中身ごと消す         |
+| 変更の確認に失敗した worktree（壊れた索引、開けないディレクトリなど）                                                    | 確かめずに消す       |
+| Git に登録のないディレクトリ（片付けの途中で失敗した残りなど）                                                           | 中身ごと消す         |
+| 手で消した worktree のうち、ステージした変更か、どのブランチにもないコミットが登録に残っているもの                       | 登録を消す           |
+| ロックした worktree（`git worktree lock`）                                                                               | 残す                 |
+| 中に、ほかの worktree がある worktree                                                                                    | 残す                 |
+| 同じ場所の登録が 2 つ以上ある worktree                                                                                   | 残す                 |
+| シンボリックリンク（実行のディレクトリ `.kantoku/worktrees/<runId>` も）や、別のリポジトリに置き換わっているもの         | 残す                 |
+| 記録の場所が、このリポジトリの `.kantoku/worktrees/<runId>/` の中ではないもの（移したか写したリポジトリ）                | 残す                 |
+| 記録にある実行かタスクの ID が、kantoku の付ける形ではないもの                                                           | 残す                 |
+| ほかの worktree が使っているブランチ                                                                                     | 残す                 |
+| kantoku の付けた名前（`kantoku/<runId>/<taskId>`）ではないブランチ                                                       | 残す                 |
+
+- `--force` は、プロセスを止めません。コミットしていない変更も確かめません。先にプロセスを止め、残したい変更をコミットしてください
+- 消しきれずに途中で失敗したときは、表示された原因（使っているプロセス、権限）を取り除いてから、もう一度 `--force` を付けて実行すると、残りを片付けます
+- 手で消した worktree は、上の表のものを除いて、登録だけを片付けます。ほかの worktree の登録には触れません（`git worktree prune` は行いません）
+- 次のものは見つけられず、`--force` なしでも worktree と一緒に消えます。残したいものは、先にコミットするか、外へ移してください
+  - 無視されるファイル（`.gitignore` にあるもの）と、`node_modules` の中のリポジトリ、`.git` のない形（bare）のリポジトリ
+  - `git update-index --assume-unchanged` や `--skip-worktree` を付けたファイルの変更
+  - reflog からしかたどれないコミット（`git reset` や `git commit --amend` の前のものなど）
+  - 消す直前の確認から Git が消すまでの、わずかな間に作られた、ブランチのないコミット
+- 読めない worktree の登録（作りかけのまま残ったものなど）があると、Git はどの worktree も扱えないので、2 秒ほど待ってから片付けをやめ、その登録を表示します。worktree を作っている Git が動いていなければ、`git worktree prune` で消してから、やり直してください
+- Git 2.36 より前では、パスやロックの理由に改行のある worktree が 1 つでもあると、一覧を読み分けられないので何も消しません
+- リポジトリを移したか写したあとは、前の実行の worktree を片付けられません。移す前に、元のリポジトリで片付けてください。写したリポジトリで `git worktree repair` を実行すると、元のリポジトリの worktree が写しの側につながるので、注意してください
 
 ### 実行中の様子を見る
 

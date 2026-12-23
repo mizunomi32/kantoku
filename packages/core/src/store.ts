@@ -62,6 +62,12 @@ export interface AttemptRecord {
   /** 最後に起動したプロセス (エージェントか検証) のプロセスグループの ID */
   pid?: number;
   /**
+   * シグナルを送れず、止めたことを確かめられないまま残ったプロセスの説明 (ProcessResult の unstopped)。
+   * clean は、pid のグループに誰もいなくなるまで、この試行の worktree を --force なしでは消さない。
+   * 残っていないときと、この項目を記録する前の版で動かした試行には無い
+   */
+  unstopped?: string;
+  /**
    * エージェントのログの状態。無ければ「分からない」(完全とは言えない)。
    * 書き出しを終える前の試行、途中で親が落ちた試行、この項目を記録する前の版で動かした試行には無い
    */
@@ -213,6 +219,10 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE runs ADD COLUMN submission_key TEXT;
   ALTER TABLE runs ADD COLUMN submission_digest TEXT;
   CREATE UNIQUE INDEX runs_submission_key ON runs(submission_key);
+  `,
+  // 止められずに残ったプロセス。NULL は「残っていない」か、記録する前の版の行
+  `
+  ALTER TABLE attempts ADD COLUMN unstopped TEXT;
   `,
 ];
 
@@ -521,18 +531,20 @@ export class Store {
 
   /**
    * 実行を interrupted で閉じる。終わっていないタスクは interrupted にし、終わっていない試行には終了時刻を入れる。
-   * running でない実行には何もしない。閉じたら true。
-   * recovered は、動かしていたプロセスが落ちたあとに外から閉じるとき (recoverInterrupted) に付け、recoveredAt を入れる
+   * running でない実行には何もしない。閉じたら true
    */
-  closeRun(runId: string, endedAt: string, opts: { recovered?: boolean } = {}): boolean {
+  closeRun(runId: string, endedAt: string): boolean {
     let closed = false;
     this.transaction(() => {
-      closed = this.closeRunRows(runId, endedAt, opts.recovered === true);
+      closed = this.closeRunRows(runId, endedAt, false);
     });
     return closed;
   }
 
-  /** closeRun の本体。トランザクションの中で呼ぶ */
+  /**
+   * closeRun の本体。トランザクションの中で呼ぶ。
+   * recovered は、動かしていたプロセスが落ちたあとに外から閉じるとき (recoverInterrupted) に true にし、recoveredAt を入れる
+   */
   private closeRunRows(runId: string, endedAt: string, recovered: boolean): boolean {
     const run = this.db
       .prepare(
@@ -617,6 +629,7 @@ export class Store {
       summary: "summary",
       error: "error",
       pid: "pid",
+      unstopped: "unstopped",
     };
     const sets: string[] = [];
     const params: Row = { runId, taskId, attempt };
@@ -712,6 +725,7 @@ export class Store {
               summary: str(a.summary),
               error: str(a.error),
               pid: num(a.pid),
+              unstopped: str(a.unstopped),
               agentLog: logStatus(a.agent_log_state, a.agent_log_reason),
               verifyLog: logStatus(a.verify_log_state, a.verify_log_reason),
             }),

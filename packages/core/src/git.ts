@@ -1,12 +1,22 @@
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
 export class GitError extends Error {
   override name = "GitError";
+  /** git が書いたエラーの文。message と違い、引数 (利用者の付けた名前を含む) は入らない */
+  readonly stderr: string;
+  /** 終了コード。起動できなかったときなどは undefined */
+  readonly exitCode: number | undefined;
+  constructor(message: string, detail: { stderr?: string; exitCode?: number; cause?: unknown } = {}) {
+    super(message, { cause: detail.cause });
+    this.stderr = detail.stderr ?? "";
+    this.exitCode = detail.exitCode;
+  }
 }
 
 /**
@@ -28,22 +38,28 @@ const REPO_LOCATION_ENV = [
 function gitEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of REPO_LOCATION_ENV) delete env[key];
+  // エラーや警告の文を見分けるので、翻訳させない (LC_ALL と違い、フィルターやフックの文字コードは変えない)
+  env.LANGUAGE = "C";
   return env;
 }
 
 /** git を実行して stdout を返す。シェルは通さない。リポジトリは常に cwd から決める */
 export async function git(cwd: string, args: string[]): Promise<string> {
+  return (await gitOutput(cwd, args)).stdout.trimEnd();
+}
+
+/** git を実行して、stdout と stderr をそのまま返す。成功しても stderr に警告が出ることがある */
+async function gitOutput(cwd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
   try {
-    const { stdout } = await execFileAsync("git", args, {
-      cwd,
-      env: gitEnv(),
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    return stdout.trimEnd();
+    return await execFileAsync("git", args, { cwd, env: gitEnv(), maxBuffer: 64 * 1024 * 1024 });
   } catch (e) {
-    const err = e as { stderr?: string; message: string };
+    const err = e as { stderr?: string; message: string; code?: unknown };
     const detail = (err.stderr || err.message).trim();
-    throw new GitError(`git ${args.join(" ")} が失敗しました: ${detail}`);
+    throw new GitError(`git ${args.join(" ")} が失敗しました: ${detail}`, {
+      ...(err.stderr ? { stderr: err.stderr } : {}),
+      ...(typeof err.code === "number" ? { exitCode: err.code } : {}),
+      cause: e,
+    });
   }
 }
 
@@ -72,45 +88,149 @@ export async function ensureExcluded(repo: string, entry: string): Promise<void>
   await appendFile(excludeFile, `${prefix}${entry}\n`);
 }
 
-export async function addWorktree(repo: string, dir: string, branch: string, commit: string): Promise<void> {
-  await mkdir(path.dirname(dir), { recursive: true });
-  await git(repo, ["worktree", "add", "-b", branch, "--", dir, commit]);
+/** 作りかけの登録を読んだときに、やり直せる残りの回数。いくつもの操作で分け合える */
+export interface RetryBudget {
+  left: number;
+}
+
+/** 作りかけの登録を読んだときに、やり直す回数と間隔 (ミリ秒) */
+const HALF_MADE_RETRIES = 40;
+const HALF_MADE_INTERVAL_MS = 50;
+export const retryBudget = (): RetryBudget => ({ left: HALF_MADE_RETRIES });
+
+/** やり直しても読めない worktree の登録があった。作りかけのまま残ったか、壊れている */
+export class HalfMadeRegistrationError extends GitError {
+  override name = "HalfMadeRegistrationError";
+  /** 読めなかった登録 (git の書いたパス。cwd からの相対パスのこともある) */
+  readonly registration: string;
+  constructor(e: GitError, registration: string) {
+    super(e.message, {
+      stderr: e.stderr,
+      ...(e.exitCode !== undefined ? { exitCode: e.exitCode } : {}),
+      cause: e,
+    });
+    this.registration = registration;
+  }
 }
 
 /**
- * worktree にコミットしていない変更があるか。
- * status.showUntrackedFiles=no や submodule を隠す設定があっても、追跡していない新しいファイルや
- * submodule の中の変更を見落とさない
+ * 作りかけか、消しかけの登録を読んだ失敗なら、その登録のパス。
+ * git の書いた文だけを見る。引数や、「… already exists」のように worktree の場所 (.kantoku/worktrees/<実行>/<タスク>) が
+ * 出てくるほかの文と取り違えると、やり直しても直らない本当の原因を隠してしまう
  */
-export async function hasUncommittedChanges(worktree: string): Promise<boolean> {
-  const status = await git(worktree, [
+function halfMadeRegistration(e: unknown): string | undefined {
+  if (!(e instanceof GitError)) return undefined;
+  return (
+    /^fatal: failed to read (.*worktrees\/[^/\n]+)\/commondir(?::|$)/m.exec(e.stderr)?.[1] ??
+    /^fatal: Invalid path '(.*(?<!\/\.kantoku)\/worktrees\/[^/'\n]+)(?:(?:\/\.\.)+|\/[A-Za-z]+)?'/m.exec(
+      e.stderr,
+    )?.[1]
+  );
+}
+
+/**
+ * リポジトリのすべての worktree の登録 (.git/worktrees/<名前>) を読む git の操作を行う。
+ * Git はこのためのロックを取らないので、同時に作っている (消している) worktree の登録を途中で読むと、
+ * 「failed to read .git/worktrees/<名前>/commondir」などで失敗する。相手はすぐに終えるので、この失敗だけは
+ * 少し待ってやり直す。この失敗は、Git が何かを変える前に起きる。budget を使い切ったら HalfMadeRegistrationError
+ */
+export async function readingWorktrees<T>(
+  operation: () => Promise<T>,
+  budget: RetryBudget = retryBudget(),
+): Promise<T> {
+  for (;;) {
+    try {
+      return await operation();
+    } catch (e) {
+      const registration = halfMadeRegistration(e);
+      if (registration === undefined) throw e;
+      if (budget.left <= 0) throw new HalfMadeRegistrationError(e as GitError, registration);
+    }
+    budget.left--;
+    await setTimeout(HALF_MADE_INTERVAL_MS);
+  }
+}
+
+/** ブランチがあるか。git branch --list と違い、worktree の登録は読まない */
+export async function branchExists(repo: string, branch: string): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
+  return (await git(repo, ["for-each-ref", "--format=%(refname)", ref])).split("\n").includes(ref);
+}
+
+/**
+ * 新しいブランチの worktree を作る。
+ * いくつものタスクが同時に呼ぶ。1 つずつ作るようにはしない (時間のかかるチェックアウトや post-checkout フックが
+ * ほかのタスクまで待たせるうえ、別のプロセスとの重なりは防げないため)
+ */
+export async function addWorktree(repo: string, dir: string, branch: string, commit: string): Promise<void> {
+  await mkdir(path.dirname(dir), { recursive: true });
+  const existed = await branchExists(repo, branch);
+  await readingWorktrees(async () => {
+    // 作りかけの登録での失敗は、Git が worktree を作り始める前に起きる。ブランチだけは、先に作っていることがある
+    const made = !existed && (await branchExists(repo, branch));
+    await git(repo, ["worktree", "add", ...(made ? ["--", dir, branch] : ["-b", branch, "--", dir, commit])]);
+  });
+}
+
+export interface WorktreeStatus {
+  /** コミットしていない変更があるか */
+  dirty: boolean;
+  /** 無視されているディレクトリ (worktree からの相対パス)。中はまとめて 1 つにし、dirty なら調べない */
+  ignoredDirs: string[];
+}
+
+/**
+ * worktree のコミットしていない変更と、無視されているディレクトリを調べる。
+ * status.showUntrackedFiles=no や submodule を隠す設定があっても、追跡していない新しいファイルや
+ * submodule の中の変更を見落とさない。開けないディレクトリがあると、git status は警告だけを出して成功するので、
+ * 確かめられなかったものとして例外を投げる (ほかの警告は、見落としにはつながらないので気にしない)
+ */
+export async function worktreeStatus(worktree: string): Promise<WorktreeStatus> {
+  const { stdout, stderr } = await gitOutput(worktree, [
     "status",
     "--porcelain",
+    "-z",
     "--untracked-files=normal",
     "--ignore-submodules=none",
+    "--ignored=traditional",
   ]);
-  return status !== "";
+  const unopened = /^warning: could not open directory .*$/m.exec(stderr)?.[0];
+  if (unopened) throw new GitError(`開けないディレクトリがあります: ${unopened}`, { stderr });
+  const ignoredDirs: string[] = [];
+  for (const line of stdout.split("\0")) {
+    if (line === "") continue;
+    if (!line.startsWith("!! ")) return { dirty: true, ignoredDirs: [] };
+    if (line.endsWith("/")) ignoredDirs.push(line.slice(3, -1));
+  }
+  return { dirty: false, ignoredDirs };
 }
+
+export const hasUncommittedChanges = async (worktree: string): Promise<boolean> =>
+  (await worktreeStatus(worktree)).dirty;
 
 /**
  * worktree を削除する。force でなければ、削除する時点でも Git に変更がないことを確かめさせ、
- * 変更があれば削除せずに失敗する (事前の確認のあとに書き込まれた変更も失わないように)
+ * 変更があれば削除せずに失敗する (事前の確認のあとに書き込まれた変更も失わないように)。
+ * ほかの登録を読めずにやり直すのは、Git が何も消していないときだけ。check は、やり直すときも含めて、
+ * 消す直前に毎回呼ぶ。例外を投げたら消さない
  */
 export async function removeWorktree(
   repo: string,
   dir: string,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; budget?: RetryBudget; check?: () => Promise<unknown> } = {},
 ): Promise<void> {
-  if (opts.force) {
-    await git(repo, ["worktree", "remove", "--force", "--", dir]);
-    return;
-  }
   // 削除する Git の確認も、status.showUntrackedFiles=no などの設定で追跡していないファイルを見落とさないようにする
-  await git(repo, ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", dir]);
+  const args = opts.force
+    ? ["worktree", "remove", "--force", "--", dir]
+    : ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", dir];
+  await readingWorktrees(async () => {
+    await opts.check?.();
+    await git(repo, args);
+  }, opts.budget);
 }
 
-export async function deleteBranch(repo: string, branch: string): Promise<void> {
-  await git(repo, ["branch", "-D", "--", branch]);
+export async function deleteBranch(repo: string, branch: string, budget?: RetryBudget): Promise<void> {
+  await readingWorktrees(() => git(repo, ["branch", "-D", "--", branch]), budget);
 }
 
 /** kantoku がコミットするときの作者 */
