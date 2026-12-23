@@ -1,6 +1,13 @@
 import type { RunRecord } from "@kantoku/core";
 import { describe, expect, test } from "vitest";
-import { displayWidth, formatEvent, formatRun, formatTable } from "../src/format.ts";
+import {
+  displayWidth,
+  formatDuration,
+  formatEvent,
+  formatRun,
+  formatTable,
+  taskElapsedMs,
+} from "../src/format.ts";
 
 describe("formatTable", () => {
   test("全角文字を幅 2 として桁をそろえる", () => {
@@ -54,10 +61,11 @@ describe("formatRun", () => {
   test("タスクの一覧・合計費用・エラー・マージの手順を表示する", () => {
     const text = formatRun(run);
     expect(text).toContain("実行 20261220-100000-abcd（完了）  ベース: main @ 01234567");
+    expect(text).toMatch(/タスク\s+エージェント\s+状態\s+試行\s+経過\s+変更\s+費用\s+ブランチ/);
     expect(text).toMatch(
-      /ok\s+claude\s+成功\s+2\s+2 files \+10 -1\s+\$0\.75\s+kantoku\/20261220-100000-abcd\/ok/,
+      /ok\s+claude\s+成功\s+2\s+-\s+2 files \+10 -1\s+\$0\.75\s+kantoku\/20261220-100000-abcd\/ok/,
     );
-    expect(text).toMatch(/bad\s+codex\s+エラー\s+1\s+-\s+-/);
+    expect(text).toMatch(/bad\s+codex\s+エラー\s+1\s+-\s+-\s+-/);
     expect(text).toContain("合計費用: $0.75");
     expect(text).toContain("  bad: エージェントを起動できません");
     expect(text).toContain("git merge --no-ff kantoku/20261220-100000-abcd/ok");
@@ -68,6 +76,63 @@ describe("formatRun", () => {
     const text = formatRun({ ...run, tasks: [run.tasks[1] as RunRecord["tasks"][number]] });
     expect(text).not.toContain("git merge");
     expect(text).not.toContain("合計費用");
+  });
+});
+
+describe("経過時間", () => {
+  const task = (
+    status: RunRecord["tasks"][number]["status"],
+    attempts: RunRecord["tasks"][number]["attempts"],
+  ) => ({
+    ...(run.tasks[0] as RunRecord["tasks"][number]),
+    status,
+    attempts,
+  });
+  const at = (s: number) => new Date(Date.parse("2026-12-20T10:00:00.000Z") + s * 1000).toISOString();
+
+  test("formatDuration は秒・分・時間で表す", () => {
+    expect(formatDuration(0)).toBe("0秒");
+    expect(formatDuration(59_999)).toBe("59秒");
+    expect(formatDuration(60_000)).toBe("1分00秒");
+    expect(formatDuration(185_000)).toBe("3分05秒");
+    expect(formatDuration(3_720_000)).toBe("1時間02分");
+    expect(formatDuration(-5)).toBe("0秒");
+  });
+
+  test("最初の試行の開始から、最後の試行の終わりまでを数える。終わっていなければ、いままで", () => {
+    const now = Date.parse(at(100));
+    const done = task("passed", [
+      { attempt: 1, startedAt: at(0), endedAt: at(10) },
+      { attempt: 2, startedAt: at(12), endedAt: at(30) },
+    ]);
+    expect(taskElapsedMs(done, now)).toBe(30_000);
+    const running = task("running", [
+      { attempt: 1, startedAt: at(0), endedAt: at(10) },
+      { attempt: 2, startedAt: at(12) },
+    ]);
+    expect(taskElapsedMs(running, now)).toBe(100_000);
+    expect(taskElapsedMs(running)).toBeUndefined();
+    // 始まっていないタスク、終わったのに試行が閉じていないタスク、読めない時刻は、数えない
+    expect(taskElapsedMs(task("pending", []), now)).toBeUndefined();
+    expect(taskElapsedMs(task("interrupted", [{ attempt: 1, startedAt: at(0) }]), now)).toBeUndefined();
+    expect(taskElapsedMs(task("running", [{ attempt: 1, startedAt: "x" }]), now)).toBeUndefined();
+  });
+
+  test("formatRun は経過時間の列を出す。freezeRunning なら、終わっていないタスクの分は出さない", () => {
+    const record: RunRecord = {
+      ...run,
+      status: "running",
+      tasks: [
+        task("passed", [{ attempt: 1, startedAt: at(0), endedAt: at(42), costUsd: 0.5 }]),
+        { ...task("running", [{ attempt: 1, startedAt: at(0) }]), id: "slow" },
+      ],
+    };
+    const live = formatRun(record, { now: Date.parse(at(65)) });
+    expect(live).toMatch(/ok\s+claude\s+成功\s+1\s+42秒\s+2 files/);
+    expect(live).toMatch(/slow\s+claude\s+実行中\s+1\s+1分05秒\s+2 files/);
+    const frozen = formatRun(record, { freezeRunning: true });
+    expect(frozen).toMatch(/ok\s+claude\s+成功\s+1\s+42秒\s+2 files/);
+    expect(frozen).toMatch(/slow\s+claude\s+実行中\s+1\s+-\s+2 files/);
   });
 });
 

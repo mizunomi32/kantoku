@@ -1,4 +1,11 @@
-import type { OrchestratorEvent, RunRecord, RunSummary, TaskRecord, TaskStatus } from "@kantoku/core";
+import {
+  FINISHED_TASK_STATUSES,
+  type OrchestratorEvent,
+  type RunRecord,
+  type RunSummary,
+  type TaskRecord,
+  type TaskStatus,
+} from "@kantoku/core";
 
 export const STATUS_LABEL: Record<TaskStatus, string> = {
   pending: "待機中",
@@ -62,16 +69,57 @@ function formatDiff(t: TaskRecord): string {
   return `${t.diff.files} files +${t.diff.insertions} -${t.diff.deletions}`;
 }
 
+/** 経過時間を「45秒」「3分05秒」「1時間02分」の形にする */
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const p = (n: number) => String(n).padStart(2, "0");
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}時間${p(m)}分`;
+  if (m > 0) return `${m}分${p(s)}秒`;
+  return `${s}秒`;
+}
+
+/**
+ * タスクにかかった時間 (ミリ秒)。最初の試行の開始から、最後の試行の終わりまで (試行の間の時間も含む)。
+ * まだ終わっていないタスクは now まで。now がなければ、終わっていないタスクは undefined
+ */
+export function taskElapsedMs(t: TaskRecord, now?: number): number | undefined {
+  const first = t.attempts[0];
+  const last = t.attempts.at(-1);
+  if (!first || !last) return undefined;
+  const start = Date.parse(first.startedAt);
+  const end =
+    last.endedAt !== undefined
+      ? Date.parse(last.endedAt)
+      : FINISHED_TASK_STATUSES.includes(t.status)
+        ? Number.NaN
+        : (now ?? Number.NaN);
+  const ms = end - start;
+  return Number.isFinite(ms) ? Math.max(0, ms) : undefined;
+}
+
+export interface FormatRunOptions {
+  /** 終わっていないタスクの経過時間を測る時刻 (ミリ秒)。既定はいま */
+  now?: number;
+  /** 終わっていないタスクの経過時間を出さない (時間が進むだけで行が変わらないようにする) */
+  freezeRunning?: boolean;
+}
+
 /** 実行結果のまとめ */
-export function formatRun(run: RunRecord): string {
-  const rows = [["タスク", "エージェント", "状態", "試行", "変更", "費用", "ブランチ"]];
+export function formatRun(run: RunRecord, opts: FormatRunOptions = {}): string {
+  const now = opts.freezeRunning ? undefined : (opts.now ?? Date.now());
+  const rows = [["タスク", "エージェント", "状態", "試行", "経過", "変更", "費用", "ブランチ"]];
   for (const t of run.tasks) {
     const cost = taskCost(t);
+    const elapsed = taskElapsedMs(t, now);
     rows.push([
       t.id,
       t.agent,
       STATUS_LABEL[t.status],
       String(t.attempts.length),
+      elapsed === undefined ? "-" : formatDuration(elapsed),
       formatDiff(t),
       cost > 0 ? `$${cost.toFixed(2)}` : "-",
       t.branch,
