@@ -572,6 +572,40 @@ describe("Store", () => {
     }
   });
 
+  describe("getRun の COMMIT が失敗するとき", () => {
+    const failCommit = (store: Store) => {
+      const exec = store.db.exec.bind(store.db);
+      return vi.spyOn(store.db, "exec").mockImplementation((sql) => {
+        if (sql === "COMMIT") throw new Error("COMMIT の失敗");
+        exec(sql);
+      });
+    };
+
+    test("読み取りも失敗していれば、読み取りのエラーを投げる", () => {
+      class BrokenRead extends Store {
+        protected override afterRunRowRead(): void {
+          throw new Error("読み取りの失敗");
+        }
+      }
+      const store = new BrokenRead(":memory:");
+      stores.push(store);
+      seed(store, "run");
+      failCommit(store);
+      expect(() => store.getRun("run")).toThrow("読み取りの失敗");
+      expect(store.db.isTransaction).toBe(false);
+    });
+
+    test("COMMIT のエラーを投げ、トランザクションを残さない (次の操作ができる)", () => {
+      const store = open();
+      seed(store, "run");
+      const spy = failCommit(store);
+      expect(() => store.getRun("run")).toThrow("COMMIT の失敗");
+      expect(store.db.isTransaction).toBe(false);
+      spy.mockRestore();
+      expect(store.getRun("run")?.id).toBe("run");
+    });
+  });
+
   test("新しい DB で別のプロセスが書き込みのロックを持っていても、外れるまで待って開く", async () => {
     const dir = await tempDir("store");
     const file = path.join(dir, "kantoku.db");

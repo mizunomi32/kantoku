@@ -377,11 +377,13 @@ export class Store {
     });
   }
 
-  private transaction(fn: () => void): void {
-    this.db.exec("BEGIN IMMEDIATE");
+  /** fn を 1 つのトランザクションで行う。fn か COMMIT が失敗したら取り消し、最初に起きたエラーを投げる */
+  private transaction<T>(fn: () => T, begin: "BEGIN" | "BEGIN IMMEDIATE" = "BEGIN IMMEDIATE"): T {
+    this.db.exec(begin);
     try {
-      fn();
+      const result = fn();
       this.db.exec("COMMIT");
+      return result;
     } catch (e) {
       // ディスクの不足 (SQLITE_FULL) などでは、SQLite が先に自分でロールバックしている。
       // そこで ROLLBACK すると失敗し、元のエラーが隠れてしまう
@@ -669,13 +671,8 @@ export class Store {
    * 別のプロセスが途中で書き込んでも、ある時点の記録として食い違わない
    */
   getRun(runId: string): RunRecord | undefined {
-    this.db.exec("BEGIN");
-    try {
-      return this.readRun(runId);
-    } finally {
-      // 読み取りの失敗で SQLite がトランザクションを終わらせていたら、COMMIT のエラーで元のエラーを隠さない
-      if (this.db.isTransaction) this.db.exec("COMMIT");
-    }
+    // finally で COMMIT すると、COMMIT も失敗したときに、元の読み取りのエラーが隠れる
+    return this.transaction(() => this.readRun(runId), "BEGIN");
   }
 
   /** getRun が runs の行を読んだ直後に呼ばれる。テストで、読み取りの途中に別の書き込みを差し込むために使う */
