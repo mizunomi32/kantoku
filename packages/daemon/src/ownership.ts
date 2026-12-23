@@ -7,7 +7,6 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   type Stats,
   statSync,
 } from "node:fs";
@@ -15,19 +14,26 @@ import { lstat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
-import { kantokuDir, processAlive } from "@kantoku/core";
+import {
+  impossiblePid,
+  isZombieStat,
+  kantokuDir,
+  ownIdentity,
+  processAlive,
+  readProcStat,
+  sight,
+} from "@kantoku/core";
 import {
   DaemonAlreadyRunningError,
   DaemonFileRemoveError,
   type DaemonInfo,
   daemonFilePath,
-  ownIdentity,
-  type ProcessIdentity,
-  parseStartTime,
   readDaemonFile,
   removeDaemonFile,
   sameInstance,
 } from "./daemon-file.ts";
+
+export { impossiblePid, isZombieStat, type Sight, sight } from "@kantoku/core";
 
 /**
  * daemon.json の所有権。リポジトリの daemon は、起動の始めから、daemon.json を消し終えるまで、.kantoku/daemon.lock をロックし続ける。
@@ -54,6 +60,8 @@ import {
  * ファイルは消さない (消すと、開いているものと新しく作ったものとで、別々のロックになる)
  */
 export interface DaemonLock {
+  /** ロックしているファイルの ID (デバイスと inode の番号)。実行の記録に入れる (core の sightExecutor)。分からなければ undefined */
+  readonly id: string | undefined;
   /** daemon がいることを、daemonLockHeld で見えるようにする。所有権には影響しない */
   announce(): void;
   release(): void;
@@ -202,13 +210,25 @@ function matchDirectory(fd: number, dir: Stats): void {
   }
 }
 
+/** ファイルの ID (デバイスと inode の番号)。ファイルは開かない (開いて閉じると、ロックが外れる)。分からなければ undefined */
+function fileId(file: string): string | undefined {
+  try {
+    const st = statSync(file, { bigint: true });
+    return `${st.dev}:${st.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
 /** ロックを取る。ほかのプロセス (またはこのプロセスのほかの daemon) が持っていれば、待たずに undefined */
 export function tryDaemonLock(repo: string): DaemonLock | undefined {
   const file = daemonLockPath(repo);
   let db: DatabaseSync | undefined;
+  let before: string | undefined;
   try {
     mkdirSync(path.dirname(file), { recursive: true });
     createLockFile(file);
+    before = fileId(file);
     db = new DatabaseSync(file, { timeout: 0 });
     // ジャーナルのファイルを作らせない (落ちたときに残ると、次に開いたものが復旧しようとする)
     db.exec("PRAGMA journal_mode = MEMORY");
@@ -222,7 +242,11 @@ export function tryDaemonLock(repo: string): DaemonLock | undefined {
   }
   const locked = db;
   held.add(locked);
+  // 開く前と、ロックしたあとで同じなら、ロックしているのはそのファイル。間に差し替えられていたら、別のファイルの ID を
+  // 記録しないように、分からないことにする (間違った ID は、動いている daemon をいないものと誤らせる)
+  const id = before !== undefined && fileId(file) === before ? before : undefined;
   return {
+    id,
     announce() {
       // locking_mode = EXCLUSIVE なので、ROLLBACK しても RESERVED は残る。
       // 読んでいる途中のものがいて EXCLUSIVE が取れなくても、PENDING が残り、そのあとに読むものは断られる
@@ -254,100 +278,6 @@ export function daemonLockHeld(repo: string): boolean | undefined {
     return isBusy(e) ? true : undefined;
   } finally {
     db?.close();
-  }
-}
-
-/**
- * daemon.json を書いたプロセスが、読む側 (self) からどう見えるか。pid の数字だけでは分からないので、daemon が書き残したもの
- * (マシンの起動 ID、pid・ネットワーク・時刻の名前空間、開始時刻) を、読む側のものと比べる。
- * 「プロセスが見えるか」(process) と「接続してよいか」(connect) は別々に決める。判断はすべてここで決める。
- *
- * process: それぞれの値は「同じ」「違う」「分からない (どちらかにない)」のどれか。上から順に当てはめ、最初に合った行で決まる:
- *
- * | 条件                                                         | 見え方    | シグナル | 「いない」と分かったとき |
- * | ------------------------------------------------------------ | --------- | -------- | ------------------------ |
- * | 起動 ID が違い、pid の名前空間が同じ                         | "gone"    | 送らない | (確かめずに片付ける)     |
- * | 起動 ID が違う (pid の名前空間は違う、または分からない)      | "hidden"  | 送らない | 残す                     |
- * | pid の名前空間が違う (daemon.json にあり、読む側と違う)      | "hidden"  | 送らない | 残す                     |
- * | ネットワークの名前空間が違い、here でないか、開始時刻がない  | "hidden"  | 送らない | 残す                     |
- * | daemon.json に開始時刻がない                                 | "unknown" | pid で送る | 片付ける (PID 1 は残す) |
- * | /proc が読む側の名前空間のものではない                       | "hidden"  | 送らない | 残す                     |
- * | 時刻の名前空間が違う                                         | "hidden"  | 送らない | 残す                     |
- * | /proc の開始時刻が同じ                                       | "same"    | 送る (PID 1 は送らない) | 片付ける (PID 1 は残す) |
- * | /proc の開始時刻が違う、またはプロセスがない                 | "other"   | 送らない | 片付ける                 |
- *
- * - "gone": その名前空間は、いまは読む側のもの。そこで動いていた daemon が別の起動 ID を見ていたのなら、再起動の前のもの。
- *   起動 ID だけでは決めない (コンテナごとに別の起動 ID を見せる環境がある。pid の名前空間も違えば、別のコンテナで動いているかもしれない)。
- *   ホストの最初の pid の名前空間の番号は、再起動しても変わらない
- * - "hidden": そのプロセスは、ここからは見えない、または開始時刻を比べられない。同じ番号の pid は別のプロセスかもしれないので、
- *   確認 (シグナル 0) も含めてシグナルを送らない。つながらなくても、止まっているとは言えない
- * - "same": その daemon のプロセス
- * - "other": その daemon のプロセスは、ここにはもうない。その pid にはシグナルを送らない
- * - "unknown": 比べるものがない (前の版や、/proc のない環境が書いたもの)。pid の有無と応答で判断する
- *
- * connect: ネットワークの名前空間が違えば false。読む側から見える同じアドレスとポートは、daemon のものではない (ほかの利用者が
- * 待ち受けているかもしれない) ので、トークンを送らない。応答で確かめられないので、process は値がそろっているときだけ "same" / "other" になる。
- * "gone" も、確かめる相手がもういないので false
- *
- * here: 起動 ID と pid の名前空間が、どちらも両方にあって同じ。同じマシンの、同じ pid の名前空間で動いた daemon と言える。
- * 「違うとは言えない」(どちらかにない) より強い。応答で確かめずに "same" / "other" を信じてよいのは、これが true のときだけ
- */
-export interface Sight {
-  process: "gone" | "hidden" | "same" | "other" | "unknown";
-  connect: boolean;
-  here: boolean;
-}
-
-export function sight(
-  info: DaemonInfo,
-  self: ProcessIdentity,
-  procStat: (pid: number) => string | undefined,
-): Sight {
-  /** 両方にあって、違う */
-  const differs = (theirs: string | undefined, ours: string | undefined) =>
-    theirs !== undefined && ours !== undefined && theirs !== ours;
-  const bootDiffers = differs(info.bootId, self.bootId);
-  const netDiffers = differs(info.netNs, self.netNs);
-  const samePidNs = info.pidNs !== undefined && info.pidNs === self.pidNs;
-  const here = samePidNs && info.bootId !== undefined && info.bootId === self.bootId;
-  const seen = (process: Sight["process"]): Sight => ({
-    process,
-    connect: process !== "gone" && !netDiffers,
-    here,
-  });
-  if (bootDiffers) return seen(samePidNs ? "gone" : "hidden");
-  if (info.pidNs !== undefined && !samePidNs) return seen("hidden");
-  if (netDiffers && !(here && info.startTime !== undefined)) return seen("hidden");
-  if (info.startTime === undefined) return seen("unknown");
-  if (!self.procTrusted) return seen("hidden");
-  if (differs(info.timeNs, self.timeNs)) return seen("hidden");
-  const stat = procStat(info.pid);
-  return seen(stat !== undefined && parseStartTime(stat) === info.startTime ? "same" : "other");
-}
-
-/** /proc/<pid>/stat の中身が、終わったが親がまだ回収していないプロセス (ゾンビ) のものか */
-export const isZombieStat = (stat: string | undefined): boolean =>
-  // 2 つ目の欄 (コマンド名) は括弧で囲まれ、空白や括弧を含み得る。状態はその次の欄
-  stat?.slice(stat.lastIndexOf(")") + 2).startsWith("Z") ?? false;
-
-/** Linux の pid の上限 (PID_MAX_LIMIT)。これより大きい pid のプロセスはない */
-const PID_MAX = 4_194_304;
-
-/**
- * daemon のプロセスの ID としてあり得ない値。0 と負の数は、シグナルの宛先としてはプロセスグループや全プロセスを指す。
- * 1 はあり得る (コンテナの最初のプロセスとして動かした daemon) ので、ここには含めず、別に扱う
- */
-export function impossiblePid(pid: number): boolean {
-  return !Number.isSafeInteger(pid) || pid <= 0 || pid > PID_MAX;
-}
-
-/** /proc/<pid>/stat の中身。/proc がこのプロセスの pid の名前空間のものでなければ、読まない */
-function readProcStat(self: ProcessIdentity, pid: number): string | undefined {
-  if (!self.procTrusted) return undefined;
-  try {
-    return readFileSync(`/proc/${pid}/stat`, "utf8");
-  } catch {
-    return undefined;
   }
 }
 

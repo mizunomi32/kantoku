@@ -1,4 +1,4 @@
-import { processAlive, type RunRecord, type RunSummary, type Store } from "@kantoku/core";
+import { type RunRecord, type RunSummary, type Store, sightExecutor } from "@kantoku/core";
 import {
   type DaemonClient,
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -22,10 +22,11 @@ export const DEFAULT_TICK_MS = 1000;
 
 /**
  * 記録は実行中のままなのに、動かしていたプロセスがもういない実行か。
- * 待っても終わらないので、見続けるのをやめる。プロセスの有無を確かめるだけで、シグナルは送らない
+ * 待っても終わらないので、見続けるのをやめる。プロセスの有無を確かめるだけで、シグナルは送らない。
+ * 別のコンテナのものなど、もういないとは言い切れない実行は含めない (sightExecutor)
  */
 export function runAbandoned(run: RunRecord): boolean {
-  return run.status === "running" && run.pid !== undefined && !processAlive(run.pid);
+  return run.status === "running" && sightExecutor(run).state === "dead";
 }
 
 export function abandonedMessage(run: RunRecord): string {

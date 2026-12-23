@@ -917,3 +917,91 @@ describe("Store", () => {
     expect(store.file).toBe(path.join(dir, ".kantoku", "kantoku.db"));
   });
 });
+
+describe("動かしているプロセスの記録", () => {
+  const endedAt = "2026-12-20T12:00:00.000Z";
+  const startedAt = "2026-12-20T10:00:00.000Z";
+  const self = { startTime: "900", pidNs: "pid:[1]", bootId: "boot", timeNs: "time:[1]", procTrusted: true };
+  const executor = { startTime: "100", pidNs: "pid:[1]", bootId: "boot", timeNs: "time:[1]" };
+  const statOf = (pid: number, startTime: string) =>
+    `${pid} (node) S ${Array(18).fill("0").join(" ")} ${startTime} 0`;
+
+  function seedWith(store: Store, id: string, pid: number, mark: object = executor, group?: number) {
+    seed(store, id, startedAt, pid);
+    const run = store.getRun(id);
+    if (!run) throw new Error("no run");
+    store.db.prepare("DELETE FROM runs WHERE id = ?").run(id);
+    store.createRun({ ...run, executor: mark });
+    if (group !== undefined) {
+      store.startAttempt(id, "a-task", 1, startedAt);
+      store.db.prepare("UPDATE attempts SET pid = ? WHERE run_id = ?").run(group, id);
+    }
+  }
+  const recover = (store: Store, view: object = {}) =>
+    store.recoverInterrupted(
+      endedAt,
+      () => true,
+      () => true,
+      // どの pid にも、開始時刻 900 のプロセスがいる
+      { self, procStat: (pid: number) => statOf(pid, "900"), ...view },
+    );
+
+  test("登録した値を、そのまま返す", () => {
+    const store = open();
+    seedWith(store, "run-1", 1, { ...executor, daemonLock: "8:42" });
+    expect(store.getRun("run-1")?.executor).toEqual({ ...executor, daemonLock: "8:42" });
+  });
+
+  test("同じ pid (再起動したコンテナの PID 1) と使い回された pid の、前の代の実行を片付ける", () => {
+    const store = open();
+    seedWith(store, "first", 1, executor, 30);
+    seedWith(store, "reused", 50);
+    // 親は終わっていても、同じ名前空間にエージェントのグループが残っている
+    seedWith(store, "child", 50, executor, 60);
+    seedWith(store, "mine", 70, { ...executor, startTime: "900" });
+    expect(recover(store).sort()).toEqual(["first", "reused"]);
+    expect(store.getRun("reused")).toMatchObject({ status: "interrupted", recoveredAt: endedAt });
+    // コンテナごと終わっているので、残ったプロセスを疑う印は入れない
+    expect(store.getRun("first")).toMatchObject({ status: "interrupted", endedAt });
+    expect(store.getRun("first")?.recoveredAt).toBeUndefined();
+  });
+
+  test("別のコンテナで動いているかもしれない実行は、pid がここになくても片付けない", () => {
+    const store = open();
+    const elsewhere = { ...executor, pidNs: "pid:[2]" };
+    seedWith(store, "other", 50, elsewhere);
+    seedWith(store, "other-1", 1, { ...elsewhere, daemonLock: "8:42" });
+    const none = { procStat: () => undefined, isAlive: () => false };
+    expect(recover(store, none)).toEqual([]);
+    expect(recover(store, { ...none, heldLock: "8:43" })).toEqual([]);
+    // その daemon が持っていたロックを取れたなら、その daemon のコンテナは終わっている
+    expect(recover(store, { ...none, heldLock: "8:42" })).toEqual(["other-1"]);
+  });
+
+  test("調べてから閉じるまでに登録し直された実行は、同じ ID でも片付けない", () => {
+    const store = open();
+    seed(store, "run-1", startedAt, 50);
+    const isAlive = () => {
+      store.db.prepare("DELETE FROM runs WHERE id = 'run-1'").run();
+      seed(store, "run-1", "2026-12-20T11:00:00.000Z", 51);
+      return false;
+    };
+    expect(store.recoverInterrupted(endedAt, isAlive, () => false)).toEqual([]);
+    expect(store.getRun("run-1")).toMatchObject({ status: "running", pid: 51 });
+  });
+
+  test("前の版の DB を開くと、値のない実行はそのまま残り、pid の有無だけで片付ける", async () => {
+    const file = path.join(await tempDir("db"), "kantoku.db");
+    const raw = new DatabaseSync(file);
+    for (const sql of MIGRATIONS.slice(0, 7)) raw.exec(sql);
+    raw.exec("PRAGMA user_version = 7");
+    raw.exec(`INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at, pid)
+              VALUES ('old', '/repo', 'main', 'abc', 'k.yaml', 1, 'running', '${startedAt}', 50)`);
+    raw.close();
+    const store = open(file);
+    expect(store.getRun("old")).toMatchObject({ pid: 50 });
+    expect(store.getRun("old")?.executor).toBeUndefined();
+    expect(recover(store)).toEqual([]);
+    expect(recover(store, { isAlive: () => false })).toEqual(["old"]);
+  });
+});

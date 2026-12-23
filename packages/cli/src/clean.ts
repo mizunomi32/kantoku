@@ -5,6 +5,7 @@ import {
   branchExists,
   branchName,
   deleteBranch,
+  type ExecutorSight,
   GitError,
   groupState,
   HalfMadeRegistrationError,
@@ -14,7 +15,6 @@ import {
   lostWithRegistration,
   nestedRepository,
   pathPresent,
-  processAlive,
   processesUsingDirs,
   processGroupAlive,
   type RunRecord,
@@ -22,6 +22,7 @@ import {
   refreshRegistrations,
   removeWorktree,
   retryBudget,
+  sightExecutor,
   type TaskRecord,
   type WorktreeState,
   worktreeStatus,
@@ -182,10 +183,13 @@ const SETTLE_INTERVAL_MS = 50;
 /**
  * 止められずに残ったプロセスがまだいるかもしれなければ、そのときの記録。
  * 別の利用者のプロセスは cwd を読めず、processesUsingDirs では見つからない。
- * 残ったのは記録した pid のグループのメンバーなので、グループに誰もいないか、回収を待つゾンビだけなら、もう動いていない
+ * 残ったのは記録した pid のグループのメンバーなので、グループに誰もいないか、回収を待つゾンビだけなら、もう動いていない。
+ * 実行を動かしていたのが別の名前空間 (コンテナなど) なら、同じ番号でも別のグループなので、確かめられない。その名前空間ごとなくなっていれば、残っていない
  */
-function survivor(t: TaskRecord): string | undefined {
-  const gone = (pgid: number) => !processGroupAlive(pgid) || groupState(pgid) === "zombies";
+function survivor(t: TaskRecord, seen: ExecutorSight): string | undefined {
+  if (seen.namespaceGone) return undefined;
+  const gone = (pgid: number) =>
+    seen.why !== "hidden" && (!processGroupAlive(pgid) || groupState(pgid) === "zombies");
   return t.attempts.find(
     (a) => a.unstopped !== undefined && !(a.pid !== undefined && a.pid > 1 && gone(a.pid)),
   )?.unstopped;
@@ -240,6 +244,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   /** 登録を読み直して、いまの様子を調べる。最初の一覧は、消す直前の判断には使わない */
   const inspectNow = (t: TaskRecord) => inspect(t, () => refreshRegistrations(registrations));
 
+  const seen = sightExecutor(record);
   // 既存のブランチや worktree と衝突して作れなかったタスクは、他人のものなので、調べも消しもしない
   const states = new Map<TaskRecord, WorktreeState>();
   for (const t of record.tasks) if (t.created) states.set(t, await inspect(t, async () => registrations));
@@ -250,10 +255,15 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   };
 
   if (record.status === "running") {
-    const executor = record.pid !== undefined && record.pid > 1 && processAlive(record.pid);
+    const executor = seen.state === "alive" || seen.why === "unverified";
     if (!force) {
       err(`実行 ${record.id} は実行中として記録されているので、片付けません\n`);
       if (executor) err(`  実行を動かしているプロセス: pid ${record.pid}\n`);
+      if (seen.why === "hidden") {
+        err(
+          `  実行を動かしているプロセス（pid ${record.pid}）は、ここからは見えない場所（別のコンテナなど）のもので、動いているかを確かめられません\n`,
+        );
+      }
       const scanned = scan();
       if (!scanned) err("  この環境では、worktree を使っているプロセスを確かめられません\n");
       for (const [t, s] of states) {
@@ -294,13 +304,16 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   const scanned = scan();
   // 確かめられない環境では、動かしていたプロセスが落ちた (かもしれない) 実行だけを疑う。
   // その実行は、親と試行のプロセスグループしか確かめていないか、何も確かめていない
-  const doubt = scanned
-    ? undefined
-    : record.status === "running"
-      ? "実行中として記録されたままの実行です"
-      : record.recoveredAt !== undefined
-        ? "動かしていたプロセスが落ちたあとに閉じた実行です"
-        : undefined;
+  // 動かしていたのが別のコンテナなどなら、そこに残ったプロセスは /proc を読んでも見えないので、確かめられない環境と同じに扱う
+  const hidden = seen.why === "hidden";
+  const doubt =
+    scanned && !hidden
+      ? undefined
+      : record.status === "running"
+        ? "実行中として記録されたままの実行です"
+        : record.recoveredAt !== undefined
+          ? "動かしていたプロセスが落ちたあとに閉じた実行です"
+          : undefined;
 
   /** --force なしで残す理由を、すべて表示できる文にする。空なら消してよい */
   const refusals = (t: TaskRecord, state: WorktreeState, users: number[]): string[] => {
@@ -316,7 +329,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
           `プロセスが残っていないことを確かめられないので残します: ${rel}（${doubt}。エージェントや検証のプロセスが止まっていることを確かめてから --force を付けてください。--force はコミットしていない変更も確かめずに消します）`,
         );
       }
-      const left = survivor(t);
+      const left = survivor(t, seen);
       if (left) {
         lines.push(
           `止められなかったプロセスが残っているかもしれないので残します: ${rel}（${sanitizeLine(left)}。先にプロセスを止めてから、やり直してください。${FORCE_NOTE}）`,
@@ -343,7 +356,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
         `警告: プロセスが残っていないことを確かめられないまま消します: ${rel}（${doubt}。エージェントや検証のプロセスが残っていないか確かめてください）\n`,
       );
     }
-    const left = survivor(t);
+    const left = survivor(t, seen);
     if (left) {
       err(
         `警告: 止められなかったプロセスが残っているかもしれないまま消します: ${rel}（${sanitizeLine(left)}。確かめて止めてください）\n`,

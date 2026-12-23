@@ -8,14 +8,17 @@ import {
   type AgentKind,
   ensureExcluded,
   killAllProcesses,
+  ownExecutorMark,
+  ownView,
   repoRoot,
   Store,
+  sightExecutor,
   VERSION,
 } from "@kantoku/core";
 import { type DaemonInfo, ownIdentity, removeDaemonFile, writeDaemonFile } from "./daemon-file.ts";
 import { DEFAULT_EVENT_BUFFER, EventHub } from "./events.ts";
 import { DEFAULT_MAX_AGENTS, RunManager } from "./manager.ts";
-import { acquireDaemonLock, claimDaemonFile } from "./ownership.ts";
+import { acquireDaemonLock, claimDaemonFile, type DaemonLock } from "./ownership.ts";
 
 export const DEFAULT_HOST = "127.0.0.1";
 
@@ -104,17 +107,17 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   try {
     // ロックを知らない前の版の daemon が動いていないことを確かめ、残ったファイルを片付ける
     await claimDaemonFile(repo);
-    return await startOwned({ ...opts, repo, host, maxAgents, log }, () => lock.release());
+    return await startOwned({ ...opts, repo, host, maxAgents, log }, lock);
   } catch (e) {
     lock.release();
     throw e;
   }
 }
 
-/** ロックを取った daemon の起動。起動に成功したら、止め終わったときに release を呼ぶ (失敗したときは呼び出し側が外す) */
+/** ロックを取った daemon の起動。起動に成功したら、止め終わったときにロックを外す (失敗したときは呼び出し側が外す) */
 async function startOwned(
   opts: DaemonOptions & Required<Pick<DaemonOptions, "host" | "maxAgents" | "log">>,
-  release: () => void,
+  lock: DaemonLock,
 ): Promise<Daemon> {
   const { repo, host, maxAgents, log } = opts;
   if (!LOOPBACK.has(host)) {
@@ -140,6 +143,7 @@ async function startOwned(
       repo,
       store,
       maxAgents,
+      executor: ownExecutorMark(lock.id),
       onEvent: (e) => hub.publish(e),
       onError: (runId, e) => log(`実行 ${runId} がエラーで終わりました: ${(e as Error)?.message ?? e}`),
       ...(opts.adapters ? { adapters: opts.adapters } : {}),
@@ -186,12 +190,22 @@ async function startOwned(
 
     // 前の daemon の実行を片付けるのは、待ち受けと daemon.json の公開に成功してから。
     // 起動に失敗した daemon は、履歴を書き換えない
-    const recovered = store.recoverInterrupted(new Date().toISOString());
+    const view = ownView(lock.id !== undefined ? { heldLock: lock.id } : {});
+    const recovered = store.recoverInterrupted(new Date().toISOString(), undefined, undefined, view);
     if (recovered.length) {
       log(
         `前の daemon が止まったままだった実行を interrupted にしました: ${recovered.join(", ")}\n` +
           "  エージェントのプロセスが残っていることがあります。必要なら確かめて止めてください" +
           "（kantoku clean は、worktree を使っているプロセスが見つかるか、いないことを確かめられないときは、--force なしでは消しません）",
+      );
+    }
+
+    const doubtful = store.runningRuns().filter((run) => sightExecutor(run, view).state !== "alive");
+    if (doubtful.length) {
+      log(
+        `「実行中」と記録されていて、もう動いていないとは確かめられない実行が残っています: ${doubtful.map((r) => r.id).join(", ")}\n` +
+          "  エージェントのプロセスが残っているか、別のコンテナなど、ここからは見えない場所で動いているかもしれないので、そのままにしました。\n" +
+          "  動いていなければ、kantoku close <runId> で閉じられます（確かめられなかったことを表示します）",
       );
     }
 
@@ -205,7 +219,7 @@ async function startOwned(
           try {
             await removeDaemonFile(repo, info);
           } finally {
-            release();
+            lock.release();
           }
         };
         // 実行の停止に失敗しても、サーバー・DB・daemon.json の後片付けは必ず行う

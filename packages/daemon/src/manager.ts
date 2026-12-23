@@ -2,6 +2,7 @@ import {
   type AgentAdapter,
   type AgentKind,
   createSlots,
+  type ExecutorMark,
   executeRun,
   type OrchestratorEvent,
   prepareRun,
@@ -51,6 +52,8 @@ export interface RunManagerOptions {
   onError?: (runId: string, error: unknown) => unknown;
   adapters?: Record<AgentKind, AgentAdapter>;
   killGraceMs?: number;
+  /** 実行の記録に入れる、このプロセスを見分ける値 */
+  executor?: ExecutorMark;
 }
 
 interface ActiveRun {
@@ -145,6 +148,7 @@ export class RunManager {
         store,
         ...(opts.runId ? { runId: opts.runId } : {}),
         ...(opts.submission ? { submission: opts.submission } : {}),
+        ...(this.opts.executor ? { executor: this.opts.executor } : {}),
       },
     );
     const { runId } = prepared;

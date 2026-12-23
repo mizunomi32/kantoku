@@ -14,6 +14,7 @@ import {
   repoRoot,
   resolveCommit,
 } from "./git.ts";
+import { type ExecutorMark, ownExecutorMark } from "./identity.ts";
 import {
   appendLog,
   cutLogReason,
@@ -127,6 +128,8 @@ export interface PrepareOptions {
   baseCommit?: string;
   /** 投入ごとの印。同じ key の実行がもうあれば、登録せずに SubmissionExistsError を投げる */
   submission?: Submission;
+  /** 実行の記録に入れる、このプロセスを見分ける値。省略すると、いまのプロセスから読む (daemon は daemon.lock の ID も入れる) */
+  executor?: ExecutorMark;
 }
 
 export interface ExecuteOptions {
@@ -393,6 +396,7 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
   // 登録した内容と動かす内容がずれないよう、呼び出し側の設定から切り離して凍結した写しを使う
   const snapshot = deepFreeze(structuredClone(config));
   await ensureExcluded(repo, ".kantoku/");
+  const executor = opts.executor ?? ownExecutorMark();
   const run = {
     id: runId,
     repo,
@@ -403,6 +407,7 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
     status: "running" as const,
     startedAt: now(),
     pid: process.pid,
+    executor,
     tasks: snapshot.tasks.map((t) => ({
       id: t.id,
       agent: t.agent,

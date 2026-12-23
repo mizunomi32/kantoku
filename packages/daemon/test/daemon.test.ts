@@ -395,3 +395,45 @@ describe("startDaemon", () => {
     await expect(start({ maxAgents: 0 })).rejects.toThrow(RangeError);
   });
 });
+
+describe("実行中のまま残る記録", () => {
+  test.skipIf(process.platform !== "linux")(
+    "動かす実行に、プロセスを見分ける値と、持っている daemon.lock を記録する",
+    async () => {
+      const d = await start();
+      const { runId } = await d.manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" });
+      await d.manager.wait(runId);
+      const { dev, ino } = await stat(path.join(repo, ".kantoku", "daemon.lock"), { bigint: true });
+      const { startTime, pidNs, bootId } = ownIdentity();
+      expect(d.store.getRun(runId)?.executor).toMatchObject({
+        startTime,
+        pidNs,
+        bootId,
+        daemonLock: `${dev}:${ino}`,
+      });
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "起動すると、再起動したコンテナの前の daemon (PID 1) の実行を片付ける。別のコンテナの実行は残して知らせる",
+    async () => {
+      const first = await start();
+      await first.stop();
+      const { dev, ino } = await stat(path.join(repo, ".kantoku", "daemon.lock"), { bigint: true });
+      seedOrphan("before", 1);
+      seedOrphan("elsewhere", 1);
+      const store = Store.forRepo(repo);
+      const mark = store.db.prepare(
+        "UPDATE runs SET pid_start_time = '1', pid_ns = 'pid:[2]', boot_id = ?, daemon_lock = ? WHERE id = ?",
+      );
+      mark.run(ownIdentity().bootId ?? null, `${dev}:${ino}`, "before");
+      mark.run(ownIdentity().bootId ?? null, `${dev}:0`, "elsewhere");
+      store.close();
+      const d = await start();
+      expect(d.store.getRun("before")?.status).toBe("interrupted");
+      expect(d.store.getRun("elsewhere")?.status).toBe("running");
+      const notice = logs.find((m) => m.includes("確かめられない実行が残っています: elsewhere\n"));
+      expect(notice).toContain("kantoku close");
+    },
+  );
+});

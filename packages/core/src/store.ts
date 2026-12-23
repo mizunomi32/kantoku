@@ -3,6 +3,15 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { AgentKind } from "./config.ts";
 import type { DiffStat } from "./git.ts";
+import {
+  type ExecutorMark,
+  type ExecutorSight,
+  type ExecutorView,
+  groupMayRemain,
+  ownView,
+  processAlive,
+  sightExecutor,
+} from "./identity.ts";
 
 export type RunStatus = "running" | "completed" | "interrupted";
 
@@ -107,6 +116,8 @@ export interface RunRecord {
   endedAt?: string;
   /** 実行しているプロセスの ID。recoverInterrupted が、動いていない実行を見分けるのに使う */
   pid?: number;
+  /** pid が使い回されても、同じプロセスかを見分けるための値。/proc がない環境と、記録する前の版の実行には無い */
+  executor?: ExecutorMark;
   /** executeRun が動かし始めた時刻 (Store.claimRun)。まだ誰も動かしていなければ無い */
   claimedAt?: string;
   /**
@@ -224,17 +235,15 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE attempts ADD COLUMN unstopped TEXT;
   `,
+  // 実行を動かすプロセスを pid 以外でも見分ける値。NULL は「分からない」か、記録する前の版の行
+  `
+  ALTER TABLE runs ADD COLUMN pid_start_time TEXT;
+  ALTER TABLE runs ADD COLUMN pid_ns TEXT;
+  ALTER TABLE runs ADD COLUMN boot_id TEXT;
+  ALTER TABLE runs ADD COLUMN time_ns TEXT;
+  ALTER TABLE runs ADD COLUMN daemon_lock TEXT;
+  `,
 ];
-
-/** プロセスが動いているか。権限がなくて確かめられないものは、動いているとみなす */
-export function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
 
 /**
  * 試行の pid に入れる「起動しようとしている」印。起動してから実際の pid を書くまでの間に親が落ちても、
@@ -290,6 +299,42 @@ function logStatus(
 function compact<T extends object>(o: T): T {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 }
+
+/** runs の行から、動かしているプロセスの記録を読む */
+function executorOf(run: Row): Pick<RunRecord, "pid" | "executor"> {
+  const mark: ExecutorMark = compact({
+    startTime: str(run.pid_start_time),
+    pidNs: str(run.pid_ns),
+    bootId: str(run.boot_id),
+    timeNs: str(run.time_ns),
+    daemonLock: str(run.daemon_lock),
+  });
+  return compact({ pid: num(run.pid), executor: Object.keys(mark).length ? mark : undefined });
+}
+
+/** 同じ実行 ID の、別の登録 (後継) と取り違えないための照合。claimed は、動かし始められていたか (claimedAt があるか) */
+export interface ExpectedRun {
+  startedAt: string;
+  pid: number | undefined;
+  claimed: boolean;
+}
+
+export interface CloseOptions {
+  /** 指定すると、いまの記録がこれと同じときだけ閉じる */
+  expect?: ExpectedRun;
+  /** 終わりを見届けずに閉じる。recoveredAt を入れる */
+  recovered?: boolean;
+  /** プロセスを起動した (しかけた) まま終わっていない試行に入れる、止まったことを確かめていないという説明 (AttemptRecord.unstopped) */
+  unstopped?: string;
+  /** false なら、ほかの接続がロックしているときに待たずに失敗する */
+  wait?: boolean;
+}
+
+const expectedOf = (run: Row): ExpectedRun => ({
+  startedAt: str(run.started_at) as string,
+  pid: num(run.pid),
+  claimed: str(run.claimed_at) !== undefined,
+});
 
 /** ほかの接続のロックが外れるのを待つ上限 (ミリ秒) */
 const BUSY_TIMEOUT_MS = 5000;
@@ -408,8 +453,10 @@ export class Store {
       this.db
         .prepare(
           `INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at, pid,
+                             pid_start_time, pid_ns, boot_id, time_ns, daemon_lock,
                              submission_key, submission_digest)
            VALUES (:id, :repo, :baseRef, :baseCommit, :taskFile, :concurrency, :status, :startedAt, :pid,
+                   :startTime, :pidNs, :bootId, :timeNs, :daemonLock,
                    :submissionKey, :submissionDigest)`,
         )
         .run({
@@ -422,6 +469,11 @@ export class Store {
           status: run.status,
           startedAt: run.startedAt,
           pid: run.pid ?? null,
+          startTime: run.executor?.startTime ?? null,
+          pidNs: run.executor?.pidNs ?? null,
+          bootId: run.executor?.bootId ?? null,
+          timeNs: run.executor?.timeNs ?? null,
+          daemonLock: run.executor?.daemonLock ?? null,
           submissionKey: submission?.key ?? null,
           submissionDigest: submission?.digest ?? null,
         });
@@ -468,43 +520,58 @@ export class Store {
   /**
    * 途中で止まった実行を片付ける。状態が running のままで、そのプロセスがもう動いていない実行を
    * interrupted にし、終わっていないタスクと試行も閉じる。実際に閉じた実行の ID を返す。
-   * 閉じた実行には recoveredAt を入れる。ここで確かめるのは記録にある親と試行のプロセスグループだけで、
+   * 閉じた実行には recoveredAt を入れる (動かしていた名前空間ごとなくなっていれば、何も残っていないので入れない)。ここで確かめるのは記録にある親と試行のプロセスグループだけで、
    * 別のグループに移った子孫や、試行として記録していない Git の処理が残っていないことは確かめていない。
    * 残っていないかは、worktree を消すとき (clean) に確かめる。
    * daemon の起動時に呼ぶ。次の実行には触れない (安全側に倒す)。
    * - 同じマシンの別のプロセス (kantoku run --local など) が動かしている実行
+   * - 動かしているプロセスが、もういないとは言い切れない実行 (別のコンテナのものなど。決め方は sightExecutor)
    * - pid のない実行。pid を記録する前の版の CLI が、まだ動かしているかもしれないため
    * - 終わっていない試行のエージェントや検証のプロセスグループが残っている実行、起動しかけの試行がある実行。親だけが落ちても、
-   *   子が worktree を使い続けていることがあるため
-   * プロセスが動いているかは pid だけで見るので、再起動のあとなどで pid が別のプロセスに再利用されていると、
-   * その実行は片付けられずに残る
+   *   子が worktree を使い続けていることがあるため (動かしていた名前空間ごとなくなっていれば、残っていない)
+   * 触れずに残った実行は、利用者が kantoku close で閉じる
    */
   recoverInterrupted(
     endedAt: string,
     isAlive: (pid: number) => boolean = processAlive,
     isGroupAlive: (pgid: number) => boolean = processGroupAlive,
+    view: Partial<ExecutorView> = {},
   ): string[] {
-    const running = this.db.prepare("SELECT id, pid FROM runs WHERE status = 'running'").all() as Row[];
-    const childPids = this.db.prepare(
-      "SELECT pid FROM attempts WHERE run_id = ? AND ended_at IS NULL AND pid IS NOT NULL",
-    );
-    const stopped: string[] = [];
-    for (const r of running) {
+    const own = ownView({ isAlive, ...view });
+    const stopped: { runId: string; expect: ExpectedRun; recovered: boolean }[] = [];
+    for (const r of this.db.prepare("SELECT * FROM runs WHERE status = 'running'").all() as Row[]) {
       const runId = str(r.id) as string;
-      const pid = num(r.pid);
-      if (pid === undefined || isAlive(pid)) continue;
-      const children = (childPids.all(runId) as Row[]).map((a) => num(a.pid) as number);
-      // 起動しかけで pid が分からないものは、動いているかもしれないので残す
-      if (children.some((pgid) => pgid === PID_SPAWNING || isGroupAlive(pgid))) continue;
-      stopped.push(runId);
+      const seen = sightExecutor(executorOf(r), own);
+      if (seen.state !== "dead" || this.openGroups(runId, seen, isGroupAlive).length) continue;
+      stopped.push({ runId, expect: expectedOf(r), recovered: !seen.namespaceGone });
     }
     if (!stopped.length) return [];
     // まとめて閉じる。途中で失敗したときに一部だけを閉じると、閉じた実行の ID を呼び出し側に返せない
-    let closed: string[] = [];
+    const closed: string[] = [];
     this.transaction(() => {
-      closed = stopped.filter((runId) => this.closeRunRows(runId, endedAt, true));
+      for (const { runId, expect, recovered } of stopped) {
+        if (this.isStill(runId, expect) && this.closeRunRows(runId, endedAt, recovered)) closed.push(runId);
+      }
     });
     return closed;
+  }
+
+  /**
+   * 終わっていない試行のうち、プロセスグループが残っているかもしれないものの pid (起動しかけは PID_SPAWNING)。
+   * seen は、実行を動かしていたプロセスの見え方。別の名前空間のもの (hidden) なら番号を比べられないので、どれも残っているものとして扱う
+   */
+  openGroups(
+    runId: string,
+    seen: ExecutorSight,
+    isGroupAlive: (pgid: number) => boolean = processGroupAlive,
+  ): number[] {
+    if (seen.namespaceGone) return [];
+    const rows = this.db
+      .prepare("SELECT pid FROM attempts WHERE run_id = ? AND ended_at IS NULL AND pid IS NOT NULL")
+      .all(runId) as Row[];
+    return rows
+      .map((a) => num(a.pid) as number)
+      .filter((pgid) => seen.why === "hidden" || groupMayRemain(pgid, isGroupAlive));
   }
 
   /** タスクの終わっていない試行に終了時刻を入れる */
@@ -539,6 +606,14 @@ export class Store {
       closed = this.closeRunRows(runId, endedAt, false);
     });
     return closed;
+  }
+
+  /** 実行が、前に見たときと同じものか。トランザクションの中で呼ぶ */
+  private isStill(runId: string, expect: ExpectedRun): boolean {
+    const row = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(runId) as Row | undefined;
+    if (!row) return false;
+    const now = expectedOf(row);
+    return now.startedAt === expect.startedAt && now.pid === expect.pid && now.claimed === expect.claimed;
   }
 
   /**
@@ -742,11 +817,17 @@ export class Store {
       status: str(run.status) as RunStatus,
       startedAt: str(run.started_at) as string,
       endedAt: str(run.ended_at),
-      pid: num(run.pid),
+      ...executorOf(run),
       claimedAt: str(run.claimed_at),
       recoveredAt: str(run.recovered_at),
       tasks,
     });
+  }
+
+  /** running と記録されている実行の、動かしているプロセスの記録 */
+  runningRuns(): Pick<RunRecord, "id" | "pid" | "executor">[] {
+    const rows = this.db.prepare("SELECT * FROM runs WHERE status = 'running' ORDER BY started_at").all();
+    return (rows as Row[]).map((r) => ({ id: str(r.id) as string, ...executorOf(r) }));
   }
 
   /** 実行の一覧を新しい順に返す */
