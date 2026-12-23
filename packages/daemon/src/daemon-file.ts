@@ -26,6 +26,10 @@ export interface DaemonInfo {
   pidNs?: string;
   /** daemon を起動したときの、マシンの起動ごとの ID (/proc/sys/kernel/random/boot_id)。これが違えば、daemon のプロセスはもうない。ない条件は startTime と同じ */
   bootId?: string;
+  /** daemon のネットワークの名前空間 (/proc/self/ns/net)。これが読む側と違えば、読む側の同じアドレスとポートは daemon のものではない */
+  netNs?: string;
+  /** daemon の時刻の名前空間 (/proc/self/ns/time)。これが読む側と違えば、開始時刻の数え方が違い、startTime は比べられない */
+  timeNs?: string;
   version: string;
 }
 
@@ -34,6 +38,8 @@ export interface ProcessIdentity {
   startTime?: string;
   pidNs?: string;
   bootId?: string;
+  netNs?: string;
+  timeNs?: string;
   /**
    * /proc が、このプロセスの pid の名前空間のものか (/proc/self がこのプロセスの pid を指すか)。
    * false なら、/proc/<pid> は別の名前空間のプロセスを指すので、ほかのプロセスの確認には使えない
@@ -54,11 +60,15 @@ export function ownIdentity(): ProcessIdentity {
   const startTime = ownStartTime();
   // /proc/self は、/proc が別の名前空間のものでも、読んでいるプロセス自身を指す。その ns/pid は本当の名前空間
   const pidNs = attempt(() => readlinkSync("/proc/self/ns/pid"));
+  const netNs = attempt(() => readlinkSync("/proc/self/ns/net"));
+  const timeNs = attempt(() => readlinkSync("/proc/self/ns/time"));
   const bootId = attempt(() => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()) || undefined;
   return {
     ...(startTime !== undefined ? { startTime } : {}),
     ...(pidNs !== undefined ? { pidNs } : {}),
     ...(bootId !== undefined ? { bootId } : {}),
+    ...(netNs !== undefined ? { netNs } : {}),
+    ...(timeNs !== undefined ? { timeNs } : {}),
     procTrusted: attempt(() => readlinkSync("/proc/self")) === String(process.pid),
   };
 }
@@ -99,6 +109,9 @@ export function daemonFilePath(repo: string): string {
   return path.join(kantokuDir(repo), "daemon.json");
 }
 
+/** トークンは base64url の文字だけ。改行などが入ったものは HTTP のヘッダーに入れられないので、壊れたファイルとして扱う */
+const isToken = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9_-]+$/.test(v);
+
 function isDaemonInfo(v: unknown): v is DaemonInfo {
   if (typeof v !== "object" || v === null) return false;
   const o = v as Record<string, unknown>;
@@ -109,12 +122,14 @@ function isDaemonInfo(v: unknown): v is DaemonInfo {
     Number.isInteger(o.port) &&
     (o.port as number) >= 1 &&
     (o.port as number) <= 65535 &&
-    typeof o.token === "string" &&
-    (o.readToken === undefined || typeof o.readToken === "string") &&
+    isToken(o.token) &&
+    (o.readToken === undefined || isToken(o.readToken)) &&
     typeof o.startedAt === "string" &&
     (o.startTime === undefined || typeof o.startTime === "string") &&
     (o.pidNs === undefined || typeof o.pidNs === "string") &&
     (o.bootId === undefined || typeof o.bootId === "string") &&
+    (o.netNs === undefined || typeof o.netNs === "string") &&
+    (o.timeNs === undefined || typeof o.timeNs === "string") &&
     typeof o.version === "string"
   );
 }
