@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { access, chmod, chown, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { type DaemonInfo, daemonFilePath } from "../src/daemon-file.ts";
 import {
   acquireDaemonLock,
@@ -17,6 +17,22 @@ import {
 } from "../src/index.ts";
 import { deadPid, tempDir } from "./helpers.ts";
 
+/** ownership.ts が daemon.json を読んだ直後に、1 度だけ行うこと。確かめてからロックを取るまでの間を作る */
+let afterRead: (() => Promise<void>) | undefined;
+vi.mock("../src/daemon-file.ts", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../src/daemon-file.ts")>();
+  return {
+    ...real,
+    readDaemonFile: async (repo: string) => {
+      const read = await real.readDaemonFile(repo);
+      const hook = afterRead;
+      afterRead = undefined;
+      await hook?.();
+      return read;
+    },
+  };
+});
+
 let repo: string;
 const locks: DaemonLock[] = [];
 const children: ReturnType<typeof spawn>[] = [];
@@ -25,6 +41,7 @@ beforeEach(async () => {
   repo = await tempDir("lock");
 });
 afterEach(async () => {
+  afterRead = undefined;
   for (const lock of locks.splice(0)) lock.release();
   for (const child of children.splice(0)) {
     if (child.exitCode !== null || child.signalCode !== null) continue;
@@ -119,6 +136,23 @@ test("残ったファイルの片付けは、ロックを待つ間に置き直�
   mine?.release();
   expect(await clearing).toBe("changed");
   expect(JSON.parse(await readFile(daemonFilePath(repo), "utf8"))).toEqual(fresh);
+});
+
+test.each([
+  ["置き直された", true],
+  ["消された", false],
+])("確かめてからロックを取るまでにファイルが%sら、消したとは言わない", async (_, replaced) => {
+  const stale = info("stale");
+  const fresh = info("fresh", stale.pid);
+  await put(stale);
+  const file = daemonFilePath(repo);
+  afterRead = () => (replaced ? put(fresh) : rm(file));
+  expect(await clearDaemonFile(repo, stale, 0)).toBe("changed");
+  expect(afterRead).toBeUndefined();
+  if (replaced) expect(JSON.parse(await readFile(file, "utf8"))).toEqual(fresh);
+  else await expect(access(file)).rejects.toMatchObject({ code: "ENOENT" });
+  // 残ったままなら消す
+  if (replaced) expect(await clearDaemonFile(repo, fresh, 0)).toBe("cleared");
 });
 
 test("ほかがロックを持ったままなら、残ったファイルでも消さない", async () => {
