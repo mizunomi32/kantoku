@@ -8,6 +8,14 @@ export interface DaemonGetOptions {
   signal?: AbortSignal;
 }
 
+/** 相手は応答したが、daemon の応答ではなかった (200 以外、JSON でない、大きすぎる) */
+export class DaemonResponseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DaemonResponseError";
+  }
+}
+
 /** daemon への GET。応答の JSON を返す。200 以外は失敗にする */
 export type DaemonGet = (url: string, token: string, opts: DaemonGetOptions) => Promise<unknown>;
 
@@ -36,7 +44,7 @@ export const daemonGet: DaemonGet = (url, token, opts) =>
       (res) => {
         if (res.statusCode !== 200) {
           res.resume();
-          reject(new Error(`daemon が ${res.statusCode} を返しました`));
+          reject(new DaemonResponseError(`daemon が ${res.statusCode} を返しました`));
           return;
         }
         const chunks: Buffer[] = [];
@@ -44,7 +52,7 @@ export const daemonGet: DaemonGet = (url, token, opts) =>
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > MAX_BODY_BYTES) {
-            req.destroy(new Error("daemon の応答が大きすぎます"));
+            req.destroy(new DaemonResponseError("daemon の応答が大きすぎます"));
             return;
           }
           chunks.push(chunk);
@@ -52,8 +60,8 @@ export const daemonGet: DaemonGet = (url, token, opts) =>
         res.on("end", () => {
           try {
             resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-          } catch (e) {
-            reject(e);
+          } catch {
+            reject(new DaemonResponseError("daemon の応答が JSON ではありません"));
           }
         });
         res.on("error", reject);

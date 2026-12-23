@@ -16,6 +16,7 @@ import {
   DaemonAlreadyRunningError,
   type DaemonInfo,
   findRunningDaemon,
+  ownStartTime,
   removeDaemonFile,
   writeDaemonFile,
 } from "./daemon-file.ts";
@@ -150,6 +151,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     server = httpServer;
     const address = await listen(httpServer, opts.port ?? 0, host);
 
+    const startTime = ownStartTime();
     const info: DaemonInfo = {
       pid: process.pid,
       host,
@@ -157,6 +159,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       token,
       readToken,
       startedAt: new Date().toISOString(),
+      ...(startTime !== undefined ? { startTime } : {}),
       version: VERSION,
     };
     await writeDaemonFile(repo, info);
