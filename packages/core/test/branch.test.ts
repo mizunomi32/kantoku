@@ -844,6 +844,18 @@ describe("submodule の中を変えたとき", () => {
     expect(await git(repo, ["show", `${BRANCH}:a`])).toBe("a");
   });
 
+  test("リンクの先を変えたことも、先のファイルの中身が元のリンクと同じ形でも、見落とさない", async () => {
+    await addSub(async (sub) => {
+      await symlink("a", path.join(sub, "l"));
+      await writeFile(path.join(sub, "t"), "a");
+      await git(sub, ["add", "-A"]);
+      await git(sub, ["commit", "-qm", "link"]);
+    });
+    const t = await run(`${init}; ln -sfn t sub/l`);
+    expect(t.status).toBe("error");
+    expect(t.error).toContain(LEFT);
+  });
+
   test.each([
     ["初期化していない", "true"],
     ["初期化しただけ", init],

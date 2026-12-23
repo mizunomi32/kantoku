@@ -310,18 +310,19 @@ async function changedEntries(worktree: string, env?: NodeJS.ProcessEnv) {
       // 1 XY submodule mH mI mW hH hI パス。追跡していないもの (?) や、ぶつかったもの (u) は、形が違う
       const [, xy = "", submodule = "", index, file, object = "", name = ""] =
         /^1 (..) (\S+) \S+ (\S+) (\S+) \S+ (\S+) (.*)$/s.exec(line) ?? [];
-      return { xy, submodule, sameMode: index === file, object, name };
+      return { xy, submodule, sameMode: index === file, link: file === "120000", object, name };
     });
 }
 
 /** submodule の中に、コミットしていない変更があるか */
 async function hasWork(submodule: string): Promise<boolean> {
-  for (const { xy, submodule: nested, sameMode, object, name } of await changedEntries(submodule)) {
+  for (const { xy, submodule: nested, sameMode, link, object, name } of await changedEntries(submodule)) {
     if (nested.startsWith("S") && xy === ".M") {
       if (nested[1] === "C" || (await hasWork(path.join(submodule, name)))) return true;
       continue;
     }
-    if (xy !== ".M" || !sameMode) return true;
+    // リンクは変換されないので、Git が変更とみなせば変更
+    if (xy !== ".M" || !sameMode || link) return true;
     // 索引の中身を、いま取り出したらできるものと比べる
     const args = ["cat-file", "--filters", `--path=${name}`, object];
     const [fresh, now] = await Promise.all([
