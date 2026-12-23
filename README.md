@@ -3,7 +3,7 @@
 **kantoku（監督）** は、Claude Code や Codex などのコーディングエージェントを Linux サーバー上で並列に動かし、まとめて管理するためのオーケストレーターです。
 
 > [!NOTE]
-> 現在は MVP（CLI が中心の最小限の版）です。daemon と読み取りの API まであり、Web UI はこれから作ります。方針は [docs/architecture.md](docs/architecture.md) にまとめています。
+> 現在は MVP（CLI が中心の最小限の版）です。daemon と、実行の投入・取り消し・状態・ログ・イベントを扱う HTTP の API まであり、Web UI はこれから作ります（CLI の `kantoku run` は、まだ daemon を通さずに自分で実行します）。方針は [docs/architecture.md](docs/architecture.md) にまとめています。
 
 ## 目指すもの
 
@@ -106,7 +106,7 @@ kantoku clean 20261220-103502-7c1e --delete-branches
 
 ### daemon
 
-daemon は、1 つのリポジトリを担当する常駐プロセスです。実行の状態とログを HTTP の API で配信します（いまの API は読み取りだけです。実行は `kantoku run` で始めます）。
+daemon は、1 つのリポジトリを担当する常駐プロセスです。HTTP の API で、実行の投入（`POST /api/runs`）と取り消し（`POST /api/runs/:runId/cancel`）を受け付け、実行の状態・ログ・イベント（`GET /api/events`、SSE）を配信します。CLI から daemon に実行を頼むコマンドはまだありません。`kantoku run` は daemon を通さず、そのプロセスの中で実行します。API の詳細は [docs/architecture.md](docs/architecture.md) にあります。
 
 ```bash
 kantoku daemon start
@@ -126,13 +126,22 @@ daemon を起動しました: http://127.0.0.1:41873（pid 12345）
 - `stop` がシグナルを送るのは、次の 2 つを確かめられたときだけです。(1) `daemon.json` の host がこのマシンを指している（ループバック、`0.0.0.0` / `::`、このマシンのネットワークインターフェースのアドレス。ホスト名は解決したすべてのアドレスで確かめる）。(2) そのアドレスの `/api/health` が、`daemon.json` のトークンを受け付けて、`daemon.json` と同じ pid を答える。これで、daemon が落ちたあとに同じ pid を使っている無関係なプロセスを止めることは避けられますが、相手が本当にこの daemon であることの証明ではありません（プロセスの持ち主までは確かめていません）
 - プロセスはあるのに daemon として応答しないときは、3 秒まで待ってから、何も止めずにエラーで終わります。`ps -p <pid>` で確かめ、daemon でなければ `.kantoku/daemon.json` を消してください
 - `daemon.json` の host がほかのマシンのアドレスを指しているとき（名前を解決できないときも）は、`status`・`stop`・`start` のどれも接続せず、シグナルも送らず、ファイルも置き換えません。その daemon がもう動いていなければ、`.kantoku/daemon.json` を消してください。これで分かるのは「ファイルがほかのマシンのアドレスを名指ししている」ことだけです。既定の `127.0.0.1`（や `0.0.0.0`、`::`、`localhost`）で動かした daemon の `daemon.json` は、どのマシンから見ても自分のものに見えるので、1 つの `.kantoku/` を複数のマシンで共有する使い方には対応していません（別のマシンがその pid を自分のマシンで確かめ、ファイルを片付けたり置き換えたりします）
-- `--host` には、このマシンのアドレス（ループバック、`0.0.0.0` / `::`、ネットワークインターフェースのアドレス、またはそれらだけに解決される名前）を指定します。それ以外は、あとで `status` や `stop` が操作できなくなるので、起動せずにエラーにします。ゾーン付きの IPv6 アドレス（`fe80::1%eth0` など）には対応していません。`0.0.0.0` と `::` で待ち受ける daemon には、`127.0.0.1` と `[::1]` の両方を試してつなぎます
+- `--host` には、このマシンのアドレス（ループバック、`0.0.0.0` / `::`、ネットワークインターフェースのアドレス、またはそれらだけに解決される名前）を指定します。それ以外は、あとで `status` や `stop` が操作できなくなるので、起動せずにエラーにします。ゾーン付きの IPv6 アドレス（`fe80::1%eth0` など）には対応していません
+- CLI がトークンを送るのは、daemon が必ず待ち受けているアドレス 1 つだけです（同じポートのほかのアドレスは、このマシンのほかの利用者が待ち受けられるため）。`0.0.0.0` の daemon には `127.0.0.1`、`::` の daemon には `[::1]`（このマシンに `::1` がないときだけ `127.0.0.1`）、名前（`localhost` を含む）で待ち受ける daemon には、解決した最初のアドレスにつなぎます
+- `kantoku daemon status --json` の出力は次のどれかです（トークンは含みません）
+  - 動いていて応答する: `{ "running": true, "responding": true, "pid", "url", "host", "port", "startedAt", "version", "activeRuns": [...] }`
+  - プロセスはあるが応答しない: 同じ形で `"responding": false`、`"activeRuns": []`
+  - 動いていない: `{ "running": false }`
+  - `daemon.json` がこのマシンのものと確かめられない host を指している: `{ "running": false, "otherHost": "<host>:<port>" }`
+  - PID 1 の daemon を指しているが応答しない（何も確かめていない）: `{ "running": false, "unverified": true, "pid": 1, "url" }`
 
-コンテナの最初のプロセス（PID 1）として動かすときも `--foreground` を使います（`kantoku daemon start --foreground --repo /work` を entrypoint にする）。このとき `daemon.json` の pid は 1 になります。CLI は PID 1 のプロセスを確かめず、シグナルも送りません（CLI が同じコンテナの中にいるとは確かめられず、ホストの init に届き得るため）。動いているかどうかは `/api/health` の応答だけで判断します。
+コンテナの最初のプロセス（PID 1）として動かすときも `--foreground` を使います（`kantoku daemon start --foreground --repo /work` を entrypoint にする）。このとき `daemon.json` の pid は 1 になります。`daemon` のコマンドは、`daemon.json` の pid が 1 のとき、そのプロセスを確かめず、シグナルも送りません（CLI が同じコンテナの中にいるとは確かめられず、ホストの init に届き得るため）。動いているかどうかは `/api/health` の応答だけで判断します。
 
 - `status` と `start` は、応答があれば動いているものとして扱います
 - `stop` は止められないことを伝えてエラーで終わります。コンテナを止めるか、コンテナの外からシグナルを送ってください
-- 応答がないとき、`status` と `stop` はファイルを残してエラーで終わり、`start` は止まっているものとしてファイルを置き換えます（コンテナを作り直したあとは、これで起動し直せます）
+- 応答がないときは、`status`・`stop`・`start` のどれもファイルを残してエラーで終わります。届かないだけで動いているかもしれないためです（コンテナの中の `127.0.0.1` で待ち受ける daemon には、リポジトリを共有しているホストからは届きません）。もう動いていなければ、`.kantoku/daemon.json` を消してください
+- コンテナを再起動したときは、新しい daemon が前と同じ pid になります。`start --foreground` は、`daemon.json` の pid が自分自身の pid なら、前の代が残したものとして片付けてから起動します（PID 1 でも、`docker run --init` などの下の pid 2 以降でも同じ）
+- コンテナの再起動で中断された実行は、いまのところ自動では片付きません（記録が「実行中」のまま残ります）
 
 systemd などに管理させるときは、`--foreground` でその場で動かします。ログは標準出力と標準エラー出力に、時刻と daemon の pid を付けて出ます。SIGTERM で実行を止めて、終了コード 0 で終わります。user unit の例（`~/.config/systemd/user/kantoku.service`。パスは環境に合わせてください）:
 
