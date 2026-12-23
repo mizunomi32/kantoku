@@ -24,7 +24,7 @@ export interface DaemonInfo {
    * これが読む側と違えば、読む側からは daemon のプロセスが見えない (同じ番号の pid は別のプロセス)。ない条件は startTime と同じ
    */
   pidNs?: string;
-  /** daemon を起動したときの、マシンの起動ごとの ID (/proc/sys/kernel/random/boot_id)。これが違えば、daemon のプロセスはもうない。ない条件は startTime と同じ */
+  /** daemon を起動したときの、マシンの起動ごとの ID (/proc/sys/kernel/random/boot_id)。コンテナごとに違う値を見せる環境もあるので、これだけでは決めない (これが違い、pid の名前空間が同じなら、daemon のプロセスはもうない)。ない条件は startTime と同じ */
   bootId?: string;
   /** daemon のネットワークの名前空間 (/proc/self/ns/net)。これが読む側と違えば、読む側の同じアドレスとポートは daemon のものではない */
   netNs?: string;

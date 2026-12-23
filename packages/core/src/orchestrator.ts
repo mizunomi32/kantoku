@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { appendFile, mkdir } from "node:fs/promises";
+import { mkdirSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type AgentAdapter, adapters as defaultAdapters } from "./agents.ts";
 import type { AgentKind, RunConfig, TaskSpec } from "./config.ts";
@@ -14,8 +15,17 @@ import {
   repoRoot,
   resolveCommit,
 } from "./git.ts";
-import { type ProcessResult, runProcess } from "./process.ts";
-import { PID_SPAWNING, type RunRecord, Store, type TaskStatus } from "./store.ts";
+import {
+  appendLog,
+  cutLogReason,
+  type LogIssue,
+  type OpenLog,
+  OUTPUT_CUT_REASON,
+  openLogFile,
+  type ProcessResult,
+  runProcess,
+} from "./process.ts";
+import { type LogStatus, PID_SPAWNING, type RunRecord, Store, type TaskStatus } from "./store.ts";
 
 /** イベントの中身。送るときに runId と時刻を付ける */
 export type OrchestratorEventData =
@@ -23,6 +33,20 @@ export type OrchestratorEventData =
   | { type: "task.attempt"; taskId: string; attempt: number; agent: AgentKind }
   | { type: "task.verifying"; taskId: string; attempt: number }
   | { type: "task.retry"; taskId: string; attempt: number; reason: string }
+  /**
+   * 試行のログが最後までそろっていないと分かった (分かった時点で送る)。
+   * incomplete (書き込みの失敗) はタスクの結果を変えない。cut (出力を読むのをやめた) の試行は error になる。
+   * recordError は、このことを試行の記録に書けなかったときの理由。このときはプロセスを止め、試行を error にする
+   */
+  | {
+      type: "task.log";
+      taskId: string;
+      attempt: number;
+      kind: LogKind;
+      state: LogIssue["state"];
+      reason: string;
+      recordError?: string;
+    }
   | { type: "task.finished"; taskId: string; status: TaskStatus; diff?: DiffStat; error?: string }
   | { type: "run.finished"; status: RunRecord["status"] };
 
@@ -115,6 +139,8 @@ export interface ExecuteOptions {
   adapters?: Record<AgentKind, AgentAdapter>;
   /** SIGTERM から SIGKILL までの猶予 */
   killGraceMs?: number;
+  /** ログの書き出し先を開く。テストで書き込みの失敗を起こすのに使う */
+  openLog?: OpenLog;
 }
 
 export interface RunOptions extends Omit<PrepareOptions, "store">, Omit<ExecuteOptions, "store"> {
@@ -273,16 +299,35 @@ function combineFailures(errors: unknown[]): AggregateError {
 
 const now = () => new Date().toISOString();
 
-/** 締切を過ぎていて検証を起動しなかったときの結果。ログにも理由を残す */
-async function skippedVerify(logFile: string): Promise<ProcessResult> {
+/**
+ * 締切を過ぎていて検証を起動しなかったときの結果。ログにも理由を残す。
+ * ログに書けなくても結果は変えず、ログが欠けたことを logError と onLogIssue で伝える。
+ * onLogIssue が失敗したら (記録もできない)、runProcess と同じく logRecordError と logRecordIssue に入れる
+ */
+async function skippedVerify(
+  logFile: string,
+  openLog: OpenLog | undefined,
+  onLogIssue: (issue: LogIssue) => void,
+): Promise<ProcessResult> {
   const message = "kantoku: 試行の時間上限を過ぎたため、検証コマンドを実行しませんでした\n";
-  await appendFile(logFile, message);
+  const logError = await appendLog(logFile, message, openLog);
+  let unrecorded: Pick<ProcessResult, "logRecordError" | "logRecordIssue"> = {};
+  if (logError) {
+    const issue: LogIssue = { state: "incomplete", reason: logError };
+    try {
+      onLogIssue(issue);
+    } catch (e) {
+      unrecorded = { logRecordError: messageOf(e), logRecordIssue: issue };
+    }
+  }
   return {
     exitCode: null,
     signal: null,
     timedOut: true,
     aborted: false,
     tail: message,
+    ...(logError ? { logError } : {}),
+    ...unrecorded,
     events: [],
     headEvents: [],
     durationMs: 0,
@@ -336,14 +381,51 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
 const STRAY_VERIFY =
   "検証コマンドが終わったあとも子プロセスが残っていたため止めました。検証が最後まで行われていません";
 
-/** ログや記録の書き込みに失敗して、プロセスを止めたときのエラー */
+/** 起きたことを 1 つずつ書いた文を、順につなぐ。1 つもなければ undefined */
+function joinReasons(...reasons: (string | undefined)[]): string | undefined {
+  const given = reasons.filter((r): r is string => r !== undefined && r !== "");
+  return given.length ? given.join("。") : undefined;
+}
+
+/**
+ * プロセスの結果をそのまま信じられないときのエラー。プロセスを記録できなかったとき、出力を最後まで読めなかったとき、
+ * ログが欠けたことを記録できなかったとき。
+ * ログの書き込みに失敗しただけ (logError) で、そのことを記録できていれば、出力は読めているので結果はそのまま使い、
+ * ここには含めない。
+ *
+ * 起きたことごとに、それだけで正しい文を 1 つずつ並べる。場合ごとに 1 つの文を選ぶと、重なったときにどれかを落とし、
+ * 起きていないこと (止めていないプロセスを「止めた」など) を書くことになる。プロセスを止めたか、起動したかは
+ * 場合によるので書かず、この試行をどう扱うかだけを書く
+ */
 function ioFailure(res: ProcessResult): string | undefined {
-  if (res.logError) return `ログを書き込めません: ${res.logError}`;
-  if (res.recordError) return `プロセスを記録できません: ${res.recordError}`;
+  const cause = res.outputCut ? (res.outputCutReason ?? OUTPUT_CUT_REASON) : undefined;
+  const unrecorded = res.logRecordError !== undefined;
+  return joinReasons(
+    res.recordError ? `プロセスを記録できません: ${res.recordError}` : undefined,
+    // 読むのをやめた原因 (出力を開いたまま残った子) を書く
+    cause ? `出力を最後まで読めません: ${cause}` : undefined,
+    // ログの書き込みの失敗は、それだけで記録もできていれば試行の結果を変えないので、ここには出てこない。
+    // 試行をエラーにするとき (読むのをやめた、記録できなかった) は、起きたこととして並べる
+    (cause || unrecorded) && res.logError ? `ログを書き込めません: ${res.logError}` : undefined,
+    unrecorded
+      ? `${
+          res.logRecordIssue?.state === "cut" ? "出力を読むのを打ち切ったこと" : "ログが欠けたこと"
+        }を記録することもできないため、この試行をエラーにします: ${res.logRecordError}`
+      : undefined,
+  );
+}
+
+/**
+ * プロセスが終わった時点のログの状態。読むのをやめたこと (cut) を、書き込みの失敗 (incomplete) より優先する。
+ * cut のログは欠けてもいて、加えて試行を error にする理由でもあるので、書き込みの失敗で隠さない。
+ * 両方が起きていれば、理由に両方を入れる
+ */
+function logStatusOf(res: ProcessResult): LogStatus {
   if (res.outputCut) {
-    return "出力を最後まで読めません: 別のプロセスグループに移った子が出力を開いたまま残っています";
+    return { state: "cut", reason: cutLogReason(res.outputCutReason ?? OUTPUT_CUT_REASON, res.logError) };
   }
-  return undefined;
+  if (res.logError) return { state: "incomplete", reason: res.logError };
+  return { state: "complete" };
 }
 
 /** 準備済みの実行が、渡された保存先にまだ動かしていない状態で記録されているか確かめる */
@@ -589,7 +671,21 @@ class TaskRunner {
     const adapter = this.c.adapters[task.agent];
     const worktree = worktreePath(repo, runId, task.id);
     const taskDir = taskLogDir(repo, runId, task.id);
-    await mkdir(taskDir, { recursive: true });
+    // ログの置き場を作れなくても、タスクは動かす。作れなかった理由は、ログを開くとき (openTaskLog) に作り直して確かめ、
+    // 試行ごとに、ログが欠けた理由として記録する
+    await mkdir(taskDir, { recursive: true }).catch(() => {});
+    /**
+     * このタスクのログを開く。置き場がなければ作り、作れなければ、その理由で失敗する。
+     * 置き場がないままファイルを開くと、理由が「ファイルがない」(ENOENT) になり、本当の原因 (権限など) が残らない
+     */
+    const openTaskLog: OpenLog = (file) => {
+      try {
+        mkdirSync(taskDir, { recursive: true });
+      } catch (e) {
+        throw new Error(`ログの置き場を作れません: ${messageOf(e)}`);
+      }
+      return (opts.openLog ?? openLogFile)(file);
+    };
     const branch = `kantoku/${runId}/${task.id}`;
     await addWorktree(repo, worktree, branch, baseCommit);
     // 既存のブランチや worktree と衝突して作れなかったものは、clean で消さない
@@ -617,12 +713,42 @@ class TaskRunner {
 
     // 時間上限は 1 回の試行 (エージェントと検証の合計) にかける
     let deadline = 0;
+    /**
+     * ログが最後までそろっていないと分かった時点で、試行に記録してイベントで知らせる。
+     * 記録できなかったら、理由をイベントに入れて送ったうえで例外を投げ、runProcess にプロセスを止めさせる。
+     * ログも記録も書けないなら、エージェントを最後まで動かしても、結果を記録することもコミットすることもできない。
+     * 試行は、ログの失敗と記録の失敗の両方を理由にした error にする (ioFailure)。
+     * 試行の結果を記録するときに、プロセスの結果から同じ状態を書き直す。それも失敗したときは、ほかの記録の失敗と
+     * 同じに扱う (実行を閉じて返す)。状態は空のままで、complete にはならない
+     */
+    const logIssue = (attempt: number, kind: LogKind) => (issue: LogIssue) => {
+      let recordError: string | undefined;
+      try {
+        store.updateAttempt(runId, task.id, attempt, {
+          [kind === "agent" ? "agentLog" : "verifyLog"]: issue,
+        });
+      } catch (e) {
+        recordError = messageOf(e);
+      }
+      emit({
+        type: "task.log",
+        taskId: task.id,
+        attempt,
+        kind,
+        state: issue.state,
+        reason: issue.reason,
+        ...(recordError ? { recordError } : {}),
+      });
+      if (recordError) throw new Error(recordError);
+    };
     /** runProcess に渡す設定。起動する直前に呼び、試行に「起動しようとしている」印を付ける */
-    const procOpts = (attempt: number, logFile: string) => {
+    const procOpts = (attempt: number, kind: LogKind) => {
       store.updateAttempt(runId, task.id, attempt, { pid: PID_SPAWNING });
       return {
         cwd: worktree,
-        logFile: path.join(taskDir, logFile),
+        logFile: path.join(taskDir, attemptLogName(attempt, kind)),
+        onLogIssue: logIssue(attempt, kind),
+        openLog: openTaskLog,
         timeoutMs: Math.max(1, deadline - Date.now()),
         // 親が落ちても子が残っていれば、recoverInterrupted がその実行を片付けないようにするため
         onSpawn: (pid: number) => store.updateAttempt(runId, task.id, attempt, { pid }),
@@ -631,6 +757,8 @@ class TaskRunner {
       };
     };
 
+    const timeLimitReason = `${task.timeoutMinutes} 分以内に終わりませんでした`;
+    const verifyTimeLimitReason = `検証コマンドが、試行の時間上限 (${task.timeoutMinutes} 分) までに終わりませんでした`;
     let feedback: VerifyFeedback | undefined;
     let last: TaskResult = { status: "error", error: "試行が実行されませんでした" };
 
@@ -644,29 +772,36 @@ class TaskRunner {
 
       deadline = Date.now() + task.timeoutMinutes * 60_000;
       const ctx = { task, prompt: buildPrompt(task, feedback), worktree, taskDir, attempt };
-      const agentRes = await runProcess(
-        adapter.command(ctx),
-        procOpts(attempt, attemptLogName(attempt, "agent")),
-      );
+      const agentRes = await runProcess(adapter.command(ctx), procOpts(attempt, "agent"));
       const outcome = await adapter.outcome(ctx, agentRes);
+      // 時間切れと重なったら、その理由も残す
+      const agentIoError = ioFailure(agentRes)
+        ? joinReasons(agentRes.timedOut ? timeLimitReason : undefined, ioFailure(agentRes))
+        : undefined;
       store.updateAttempt(runId, task.id, attempt, {
         agentExitCode: agentRes.exitCode,
         timedOut: agentRes.timedOut,
         ...outcome,
-        ...(agentRes.spawnError ? { error: agentRes.spawnError } : {}),
-        ...(ioFailure(agentRes) ? { error: ioFailure(agentRes) } : {}),
+        // 起動の失敗と、ログや記録の失敗が重なったら、どちらも残す
+        ...(agentRes.spawnError || agentIoError
+          ? { error: joinReasons(agentRes.spawnError, agentIoError) }
+          : {}),
+        // ログの状態は、終了コードと同じ更新で書く。書き込みの失敗があっても、タスクの結果は変えない
+        agentLog: logStatusOf(agentRes),
       });
 
       if (agentRes.spawnError) {
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        return { status: "error", error: `エージェントを起動できません: ${agentRes.spawnError}` };
+        return {
+          status: "error",
+          error: joinReasons(`エージェントを起動できません: ${agentRes.spawnError}`, agentIoError),
+        };
       }
 
       // 時間切れや中断のときも、途中までの変更は残しておく
       await commitAll(worktree, `kantoku: ${task.id} (attempt ${attempt})`);
       let diff = await diffStat(worktree, baseCommit);
 
-      const agentIoError = ioFailure(agentRes);
       if (agentIoError) {
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
         return { status: "error", diff, error: agentIoError };
@@ -678,7 +813,7 @@ class TaskRunner {
       }
       if (agentRes.timedOut) {
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        return { status: "timeout", diff, error: `${task.timeoutMinutes} 分以内に終わりませんでした` };
+        return { status: "timeout", diff, error: timeLimitReason };
       }
 
       const agentFailed = agentRes.exitCode !== 0 || outcome.error !== undefined;
@@ -695,14 +830,23 @@ class TaskRunner {
       // エージェントの後の git の操作などで締切を過ぎていたら、検証は起動せずに時間切れとして扱う
       const verifyRes: ProcessResult =
         Date.now() >= deadline
-          ? await skippedVerify(path.join(taskDir, attemptLogName(attempt, "verify")))
-          : await runProcess(
-              { command: task.verify, args: [], shell: true },
-              procOpts(attempt, attemptLogName(attempt, "verify")),
-            );
+          ? await skippedVerify(
+              path.join(taskDir, attemptLogName(attempt, "verify")),
+              openTaskLog,
+              logIssue(attempt, "verify"),
+            )
+          : await runProcess({ command: task.verify, args: [], shell: true }, procOpts(attempt, "verify"));
       // 失敗の理由はここで一度だけ決め、試行の履歴と最終の結果に同じものを使う。
-      // ログや記録の失敗がいちばん優先で、次が中断、その次が残った子による不合格
-      const verifyIoError = ioFailure(verifyRes);
+      // 記録の失敗と、出力を最後まで読めなかったことがいちばん優先で、次が中断、その次が残った子による不合格
+      // 時間切れ (締切を過ぎて起動しなかったときを含む) と重なったら、その理由も残す
+      // 起動の失敗と重なったら、エージェントのときと同じく、それも残す
+      const verifyIoError = ioFailure(verifyRes)
+        ? joinReasons(
+            verifyRes.timedOut ? verifyTimeLimitReason : undefined,
+            verifyRes.spawnError ? `検証コマンドを起動できません: ${verifyRes.spawnError}` : undefined,
+            ioFailure(verifyRes),
+          )
+        : undefined;
       const verifyAborted = verifyRes.aborted || opts.signal?.aborted === true;
       const strayFailed =
         !verifyIoError &&
@@ -715,6 +859,8 @@ class TaskRunner {
         verifyExitCode: verifyRes.timedOut || verifyAborted || verifyIoError ? null : verifyRes.exitCode,
         // 終了コードからは分からない失敗の理由は、試行の履歴に残さないと後から分からない
         ...(verifyError ? { error: verifyError } : {}),
+        // 試行を閉じるのと同じ更新で書く。閉じた試行を読んだ側には、ログの状態も見えている
+        verifyLog: logStatusOf(verifyRes),
         endedAt: now(),
       });
       // 検証がファイルを書き換えることもある (フォーマッターなど)。
@@ -732,7 +878,7 @@ class TaskRunner {
       }
 
       const reason = verifyRes.timedOut
-        ? `検証コマンドが、試行の時間上限 (${task.timeoutMinutes} 分) までに終わりませんでした`
+        ? verifyTimeLimitReason
         : verifyRes.exitCode === 0
           ? STRAY_VERIFY
           : `検証コマンドが終了コード ${verifyRes.exitCode} で失敗しました`;

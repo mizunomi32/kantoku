@@ -22,13 +22,15 @@ import { fileURLToPath } from "node:url";
 import { processAlive, Store, VERSION } from "@kantoku/core";
 import {
   type DaemonInfo,
+  DEFAULT_HOST,
+  DEFAULT_MAX_AGENTS,
   daemonFilePath,
   parseStartTime,
   readDaemonFile,
   writeDaemonFile,
 } from "@kantoku/daemon";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { type Io, interruptNote, main } from "../src/cli.ts";
+import { HELP, type Io, main } from "../src/cli.ts";
 import {
   canonicalAddress,
   type DaemonHooks,
@@ -2492,24 +2494,29 @@ describe("daemon ではない相手が、前のポートで待ち受けている
 });
 
 describe("Ctrl-C を受けたときの文", () => {
-  test("run のほかのコマンドでは、エージェントを止めているとは言わない", () => {
-    for (const args of [
-      ["daemon", "status"],
-      ["daemon", "stop", "--repo", "x"],
-      ["daemon", "start"],
-      ["--repo", "x", "daemon", "status"],
-      ["status"],
-    ]) {
-      expect(interruptNote(args)).not.toContain("エージェント");
-      expect(interruptNote(args)).toContain("中断します");
-    }
-    for (const args of [
-      ["run", "kantoku.yaml"],
-      ["--repo", "x", "run", "kantoku.yaml"],
-    ]) {
-      expect(interruptNote(args)).toContain("実行中のエージェントを止めています");
-    }
-  });
+  test.each([
+    ["SIGINT", true],
+    ["SIGTERM", false],
+  ])(
+    "daemon のコマンドは、SIGINT のときだけ中断を伝え、エージェントを止めているとは言わない: %s",
+    async (reason, announced) => {
+      await writeDaemonFile(repo, fakeInfo(process.pid, await closedPort()));
+      const controller = new AbortController();
+      const get: DaemonGet = async () => {
+        controller.abort(reason);
+        throw new Error("中断");
+      };
+      const res = await daemonCli(["status"], { get }, controller.signal);
+      expect(res.code).toBe(130);
+      expect(res.stderr.includes("中断します…（もう一度 Ctrl-C で強制終了）")).toBe(announced);
+      expect(res.stderr).not.toContain("エージェント");
+    },
+  );
+});
+
+test("ヘルプに書いた既定値は、daemon の既定値と同じ", () => {
+  expect(HELP).toContain(`（既定: ${DEFAULT_HOST}。名前は不可）`);
+  expect(HELP).toContain(`エージェントの上限（既定: ${DEFAULT_MAX_AGENTS}）`);
 });
 
 describe("daemon.json のプロセスの見え方 (起動 ID と名前空間のすべての組み合わせ)", () => {

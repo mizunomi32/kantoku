@@ -1,7 +1,14 @@
 import { watch } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "node:path";
-import { attemptLogPath, kantokuDir, type LogKind, type RunRecord } from "@kantoku/core";
+import {
+  attemptLogPath,
+  kantokuDir,
+  type LogKind,
+  type LogState,
+  type LogStatus,
+  type RunRecord,
+} from "@kantoku/core";
 
 /** 1 回に返すログの上限 */
 export const MAX_LOG_CHUNK = 1024 * 1024;
@@ -63,7 +70,10 @@ export interface LogChunk {
 }
 
 /**
- * offset バイト目から最大 limit バイトを読む。ファイルがなければ undefined。
+ * offset バイト目から最大 limit バイトを読む。ファイルがなければ undefined
+ * (置き場を作れず、途中のパスがディレクトリでないときの ENOTDIR も、ファイルがないことに含める)。
+ * 読む権限がない (EACCES / EPERM) ときは、ファイルがあるかどうかを確かめられないので、ないことにはせずに投げる。
+ * 呼び出し側は内部のエラーとして返す (メッセージにパスは入れない)。
  * 末尾の文字が途中で切れているときは、続きが来るまで次の読み出しに回す。
  * ただし final (もう書き足されない) なら、ファイルの最後まで返す (切れた文字は U+FFFD になる)
  */
@@ -77,7 +87,8 @@ export async function readLogChunk(
   try {
     handle = await open(file, "r");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    const { code } = e as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
     throw e;
   }
   try {
@@ -100,6 +111,32 @@ export function attemptFinished(run: RunRecord | undefined, taskId: string, atte
   if (run?.status !== "running") return true;
   const a = run.tasks.find((t) => t.id === taskId)?.attempts.find((x) => x.attempt === attempt);
   return a?.endedAt !== undefined;
+}
+
+/**
+ * API が返すログの状態。記録にある状態 (complete / incomplete / cut) に、記録がないことを表す unknown を加えたもの。
+ * unknown は「分からない」で、完全とは言えない。そのログの書き出しを終えるか、欠けたと分かるまでの間の状態で、
+ * 動いている途中の試行でも、エージェントが終わっていれば agent のログには状態が付き、欠けたと分かればその時点で付く。
+ * 記録の前に親が落ちた試行と、前の版で動かした試行は unknown のまま (落ちる前に記録した状態は残る)
+ */
+export type ApiLogState = LogState | "unknown";
+
+export interface ApiLogStatus {
+  state: ApiLogState;
+  /** complete でも unknown でもないときの理由 */
+  reason?: string;
+}
+
+/** 試行の記録にあるログの状態。記録がなければ unknown */
+export function attemptLogStatus(
+  run: RunRecord | undefined,
+  taskId: string,
+  attempt: number,
+  kind: LogKind,
+): ApiLogStatus {
+  const a = run?.tasks.find((t) => t.id === taskId)?.attempts.find((x) => x.attempt === attempt);
+  const status: LogStatus | undefined = kind === "agent" ? a?.agentLog : a?.verifyLog;
+  return status ?? { state: "unknown" };
 }
 
 /**

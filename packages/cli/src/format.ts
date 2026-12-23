@@ -1,4 +1,12 @@
-import type { OrchestratorEvent, RunRecord, RunSummary, TaskRecord, TaskStatus } from "@kantoku/core";
+import {
+  FINISHED_TASK_STATUSES,
+  type OrchestratorEvent,
+  type RunRecord,
+  type RunSummary,
+  type TaskRecord,
+  type TaskStatus,
+} from "@kantoku/core";
+import { sanitize, sanitizeLine } from "./sanitize.ts";
 
 export const STATUS_LABEL: Record<TaskStatus, string> = {
   pending: "待機中",
@@ -12,7 +20,7 @@ export const STATUS_LABEL: Record<TaskStatus, string> = {
   interrupted: "中断",
 };
 
-const RUN_STATUS_LABEL: Record<RunRecord["status"], string> = {
+export const RUN_STATUS_LABEL: Record<RunRecord["status"], string> = {
   running: "実行中",
   completed: "完了",
   interrupted: "中断",
@@ -26,11 +34,16 @@ export function displayWidth(s: string): number {
     const wide =
       (cp >= 0x1100 && cp <= 0x115f) ||
       (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xa960 && cp <= 0xa97c) ||
       (cp >= 0xac00 && cp <= 0xd7a3) ||
       (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
       (cp >= 0xfe30 && cp <= 0xfe4f) ||
+      (cp >= 0xfe50 && cp <= 0xfe6b) ||
       (cp >= 0xff00 && cp <= 0xff60) ||
       (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x16fe0 && cp <= 0x18d08) ||
+      (cp >= 0x1aff0 && cp <= 0x1b2fb) ||
       (cp >= 0x1f300 && cp <= 0x1faff) ||
       (cp >= 0x20000 && cp <= 0x3fffd);
     w += wide ? 2 : 1;
@@ -38,7 +51,9 @@ export function displayWidth(s: string): number {
   return w;
 }
 
-export function formatTable(rows: string[][]): string {
+/** 表にする。セルは 1 行に収めるので、制御文字と改行は見える形に置き換える */
+export function formatTable(input: string[][]): string {
+  const rows = input.map((r) => r.map(sanitizeLine));
   const cols = Math.max(...rows.map((r) => r.length));
   const widths = Array.from({ length: cols }, (_, c) =>
     Math.max(...rows.map((r) => displayWidth(r[c] ?? ""))),
@@ -57,28 +72,82 @@ function taskCost(t: TaskRecord): number {
   return t.attempts.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
 }
 
+const LOG_KIND_LABEL = { agent: "エージェント", verify: "検証" } as const;
+/**
+ * ログの状態。試行の結果がどうなったかは書かない (結果は、タスクの状態とエラーの欄で示す)。
+ * 書き込みの失敗はふつう結果に影響しないが、失敗を記録できずに止めた試行などでは結果の原因になっている。
+ * 読むのを打ち切った試行はエラーにするが、その結果を記録できずに実行が閉じられると、エラーとは記録されない
+ */
+const LOG_STATE_LABEL = {
+  incomplete: "書き込みに失敗し、欠けているかもしれません",
+  cut: "途中までです（出力を読むのを打ち切りました）",
+} as const;
+
 function formatDiff(t: TaskRecord): string {
   if (!t.diff || t.diff.files === 0) return "-";
   return `${t.diff.files} files +${t.diff.insertions} -${t.diff.deletions}`;
 }
 
+/** 経過時間を「45秒」「3分05秒」「1時間02分」の形にする */
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const p = (n: number) => String(n).padStart(2, "0");
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}時間${p(m)}分`;
+  if (m > 0) return `${m}分${p(s)}秒`;
+  return `${s}秒`;
+}
+
+/**
+ * タスクにかかった時間 (ミリ秒)。最初の試行の開始から、最後の試行の終わりまで (試行の間の時間も含む)。
+ * まだ終わっていないタスクは now まで。now がなければ、終わっていないタスクは undefined
+ * (試行は終わっていても、タスクが終わっていなければ、検証や再試行で時間はまだ進む)
+ */
+export function taskElapsedMs(t: TaskRecord, now?: number): number | undefined {
+  const first = t.attempts[0];
+  const last = t.attempts.at(-1);
+  if (!first || !last) return undefined;
+  if (now === undefined && !FINISHED_TASK_STATUSES.includes(t.status)) return undefined;
+  const start = Date.parse(first.startedAt);
+  const end =
+    last.endedAt !== undefined
+      ? Date.parse(last.endedAt)
+      : FINISHED_TASK_STATUSES.includes(t.status)
+        ? Number.NaN
+        : (now ?? Number.NaN);
+  const ms = end - start;
+  return Number.isFinite(ms) ? Math.max(0, ms) : undefined;
+}
+
+export interface FormatRunOptions {
+  /** 終わっていないタスクの経過時間を測る時刻 (ミリ秒)。既定はいま */
+  now?: number;
+  /** 終わっていないタスクの経過時間を出さない (時間が進むだけで行が変わらないようにする) */
+  freezeRunning?: boolean;
+}
+
 /** 実行結果のまとめ */
-export function formatRun(run: RunRecord): string {
-  const rows = [["タスク", "エージェント", "状態", "試行", "変更", "費用", "ブランチ"]];
+export function formatRun(run: RunRecord, opts: FormatRunOptions = {}): string {
+  const now = opts.freezeRunning ? undefined : (opts.now ?? Date.now());
+  const rows = [["タスク", "エージェント", "状態", "試行", "経過", "変更", "費用", "ブランチ"]];
   for (const t of run.tasks) {
     const cost = taskCost(t);
+    const elapsed = taskElapsedMs(t, now);
     rows.push([
       t.id,
       t.agent,
       STATUS_LABEL[t.status],
       String(t.attempts.length),
+      elapsed === undefined ? "-" : formatDuration(elapsed),
       formatDiff(t),
       cost > 0 ? `$${cost.toFixed(2)}` : "-",
       t.branch,
     ]);
   }
   const lines = [
-    `実行 ${run.id}（${RUN_STATUS_LABEL[run.status]}）  ベース: ${run.baseRef} @ ${run.baseCommit.slice(0, 8)}`,
+    `実行 ${sanitizeLine(run.id)}（${RUN_STATUS_LABEL[run.status]}）  ベース: ${sanitizeLine(run.baseRef)} @ ${sanitizeLine(run.baseCommit.slice(0, 8))}`,
     "",
     formatTable(rows),
   ];
@@ -89,25 +158,40 @@ export function formatRun(run: RunRecord): string {
   const problems = run.tasks.filter((t) => t.error);
   if (problems.length) {
     lines.push("", "エラー:");
-    for (const t of problems) lines.push(`  ${t.id}: ${t.error}`);
+    // エラーの文は記録から来る (git やエージェントの出力を含む)。複数行のことがあるので、改行は残す
+    for (const t of problems) lines.push(`  ${sanitizeLine(t.id)}: ${sanitize(t.error ?? "")}`);
   }
+
+  // 書き込みに失敗しただけならタスクの結果は変わらないので、黙って成功に見せないよう、ここで示す。
+  // 試行の結果にどう関わるかは状態によって違うので、行ごとに書く
+  const logs = run.tasks.flatMap((t) =>
+    t.attempts.flatMap((a) =>
+      (["agent", "verify"] as const).flatMap((kind) => {
+        const log = kind === "agent" ? a.agentLog : a.verifyLog;
+        if (!log || log.state === "complete") return [];
+        const reason = log.reason ? `: ${sanitizeLine(log.reason)}` : "";
+        return [
+          `  ${sanitizeLine(t.id)} 試行 ${a.attempt} の${LOG_KIND_LABEL[kind]}のログは${LOG_STATE_LABEL[log.state]}${reason}`,
+        ];
+      }),
+    ),
+  );
+  if (logs.length) lines.push("", "ログ:", ...logs);
 
   const passed = run.tasks.find((t) => t.status === "passed");
   if (passed) {
-    const base = run.baseCommit.slice(0, 8);
-    lines.push(
-      "",
-      "変更の確認とマージ:",
-      `  git diff ${base}...${passed.branch}`,
-      `  git merge --no-ff ${passed.branch}`,
-    );
+    const base = sanitizeLine(run.baseCommit.slice(0, 8));
+    const branch = sanitizeLine(passed.branch);
+    lines.push("", "変更の確認とマージ:", `  git diff ${base}...${branch}`, `  git merge --no-ff ${branch}`);
     const verified = run.tasks.filter((t) => t.status === "passed" && t.commit);
     if (verified.length) {
       // ブランチは後から動くことがあるので、検証に合格したコミットも示す
       lines.push("", "合格したコミット（ブランチの先頭がこれと違えば、後から変更されています）:");
-      for (const t of verified) lines.push(`  ${t.id}: ${t.commit?.slice(0, 12)}`);
+      for (const t of verified) {
+        lines.push(`  ${sanitizeLine(t.id)}: ${sanitizeLine(t.commit?.slice(0, 12) ?? "")}`);
+      }
     }
-    lines.push("", `片付け: kantoku clean ${run.id}`);
+    lines.push("", `片付け: kantoku clean ${sanitizeLine(run.id)}`);
   }
   return lines.join("\n");
 }
@@ -122,6 +206,11 @@ export function formatRunList(runs: RunSummary[]): string {
 
 /** 実行中の進捗を 1 行で表す。表示しないイベントは undefined */
 export function formatEvent(e: OrchestratorEvent): string | undefined {
+  const text = eventText(e);
+  return text === undefined ? undefined : sanitizeLine(text);
+}
+
+function eventText(e: OrchestratorEvent): string | undefined {
   switch (e.type) {
     case "run.started":
       return `実行 ${e.runId}: ${e.taskCount} 件のタスクを最大 ${e.concurrency} 並列で実行します`;
@@ -131,6 +220,13 @@ export function formatEvent(e: OrchestratorEvent): string | undefined {
       return `[${e.taskId}] 検証中`;
     case "task.retry":
       return `[${e.taskId}] ${e.reason}。再試行します`;
+    case "task.log":
+      return (
+        `[${e.taskId}] 試行 ${e.attempt} の${LOG_KIND_LABEL[e.kind]}のログは${LOG_STATE_LABEL[e.state]}: ${e.reason}` +
+        (e.recordError
+          ? `。このことを記録できないため、この試行をエラーにします（動いているプロセスは止めます）: ${e.recordError}`
+          : "")
+      );
     case "task.finished": {
       const diff =
         e.diff && e.diff.files > 0

@@ -3,7 +3,7 @@ import { once } from "node:events";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
-import { MIGRATIONS, PID_SPAWNING, Store } from "../src/store.ts";
+import { MAX_LOG_REASON_CHARS, MIGRATIONS, normalizeLogReason, PID_SPAWNING, Store } from "../src/store.ts";
 import { tempDir } from "./helpers.ts";
 
 const stores: Store[] = [];
@@ -204,7 +204,7 @@ describe("Store", () => {
     expect(second.getRun("run-1")?.tasks).toHaveLength(2);
 
     const raw = new DatabaseSync(file);
-    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: MIGRATIONS.length });
     expect(raw.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     raw.close();
   });
@@ -525,6 +525,157 @@ describe("Store", () => {
     const check = new DatabaseSync(file);
     expect(check.prepare("PRAGMA user_version").get()).toEqual({ user_version: MIGRATIONS.length });
     check.close();
+  });
+
+  describe("ログの状態", () => {
+    const attempt = (store: Store, task = "a-task") =>
+      store.getRun("run-1")?.tasks.find((t) => t.id === task)?.attempts[0];
+
+    test("記録するまでは無く (分からない)、エージェントと検証を別々に記録する", () => {
+      const store = open();
+      seed(store);
+      store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      expect(attempt(store)).not.toHaveProperty("agentLog");
+      expect(attempt(store)).not.toHaveProperty("verifyLog");
+
+      store.updateAttempt("run-1", "a-task", 1, { agentLog: { state: "complete" } });
+      expect(attempt(store)?.agentLog).toEqual({ state: "complete" });
+      expect(attempt(store)).not.toHaveProperty("verifyLog");
+
+      store.updateAttempt("run-1", "a-task", 1, {
+        verifyLog: { state: "incomplete", reason: "ENOSPC: no space left on device" },
+        verifyExitCode: 0,
+      });
+      expect(attempt(store)).toMatchObject({
+        agentLog: { state: "complete" },
+        verifyLog: { state: "incomplete", reason: "ENOSPC: no space left on device" },
+        verifyExitCode: 0,
+      });
+    });
+
+    test("悪い方の状態を残す (complete < incomplete < cut)。cut は incomplete で隠さず、complete で失敗を消さない", () => {
+      const store = open();
+      seed(store);
+      store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      const set = (agentLog: { state: "complete" | "incomplete" | "cut"; reason?: string }) => {
+        store.updateAttempt("run-1", "a-task", 1, { agentLog });
+        return attempt(store)?.agentLog;
+      };
+      expect(set({ state: "complete" })).toEqual({ state: "complete" });
+      expect(set({ state: "incomplete", reason: "EIO" })).toEqual({ state: "incomplete", reason: "EIO" });
+      expect(set({ state: "complete" })).toEqual({ state: "incomplete", reason: "EIO" });
+      // incomplete のあとの cut は、cut に上がる
+      expect(set({ state: "cut", reason: "子が残った" })).toEqual({ state: "cut", reason: "子が残った" });
+      // cut のあとの incomplete や complete では、cut のままにする
+      expect(set({ state: "incomplete", reason: "ENOSPC" })).toEqual({ state: "cut", reason: "子が残った" });
+      expect(set({ state: "complete" })).toEqual({ state: "cut", reason: "子が残った" });
+      // 同じ cut なら、新しい理由 (重なった原因をそろえたもの) に替える
+      expect(set({ state: "cut", reason: "子が残った（ログの書き込みにも失敗しました: ENOSPC）" })).toEqual({
+        state: "cut",
+        reason: "子が残った（ログの書き込みにも失敗しました: ENOSPC）",
+      });
+      // 検証のログには及ばない
+      expect(attempt(store)).not.toHaveProperty("verifyLog");
+    });
+
+    test("理由の NUL は替えて記録し、NUL のところで切れない", () => {
+      const store = open();
+      seed(store);
+      store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("run-1", "a-task", 1, { agentLog: { state: "incomplete", reason: "前\0後" } });
+      expect(attempt(store)?.agentLog).toEqual({ state: "incomplete", reason: "前\uFFFD後" });
+    });
+
+    test("長すぎる理由は上限で切り、切ったことが分かる印を付ける", () => {
+      const store = open();
+      seed(store);
+      store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("run-1", "a-task", 1, {
+        agentLog: { state: "incomplete", reason: "あ".repeat(MAX_LOG_REASON_CHARS + 1) },
+        verifyLog: { state: "cut", reason: "い".repeat(MAX_LOG_REASON_CHARS) },
+      });
+      expect(attempt(store)?.agentLog?.reason).toBe(`${"あ".repeat(MAX_LOG_REASON_CHARS)}…（以下略）`);
+      // ちょうど上限なら切らない
+      expect(attempt(store)?.verifyLog?.reason).toBe("い".repeat(MAX_LOG_REASON_CHARS));
+      // サロゲートペアの途中では切らない
+      const cut = normalizeLogReason("🙂".repeat(MAX_LOG_REASON_CHARS + 1)) as string;
+      expect(cut).toBe(`${"🙂".repeat(MAX_LOG_REASON_CHARS)}…（以下略）`);
+    });
+
+    test("空の理由は記録せず、理由なしにする", () => {
+      const store = open();
+      seed(store);
+      store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.updateAttempt("run-1", "a-task", 1, { agentLog: { state: "incomplete", reason: "" } });
+      expect(attempt(store)?.agentLog).toEqual({ state: "incomplete" });
+      expect(store.db.prepare("SELECT agent_log_reason AS r FROM attempts").get()).toEqual({ r: null });
+    });
+
+    test("版 3 の DB を移行しても行は残り、前からある試行のログの状態は「分からない」のままにする", async () => {
+      const dir = await tempDir("store");
+      const file = path.join(dir, "kantoku.db");
+      // 版 3 の DB を作り、その版の列だけで実行・タスク・試行を入れる
+      const raw = new DatabaseSync(file);
+      for (const sql of MIGRATIONS.slice(0, 3)) raw.exec(sql);
+      raw.exec("PRAGMA user_version = 3");
+      raw.exec(`
+        INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at, ended_at, pid, claimed_at)
+          VALUES ('old-run', '/repo', 'main', 'abc123', '/repo/k.yaml', 1, 'completed', '2026-12-01T10:00:00.000Z', '2026-12-01T11:00:00.000Z', 42, '2026-12-01T10:00:01.000Z');
+        INSERT INTO tasks (run_id, id, position, agent, status, branch, worktree, created, commit_sha, error)
+          VALUES ('old-run', 't', 0, 'claude', 'error', 'kantoku/old-run/t', '/wt/t', 1, 'def456', 'ログを書き込めません: ENOSPC');
+        INSERT INTO attempts (run_id, task_id, attempt, started_at, ended_at, agent_exit_code, timed_out, verify_exit_code, verify_ran, cost_usd, session_id, summary, error, pid)
+          VALUES ('old-run', 't', 1, '2026-12-01T10:00:02.000Z', '2026-12-01T10:30:00.000Z', 0, 0, 1, 1, 0.5, 'sess', '要約', NULL, 77),
+                 ('old-run', 't', 2, '2026-12-01T10:30:01.000Z', '2026-12-01T11:00:00.000Z', NULL, 0, NULL, 0, NULL, NULL, NULL, 'ログを書き込めません: ENOSPC', 78);
+      `);
+      raw.close();
+
+      const store = open(file);
+      const run = store.getRun("old-run");
+      expect(run).toMatchObject({ status: "completed", pid: 42, claimedAt: "2026-12-01T10:00:01.000Z" });
+      const task = run?.tasks[0];
+      expect(task).toMatchObject({ status: "error", created: true, commit: "def456" });
+      expect(task?.attempts).toEqual([
+        {
+          attempt: 1,
+          startedAt: "2026-12-01T10:00:02.000Z",
+          endedAt: "2026-12-01T10:30:00.000Z",
+          agentExitCode: 0,
+          timedOut: false,
+          verifyExitCode: 1,
+          costUsd: 0.5,
+          sessionId: "sess",
+          summary: "要約",
+          pid: 77,
+        },
+        {
+          attempt: 2,
+          startedAt: "2026-12-01T10:30:01.000Z",
+          endedAt: "2026-12-01T11:00:00.000Z",
+          agentExitCode: null,
+          timedOut: false,
+          error: "ログを書き込めません: ENOSPC",
+          pid: 78,
+        },
+      ]);
+      // 移行したあとは、前からある試行にも記録できる
+      store.updateAttempt("old-run", "t", 2, { agentLog: { state: "incomplete", reason: "ENOSPC" } });
+      expect(store.getRun("old-run")?.tasks[0]?.attempts[1]?.agentLog).toEqual({
+        state: "incomplete",
+        reason: "ENOSPC",
+      });
+      const check = new DatabaseSync(file);
+      expect(check.prepare("PRAGMA user_version").get()).toEqual({ user_version: MIGRATIONS.length });
+      check.close();
+    });
+
+    test("知らない値が入っていても complete とは読まない", () => {
+      const store = open();
+      seed(store);
+      store.startAttempt("run-1", "a-task", 1, "2026-12-20T10:01:00.000Z");
+      store.db.exec("UPDATE attempts SET agent_log_state = 'truncated', verify_log_state = ''");
+      expect(attempt(store)).not.toHaveProperty("agentLog");
+      expect(attempt(store)).not.toHaveProperty("verifyLog");
+    });
   });
 
   test("forRepo はリポジトリの .kantoku/kantoku.db を使う", async () => {

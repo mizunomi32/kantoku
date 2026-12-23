@@ -1,0 +1,46 @@
+/**
+ * 端末に出すと表示を乗っ取れる文字か。
+ * C0 の制御文字 (ESC・BEL・CR・BS など)、DEL、C1 の制御文字 (U+0080〜U+009F)、
+ * 文字の並びの向きを変える文字 (U+202A〜U+202E、U+2066〜U+2069)。タブと改行は含めない
+ */
+function unsafe(code: number): boolean {
+  return (
+    (code < 0x20 && code !== 0x09 && code !== 0x0a) ||
+    (code >= 0x7f && code <= 0x9f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
+function visible(code: number): string {
+  if (code === 0x0a) return "\\n";
+  if (code === 0x0d) return "\\r";
+  return code <= 0xff
+    ? `\\x${code.toString(16).padStart(2, "0")}`
+    : `\\u${code.toString(16).padStart(4, "0")}`;
+}
+
+function replace(text: string, keepNewline: boolean): string {
+  let out = "";
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (!unsafe(code) && (keepNewline || code !== 0x0a)) continue;
+    out += text.slice(from, i) + visible(code);
+    from = i + 1;
+  }
+  return from === 0 ? text : out + text.slice(from);
+}
+
+/**
+ * CLI の外から来た文字列 (エージェントの出力、記録、daemon の応答、daemon.json) を、人が読む形で端末に出す前に通す。
+ * 制御文字などを、見える形 (\x1b など) に置き換える。タブと改行はそのまま
+ */
+export function sanitize(text: string): string {
+  return replace(text, true);
+}
+
+/** sanitize と同じ。1 行に収めるもの (表のセル、1 行の注意) 用に、改行も見える形にする */
+export function sanitizeLine(text: string): string {
+  return replace(text, false);
+}

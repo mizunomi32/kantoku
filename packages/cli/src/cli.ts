@@ -15,27 +15,11 @@ import {
   Store,
   VERSION,
 } from "@kantoku/core";
-import { DEFAULT_HOST, DEFAULT_MAX_AGENTS } from "@kantoku/daemon";
-import { type DaemonHooks, daemonStart, daemonStatus, daemonStop, hostOption } from "./daemon.ts";
 import { formatEvent, formatRun, formatRunList, formatTable } from "./format.ts";
+import type { Io } from "./io.ts";
+import { sanitize } from "./sanitize.ts";
 
-export interface Io {
-  stdout: (s: string) => void;
-  stderr: (s: string) => void;
-  /** 相対パスの基準 */
-  cwd: string;
-  /** Ctrl-C などで中断するためのシグナル */
-  signal?: AbortSignal;
-  /** 呼び出し側が掛けている SIGINT / SIGTERM の処理を外す。フォアグラウンドの daemon が自分で受けるため */
-  releaseSignals?: () => void;
-  /** daemon のコマンドの待ち時間などの調整。テストや組み込みのためのもの */
-  daemon?: DaemonHooks;
-  /**
-   * ディレクトリごとの、それを使っているプロセスの pid。確かめられない環境では undefined。
-   * 省略すると core の processesUsingDirs (テストで差し替える)
-   */
-  processesUsingDirs?: (dirs: string[]) => Map<string, number[]> | undefined;
-}
+export type { Io, Timing } from "./io.ts";
 
 export const HELP = `kantoku ${VERSION} — コーディングエージェントを git worktree で並列に動かすオーケストレーター
 
@@ -43,6 +27,8 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   kantoku init [file]              タスクファイルの雛形を作る（既定: kantoku.yaml）
   kantoku run <file>               タスクファイルのタスクを実行する
   kantoku status [runId]           実行の結果を表示する（runId を省略すると最新）
+  kantoku status --watch [runId]   実行が終わるまで、状態を表示し続ける（Ctrl-C で終了）
+  kantoku logs <taskId>            タスクの試行のログを表示する（既定: 最新の実行の、最新の試行）
   kantoku list                     過去の実行を一覧する
   kantoku clean <runId>            実行で作った worktree を片付ける
   kantoku daemon start             daemon（実行を管理し、API を配信する常駐プロセス）を起動する
@@ -52,16 +38,23 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
 オプション:
   -j, --concurrency <n>   run: 同時に動かすエージェントの数（タスクファイルの値を上書き）
   --dry-run               run: 実行せずに計画だけ表示する
-  --repo <dir>            status / list / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
+  --repo <dir>            status / logs / list / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
   --json                  status / daemon status: JSON で出力する
+  -w, --watch             status: 表示し続ける。端末では画面を描き直し、パイプでは変わった行だけを追記する
+  --run <runId>           logs: 対象の実行（既定: 最新）
+  --attempt <n>           logs: 対象の試行（既定: 最新）
+  --verify                logs: エージェントのログの代わりに、検証コマンドのログを表示する
+  -f, --follow            logs: 試行が終わるまで、追記される分を表示し続ける（Ctrl-C で終了）
+  --raw                   logs: 整形も、制御文字の置き換えもせずに、ファイルの中身のまま表示する
+                          （付けないときは、どのログでも、色などのエスケープを \\x1b のような見える形にする）
   -n, --limit <n>         list: 表示する件数（既定: 20）
   --delete-branches       clean: ブランチも削除する
   --force                 clean: 実行中の記録や、コミットしていない変更、worktree を使っているプロセスがあっても片付ける
                           （使っているプロセスがあれば、pid を警告として表示する）
   --foreground            daemon start: バックグラウンドにせず、その場で動かす（systemd など向け）
-  --host <address>        daemon start: 待ち受ける IP アドレス（既定: ${DEFAULT_HOST}。名前は不可）
+  --host <address>        daemon start: 待ち受ける IP アドレス（既定: 127.0.0.1。名前は不可）
   --port <n>              daemon start: 待ち受けるポート（既定: 空いているポート）
-  --max-agents <n>        daemon start: 同時に動かすエージェントの上限（既定: ${DEFAULT_MAX_AGENTS}）
+  --max-agents <n>        daemon start: 同時に動かすエージェントの上限（既定: 3）
   -h, --help              このヘルプを表示する
   -v, --version           バージョンを表示する
 
@@ -69,6 +62,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   0  成功（run はすべてのタスクが成功）
   1  エラー（設定の誤り、git の失敗など）。daemon status は daemon が動いていないとき
   2  run で成功しなかったタスクがある
+  130  Ctrl-C で中断した
 `;
 
 export const TEMPLATE = `# kantoku のタスクファイル
@@ -137,30 +131,20 @@ async function openStore(repo: string): Promise<Store | undefined> {
   return (await exists(file)) ? new Store(file) : undefined;
 }
 
-/**
- * Ctrl-C を受けたときに出す文。エージェントを動かすのは run だけなので、ほかのコマンドでは、エージェントを止めているとは言わない。
- * 引数の解釈はまだなので、コマンドより前に値を取るオプションがあってもよいよう、単語があるかだけを見る
- */
-export function interruptNote(args: string[]): string {
-  return args.includes("run") && !args.includes("daemon")
-    ? "中断します。実行中のエージェントを止めています…（もう一度 Ctrl-C で強制終了）"
-    : "中断します…（もう一度 Ctrl-C で強制終了）";
-}
-
 export async function main(argv: string[], io: Io): Promise<number> {
   try {
     return await dispatch(argv, io);
   } catch (e) {
     if (e instanceof UsageError) {
-      io.stderr(`${e.message}\n\n${HELP}`);
+      io.stderr(`${sanitize(e.message)}\n\n${HELP}`);
       return 1;
     }
     if (e instanceof ConfigError || e instanceof GitError) {
-      io.stderr(`エラー: ${e.message}\n`);
+      io.stderr(`エラー: ${sanitize(e.message)}\n`);
       return 1;
     }
     if (e instanceof TypeError && "code" in e && String(e.code).startsWith("ERR_PARSE_ARGS")) {
-      io.stderr(`${e.message}\n\n${HELP}`);
+      io.stderr(`${sanitize(e.message)}\n\n${HELP}`);
       return 1;
     }
     throw e;
@@ -181,6 +165,12 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       limit: { type: "string", short: "n" },
       "delete-branches": { type: "boolean" },
       force: { type: "boolean" },
+      watch: { type: "boolean", short: "w" },
+      run: { type: "string" },
+      attempt: { type: "string" },
+      verify: { type: "boolean" },
+      follow: { type: "boolean", short: "f" },
+      raw: { type: "boolean" },
       foreground: { type: "boolean" },
       host: { type: "string" },
       port: { type: "string" },
@@ -188,6 +178,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     },
   });
   const [command, arg, ...rest] = positionals;
+  // 記録・git・タスクファイルから来る文字列を含むので、制御文字を見える形にしてから出す。
+  // 画面を描き直す status --watch と、ファイルの中身を出す logs には、io をそのまま渡す
+  const out = (text: string) => io.stdout(sanitize(text));
+  const err = (text: string) => io.stderr(sanitize(text));
   if (values.version) {
     io.stdout(`${VERSION}\n`);
     return 0;
@@ -205,13 +199,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     case "init": {
       const file = resolve(arg ?? "kantoku.yaml");
       if (await exists(file)) {
-        io.stderr(`${path.relative(io.cwd, file)} はすでにあります\n`);
+        err(`${path.relative(io.cwd, file)} はすでにあります\n`);
         return 1;
       }
       await writeFile(file, TEMPLATE);
-      io.stdout(
-        `${path.relative(io.cwd, file)} を作りました。タスクを書いて kantoku run で実行してください。\n`,
-      );
+      out(`${path.relative(io.cwd, file)} を作りました。タスクを書いて kantoku run で実行してください。\n`);
       return 0;
     }
 
@@ -227,34 +219,77 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         for (const t of config.tasks) {
           rows.push([t.id, t.agent, t.verify ?? "-", String(t.retries), `${t.timeoutMinutes} 分`]);
         }
-        io.stdout(`リポジトリ: ${config.repo}\nベース: ${config.base}\n並列数: ${config.concurrency}\n\n`);
-        io.stdout(`${formatTable(rows)}\n`);
+        out(`リポジトリ: ${config.repo}\nベース: ${config.base}\n並列数: ${config.concurrency}\n\n`);
+        out(`${formatTable(rows)}\n`);
         return 0;
       }
 
+      // Ctrl-C のときだけ、止めていることを伝える (止まるまで少しかかるため)
+      const onAbort = () => {
+        if (io.signal?.reason === "SIGINT") {
+          err("\n中断します。実行中のエージェントを止めています…（もう一度 Ctrl-C で強制終了）\n");
+        }
+      };
+      io.signal?.addEventListener("abort", onAbort, { once: true });
       const record = await runTasks(config, {
         taskFile: file,
         ...(io.signal ? { signal: io.signal } : {}),
         onEvent: (e) => {
           const line = formatEvent(e);
-          if (line) io.stderr(`${timestamp()} ${line}\n`);
+          if (line) err(`${timestamp()} ${line}\n`);
         },
-      });
-      io.stdout(`\n${formatRun(record)}\n`);
+      }).finally(() => io.signal?.removeEventListener("abort", onAbort));
+      out(`\n${formatRun(record)}\n`);
       return record.tasks.every((t) => t.status === "passed") ? 0 : 2;
     }
 
     case "status": {
-      const store = await openStore(await targetRepo());
+      const repo = await targetRepo();
+      const store = await openStore(repo);
       try {
         const runId = arg ?? store?.latestRunId();
         const record = runId ? store?.getRun(runId) : undefined;
-        if (!record) {
-          io.stderr(arg ? `実行 ${arg} は見つかりません\n` : "実行の履歴がありません\n");
+        if (!record || !store) {
+          err(arg ? `実行 ${arg} は見つかりません\n` : "実行の履歴がありません\n");
           return 1;
         }
-        io.stdout(values.json ? `${JSON.stringify(record, null, 2)}\n` : `${formatRun(record)}\n`);
+        if (values.watch) {
+          if (values.json) throw new UsageError("--watch と --json は一緒に使えません");
+          const { watchStatus } = await import("./watch.ts");
+          return await watchStatus({ repo, store, runId: record.id, io });
+        }
+        // --json は機械向けなので、そのまま出す
+        if (values.json) io.stdout(`${JSON.stringify(record, null, 2)}\n`);
+        else out(`${formatRun(record)}\n`);
         return 0;
+      } finally {
+        store?.close();
+      }
+    }
+
+    case "logs": {
+      if (!arg) throw new UsageError("タスク ID を指定してください: kantoku logs <taskId>");
+      const attempt = positiveInt(values.attempt, "--attempt");
+      if (values.run === "") throw new UsageError("--run には実行 ID を指定してください");
+      const repo = await targetRepo();
+      const store = await openStore(repo);
+      try {
+        if (!store) {
+          err("実行の履歴がありません\n");
+          return 1;
+        }
+        const { showLogs } = await import("./logs.ts");
+        return await showLogs({
+          repo,
+          store,
+          taskId: arg,
+          ...(values.run !== undefined ? { runId: values.run } : {}),
+          ...(attempt !== undefined ? { attempt } : {}),
+          kind: values.verify ? "verify" : "agent",
+          follow: values.follow === true,
+          raw: values.raw === true,
+          io,
+        });
       } finally {
         store?.close();
       }
@@ -265,7 +300,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       const store = await openStore(await targetRepo());
       try {
         const runs = store?.listRuns(limit) ?? [];
-        io.stdout(runs.length ? `${formatRunList(runs)}\n` : "実行の履歴がありません\n");
+        out(runs.length ? `${formatRunList(runs)}\n` : "実行の履歴がありません\n");
         return 0;
       } finally {
         store?.close();
@@ -279,11 +314,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       try {
         const record = store?.getRun(arg);
         if (!record) {
-          io.stderr(`実行 ${arg} は見つかりません\n`);
+          err(`実行 ${arg} は見つかりません\n`);
           return 1;
         }
         if (record.status === "running" && !values.force) {
-          io.stderr(
+          err(
             `実行 ${arg} は実行中として記録されています。止まっているなら --force を付けて実行してください\n`,
           );
           return 1;
@@ -318,7 +353,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           // 既存のブランチや worktree と衝突して作れなかったタスクは、他人のものなので消さない
           if (!t.created) {
             if (await exists(t.worktree)) {
-              io.stdout(`kantoku が作ったものではないので残します: ${path.relative(repo, t.worktree)}\n`);
+              out(`kantoku が作ったものではないので残します: ${path.relative(repo, t.worktree)}\n`);
             }
             continue;
           }
@@ -329,11 +364,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
             if (values.force) {
               // --force は消す。ただし、プロセスがまだ書き込んでいるかもしれないことは伝える
               if (users.length) {
-                io.stderr(
+                err(
                   `警告: 使っているプロセスがあるまま消します: ${rel}（pid ${users.join(", ")}。まだ動いていて、書き込みを続けるかもしれません。確かめて止めてください）\n`,
                 );
               } else if (unverified) {
-                io.stderr(
+                err(
                   `警告: プロセスが残っていないことを確かめられないまま消します: ${rel}（動かしていたプロセスが落ちたあとに閉じた実行です。エージェントや検証のプロセスが残っていないか確かめてください）\n`,
                 );
               }
@@ -341,20 +376,20 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
               const suspect = users.length > 0 || unverified;
               if (dirty.get(t.worktree)) {
                 // プロセスの理由もあるときは、--force の案内はそちらに 1 度だけ、注意と一緒に書く
-                io.stderr(
+                err(
                   `コミットしていない変更があるので残します: ${rel}${suspect ? "" : "（消すときは --force を付けてください）"}\n`,
                 );
               }
               const unreadableReason = unreadable.get(t.worktree);
               if (unreadableReason !== undefined) {
-                io.stderr(`変更の有無を確かめられないので残します: ${rel}（${unreadableReason}）\n`);
+                err(`変更の有無を確かめられないので残します: ${rel}（${unreadableReason}）\n`);
               }
               if (users.length) {
-                io.stderr(
+                err(
                   `使っているプロセスがあるので残します: ${rel}（pid ${users.join(", ")}。先にプロセスを止めてから、やり直してください。--force はプロセスを止めずに worktree を消します。プロセスは書き込みを続けるかもしれず、コミットしていない変更も確かめずに消します）\n`,
                 );
               } else if (unverified) {
-                io.stderr(
+                err(
                   `プロセスが残っていないことを確かめられないので残します: ${rel}（動かしていたプロセスが落ちたあとに閉じた実行です。エージェントや検証のプロセスが止まっていることを確かめてから --force を付けてください。--force はコミットしていない変更も確かめずに消します）\n`,
                 );
               }
@@ -367,26 +402,26 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
             try {
               await removeWorktree(repo, t.worktree, { force: values.force === true });
             } catch (e) {
-              io.stderr(
+              err(
                 `削除できないので残します: ${path.relative(repo, t.worktree)}（${e instanceof Error ? e.message : String(e)}。消すときは --force を付けてください）\n`,
               );
               kept = true;
               continue;
             }
-            io.stdout(`worktree を削除: ${path.relative(repo, t.worktree)}\n`);
+            out(`worktree を削除: ${path.relative(repo, t.worktree)}\n`);
           }
           if (values["delete-branches"]) {
             const found = await git(repo, ["branch", "--list", "--", t.branch]);
             if (found) {
               await deleteBranch(repo, t.branch);
-              io.stdout(`ブランチを削除: ${t.branch}\n`);
+              out(`ブランチを削除: ${t.branch}\n`);
             }
           }
         }
         // prune は、中を読めない worktree の登録 (index や HEAD を含む) も消す。残すと伝えたものを使えなくしないよう、行わない
         if (!unreadable.size) await git(repo, ["worktree", "prune"]);
         if (!values["delete-branches"]) {
-          io.stdout("ブランチは残しています。消すときは --delete-branches を付けてください\n");
+          out("ブランチは残しています。消すときは --delete-branches を付けてください\n");
         }
         return kept ? 1 : 0;
       } finally {
@@ -395,35 +430,40 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     }
 
     case "daemon": {
-      switch (arg) {
-        case "start": {
-          const port = portNumber(values.port);
-          const maxAgents = positiveInt(values["max-agents"], "--max-agents");
-          if (values.host === "") throw new UsageError("--host を指定してください");
-          // 名前とゾーン付きのアドレスは、あとで daemon につなぐ先を 1 つに決められないので受け付けない
-          const host = values.host === undefined ? undefined : hostOption(values.host);
-          if (host && "error" in host) throw new UsageError(host.error);
-          return daemonStart(
-            await targetRepo(),
-            {
-              foreground: values.foreground === true,
-              ...(host ? { host: host.host } : {}),
-              ...(port !== undefined ? { port } : {}),
-              ...(maxAgents !== undefined ? { maxAgents } : {}),
-            },
-            io,
-          );
-        }
-        case "stop":
-          return daemonStop(await targetRepo(), io);
-        case "status":
-          return daemonStatus(await targetRepo(), values.json === true, io);
-        default:
-          throw new UsageError(
-            arg
-              ? `不明なコマンドです: daemon ${arg}`
-              : "start / stop / status のどれかを指定してください: kantoku daemon <start|stop|status>",
-          );
+      if (arg !== "start" && arg !== "stop" && arg !== "status") {
+        throw new UsageError(
+          arg
+            ? `不明なコマンドです: daemon ${arg}`
+            : "start / stop / status のどれかを指定してください: kantoku daemon <start|stop|status>",
+        );
+      }
+      const { daemonStart, daemonStatus, daemonStop, hostOption } = await import("./daemon.ts");
+      // Ctrl-C のときだけ、受けたことを伝える。フォアグラウンドの daemon は、シグナルを自分で受ける (releaseSignals)
+      const onAbort = () => {
+        if (io.signal?.reason === "SIGINT") err("\n中断します…（もう一度 Ctrl-C で強制終了）\n");
+      };
+      io.signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        if (arg === "stop") return await daemonStop(await targetRepo(), io);
+        if (arg === "status") return await daemonStatus(await targetRepo(), values.json === true, io);
+        const port = portNumber(values.port);
+        const maxAgents = positiveInt(values["max-agents"], "--max-agents");
+        if (values.host === "") throw new UsageError("--host を指定してください");
+        // 名前とゾーン付きのアドレスは、あとで daemon につなぐ先を 1 つに決められないので受け付けない
+        const host = values.host === undefined ? undefined : hostOption(values.host);
+        if (host && "error" in host) throw new UsageError(host.error);
+        return await daemonStart(
+          await targetRepo(),
+          {
+            foreground: values.foreground === true,
+            ...(host ? { host: host.host } : {}),
+            ...(port !== undefined ? { port } : {}),
+            ...(maxAgents !== undefined ? { maxAgents } : {}),
+          },
+          io,
+        );
+      } finally {
+        io.signal?.removeEventListener("abort", onAbort);
       }
     }
 
