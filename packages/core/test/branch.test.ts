@@ -734,12 +734,27 @@ describe("merge がぶつかったまま終わったとき", () => {
     expect(await rev(BRANCH)).toBe(await rev("main"));
   });
 
-  test("UTF-16 で置いたファイルに残った印にも気づく", async () => {
-    await writeFile(path.join(repo, ".gitattributes"), "f working-tree-encoding=UTF-16LE\n");
+  describe.each([
+    ["置いてある", ""],
+    ["sparse-checkout の範囲の外で、置かれていない", "git sparse-checkout set --no-cone /only/;"],
+  ])("UTF-16 で置くファイル (.gitattributes は%s)", (_name, before) => {
     const utf16 = (text: string) => Buffer.from(text, "utf16le");
-    const t = await merge("true", [utf16("base\n"), utf16("main\n"), utf16("side\n")]);
-    expect(t.status).toBe("error");
-    expect(t.error).toContain("解決していない競合の印");
+    const versions = [utf16("base\n"), utf16("main\n"), utf16("side\n")];
+    beforeEach(() => writeFile(path.join(repo, ".gitattributes"), "f working-tree-encoding=UTF-16LE\n"));
+
+    test("残った印にも気づく", async () => {
+      const t = await merge("true", versions, { before });
+      expect(t.status).toBe("error");
+      expect(t.error).toContain("解決していない競合の印");
+      expect(await git(repo, ["ls-files", "--", ".gitattributes"])).toBe(".gitattributes");
+    });
+
+    test("解決していればコミットし、.gitattributes は消さない", async () => {
+      const t = await merge("printf 'both\\n' | iconv -f UTF-8 -t UTF-16LE > f", versions, { before });
+      expect(t.status).toBe("passed");
+      expect(await git(repo, ["show", `${BRANCH}:f`])).toBe("both");
+      expect(await git(repo, ["ls-tree", "--name-only", BRANCH])).toBe(".gitattributes\nREADME.md\nf");
+    });
   });
 
   test.skipIf(process.platform !== "linux")("名前が UTF-8 でないファイルに残った印にも気づく", async () => {

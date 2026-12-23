@@ -423,7 +423,8 @@ async function indexFiles(run: RunGit, args: string[], env?: NodeJS.ProcessEnv) 
  * git add を忘れただけなら、印は残っていない。ぶつかったどちらかの版に同じ行が同じ数だけあれば、
  * もとからファイルの中身だった行 (Git の説明やテストのデータなど) なので、印とはみなさない。
  * ファイルは、競合したパスだけの索引に git add して、リポジトリに入る形で比べる
- * (フィルターや文字コード、改行の変換の影響を受けず、もとの索引も変えない)
+ * (フィルターや文字コード、改行の変換の影響を受けず、もとの索引も変えない)。
+ * worktree に置かれていない .gitattributes は、Git が索引から読むので、それも入れておく
  */
 async function unresolvedPaths(gitDir: string, run: RunGit): Promise<string[]> {
   const unmerged = await indexFiles(run, ["-u"]);
@@ -431,10 +432,27 @@ async function unresolvedPaths(gitDir: string, run: RunGit): Promise<string[]> {
   const only = { GIT_INDEX_FILE: path.join(gitDir, `kantoku-index-${randomUUID()}`) };
   let files: Awaited<ReturnType<typeof indexFiles>>;
   try {
-    const input = unmerged.map((e) => `${e.entry}\0`).join("");
-    await run(["update-index", "-z", "--index-info"], only, { input, encoding: "latin1" });
+    const attributes = (await indexFiles(run, ["-s", "--", ":(glob)**/.gitattributes"])).filter(
+      (e) => e.stage === "0",
+    );
+    const list = (lines: string[]): GitIo => ({
+      input: lines.map((line) => `${line}\0`).join(""),
+      encoding: "latin1",
+    });
+    await run(
+      ["update-index", "-z", "--index-info"],
+      only,
+      list([...attributes, ...unmerged].map((e) => e.entry)),
+    );
+    // 置かれていないものを、下の add で、消されたことにしない
+    await run(
+      ["update-index", "-z", "--skip-worktree", "--stdin"],
+      only,
+      list(attributes.map((e) => e.name)),
+    );
     await addAll((args) => run(args, only), "-u");
-    files = await indexFiles(run, ["-s"], only);
+    const conflicted = new Set(unmerged.map((e) => e.name));
+    files = (await indexFiles(run, ["-s"], only)).filter((e) => conflicted.has(e.name));
   } finally {
     await rm(only.GIT_INDEX_FILE, { force: true });
   }
