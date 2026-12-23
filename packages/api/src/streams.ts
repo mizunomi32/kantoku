@@ -49,6 +49,7 @@ export function watchConnection(env: unknown, stallMs: number, onClose: () => vo
   // 大きな書き込みの途中でも、少しでも進んでいれば、Node は時間切れにせずに測り直す。
   // 応答に timeout の受け手がなければ、Node は送るものがなくても切るので、必ず付ける
   outgoing.on("timeout", onTimeout);
+  // 応答が終わったあとも、パイプラインで続く要求には残る。daemon は、どの接続にも同じ時間を付けているので、戻さない
   socket.setTimeout(stallMs);
   return true;
 }

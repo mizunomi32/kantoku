@@ -1,3 +1,4 @@
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { attemptLogPath } from "@kantoku/core";
@@ -419,6 +420,101 @@ describe("daemon の API", () => {
     expect(await status()).toBe(429);
     socket.destroy();
     await freed();
+  });
+
+  describe("ふつうの接続の上限", () => {
+    /** 切れたことを closed で見られる接続を開く */
+    async function connection(request?: string) {
+      const socket = connect(daemon.info.port, "127.0.0.1");
+      sockets.push(socket);
+      const state = { socket, received: "", closed: false };
+      socket.on("error", () => {});
+      socket.on("close", () => {
+        state.closed = true;
+      });
+      await new Promise<void>((resolve) => socket.once("connect", () => resolve()));
+      if (request !== undefined) {
+        // 応答の始まりだけを受け取って、読むのをやめる
+        await new Promise<void>((resolve) => {
+          socket.once("data", (data) => {
+            socket.pause();
+            state.received = String(data);
+            resolve();
+          });
+          socket.write(request);
+        });
+        expect(state.received).toContain(" 200 ");
+      }
+      return state;
+    }
+    type Connection = Awaited<ReturnType<typeof connection>>;
+    /** 1 MiB の応答を続けて頼む。合わせると、読まない相手との間のバッファーには収まらない */
+    const PIPELINED = 20;
+    const get = (route: string, token: string) =>
+      `GET ${route} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n\r\n`.repeat(PIPELINED);
+    async function restart(options: { maxConnections?: number; connectionTimeoutMs?: number }) {
+      await daemon.stop();
+      daemon = await startDaemon({ repo, killGraceMs: 200, log: () => {}, ...options });
+      auth = { Authorization: `Bearer ${daemon.info.token}` };
+    }
+
+    test("上限を超えると古いものから切り、すべてを許すトークンの操作はいつでも届く", async () => {
+      const route = (await finishedLog(LARGE)).replace("?follow=1", "");
+      await restart({ maxConnections: 4 });
+      const { runId } = (await (await submit({ config: yaml("exec sleep 30") })).json()) as {
+        runId: string;
+      };
+      // 参照用のトークンで応答を読まない接続と、トークンを示さない接続を、上限より多く溜める
+      const unread: Connection[] = [];
+      for (let i = 0; i < 6; i++) unread.push(await connection(get(route, daemon.info.readToken ?? "")));
+      const silent: Connection[] = [];
+      for (let i = 0; i < 6; i++) silent.push(await connection());
+      const cancelled = await fetch(`${daemon.url}/api/runs/${runId}/cancel`, {
+        method: "POST",
+        headers: auth,
+      });
+      expect(cancelled.status).toBe(202);
+      // 読むのをやめた側でも、溜まった分を読めば切れたことが分かる
+      for (const { socket } of unread) socket.resume();
+      const open = () => [...unread, ...silent].filter((c) => !c.closed).length;
+      await vi.waitFor(() => expect(open()).toBeLessThanOrEqual(4), { timeout: 10_000 });
+      expect(unread.every((c) => c.closed)).toBe(true);
+    });
+
+    test("すべてを許すトークンの応答の途中と、SSE の接続は、上限を超えても切らない", async () => {
+      const route = (await finishedLog(LARGE)).replace("?follow=1", "");
+      await restart({ maxConnections: 3 });
+      const full = await connection(get(route, daemon.info.token));
+      const sse = await events("", { Authorization: `Bearer ${daemon.info.readToken}` });
+      expect(await sse.nextEvent()).toMatchObject({ event: "ready" });
+      const silent: Connection[] = [];
+      for (let i = 0; i < 8; i++) silent.push(await connection());
+      await vi.waitFor(() => expect(silent.filter((c) => c.closed)).toHaveLength(7), { timeout: 10_000 });
+      daemon.hub.publish({ type: "task.verifying", runId: "r", at: "x", taskId: "a", attempt: 1 });
+      expect(await sse.nextEvent()).toMatchObject({ event: "task.verifying" });
+      await sse.cancel();
+      // 残りも最後まで届く
+      full.socket.resume();
+      await vi.waitFor(() => expect(full.socket.bytesRead).toBeGreaterThan(PIPELINED * LARGE.length), {
+        timeout: 10_000,
+      });
+    });
+
+    test("ふつうの応答を受け取らない相手は、決めた時間で切る", async () => {
+      const route = (await finishedLog(LARGE)).replace("?follow=1", "");
+      await restart({ connectionTimeoutMs: 500 });
+      // 読むのをやめた側からは切れたことが見えないので、サーバーの側のソケットを見る
+      const served: Socket[] = [];
+      const onRequest = (message: unknown) => served.push((message as { socket: Socket }).socket);
+      subscribe("http.server.request.start", onRequest);
+      try {
+        await connection(get(route, daemon.info.readToken ?? ""));
+        expect(served.length).toBeGreaterThan(0);
+        await vi.waitFor(() => expect(served[0]?.destroyed).toBe(true), { timeout: 10_000 });
+      } finally {
+        unsubscribe("http.server.request.start", onRequest);
+      }
+    });
   });
 
   test("daemon を止めると、止めた実行の run.finished まで送ってから end を送り、接続を閉じる", async () => {

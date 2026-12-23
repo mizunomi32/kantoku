@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createAdaptorServer } from "@hono/node-server";
-import { createApp, type StreamLimits } from "@kantoku/api";
+import { createApp, DEFAULT_STREAM_STALL_MS, type StreamLimits } from "@kantoku/api";
 import {
   type AgentAdapter,
   type AgentKind,
@@ -16,6 +16,7 @@ import {
   sightExecutor,
   VERSION,
 } from "@kantoku/core";
+import { ConnectionLimit } from "./connections.ts";
 import { type DaemonInfo, ownIdentity, removeDaemonFile, writeDaemonFile } from "./daemon-file.ts";
 import { DEFAULT_EVENT_BUFFER, EventHub } from "./events.ts";
 import { DEFAULT_MAX_AGENTS, RunManager } from "./manager.ts";
@@ -35,6 +36,10 @@ export interface DaemonOptions {
   closeGraceMs?: number;
   /** SSE の接続の上限。省略すると api の既定値 */
   streamLimits?: StreamLimits;
+  /** 接続の数の上限。SSE も含む。既定は 256 */
+  maxConnections?: number;
+  /** 応答を待つか受け取っている接続に、何も届かず、何も送れないまま待つ時間 (ミリ秒)。過ぎたら切る。SSE には streamLimits.stallMs を使う。既定は 5 分 */
+  connectionTimeoutMs?: number;
   /** 起動時の警告などを伝える。省略すると console.error */
   log?: (message: string) => void;
   /** テスト用 */
@@ -199,6 +204,7 @@ async function startOwned(
     // 2 つのトークンは別々の乱数から作る。参照用のトークンから、すべてを許すトークンは導けない
     const token = randomBytes(32).toString("base64url");
     const readToken = randomBytes(32).toString("base64url");
+    let connections: ConnectionLimit | undefined;
     const app = createApp({
       token,
       readToken,
@@ -207,6 +213,7 @@ async function startOwned(
       events: hub,
       info: { version: VERSION, repo, pid: process.pid },
       ...(opts.streamLimits ? { streamLimits: opts.streamLimits } : {}),
+      onImportantRequest: (env) => connections?.hold(env),
       // スタックトレースは複数行。daemon の案内 (2 文字の字下げ) と見分けられるよう、続きの行を深く下げる
       logError: (e) =>
         log(`API でエラーが起きました: ${String((e as Error)?.stack ?? e).replaceAll("\n", "\n      ")}`),
@@ -221,6 +228,9 @@ async function startOwned(
             ),
     }) as Server;
     server = httpServer;
+    // 応答を受け取らない相手を切る (Node の既定では切らない)。使い回しを待つ接続には、Node の短いほうの時間が使われる
+    httpServer.timeout = opts.connectionTimeoutMs ?? DEFAULT_STREAM_STALL_MS;
+    connections = new ConnectionLimit(httpServer, opts.maxConnections);
     const address = await listen(httpServer, opts.port ?? 0, host);
 
     const { procTrusted: _, ...identity } = ownIdentity();
