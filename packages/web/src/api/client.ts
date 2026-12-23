@@ -49,3 +49,19 @@ export const healthQuery = queryOptions({
         (h.scope === "full" || h.scope === "read"),
     ),
 });
+
+/** 1 つの実行の記録 */
+export const runQuery = (runId: string) =>
+  queryOptions({
+    queryKey: ["runs", runId],
+    queryFn: ({ signal }) =>
+      call(
+        api.runs[":runId"].$get({ param: { runId: encodeURIComponent(runId) } }, { init: { signal } }),
+        ({ run: r }) =>
+          isObject(r) &&
+          typeof r.id === "string" &&
+          typeof r.status === "string" &&
+          Array.isArray(r.tasks) &&
+          r.tasks.every((t) => isObject(t) && typeof t.id === "string" && Array.isArray(t.attempts)),
+      ),
+  });
