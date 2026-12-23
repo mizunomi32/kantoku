@@ -2900,6 +2900,37 @@ describe("メッセージに出す文字", () => {
 
   test("--host の誤りを伝えるときも、制御文字はそのまま出さない", async () => {
     const res = await daemonCli(["start", "--host", `bad${ESC}[2J`]);
+  const CAP = 256 * 1024;
+  test.each<[string, string, string[], string[]]>([
+    [
+      "切れた行のあとに、続きの行がある",
+      `"あ".repeat(${CAP}) + "\\n原因\\n"`,
+      ["原因"],
+      // 読む範囲の外から続いている行は、見せない
+      ["あ", "\uFFFD"],
+    ],
+    ["1 行だけで、改行で終わる", `"x" + "あ".repeat(${CAP}) + "原因\\n"`, ["…あ", "あ原因"], ["\uFFFD"]],
+    ["1 行だけで、改行がない (1)", `"あ".repeat(${CAP}) + "原因"`, ["…あ", "あ原因"], ["\uFFFD"]],
+    ["1 行だけで、改行がない (2)", `"あ".repeat(${CAP}) + "原因x"`, ["…あ", "あ原因x"], ["\uFFFD"]],
+    ["1 行だけで、改行がない (3)", `"あ".repeat(${CAP}) + "原因xy"`, ["…あ", "あ原因xy"], ["\uFFFD"]],
+    [
+      "ちょうど行の始まりで切れる",
+      `(() => { const tail = "境目\\n" + "x".repeat(${CAP - 14}) + "\\n原因"; return "前の行\\n" + tail; })()`,
+      ["境目", "原因"],
+      ["前の行"],
+    ],
+  ])(
+    "失敗したときに見せるログは、終わりの 256 KiB から、壊れた文字を出さずに選ぶ: %s",
+    async (_name, text, shown, hidden) => {
+      const script = `const b = Buffer.from(${text}); for (let i = 0; i < b.length; ) i += fs.writeSync(1, b, i); process.exit(3)`;
+      const res = await daemonCli(["start"], { command: [process.execPath, "-e", script] });
+      expect(res.code).toBe(1);
+      // 失敗したときに長い行を全部は出さないよう、含むかどうかだけを比べる
+      expect(shown.filter((s) => !res.stderr.includes(s))).toEqual([]);
+      expect(hidden.filter((s) => res.stderr.includes(s))).toEqual([]);
+    },
+  );
+
     expect(res.code).toBe(1);
     expect(res.stderr).not.toContain(ESC);
     expect(res.stderr).toContain("bad\\u{1b}[2J");

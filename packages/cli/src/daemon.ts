@@ -529,12 +529,16 @@ const LOG_LINE_PID = /^\S+ \[(\d+)\] /;
 /** ログから見せる行を探す範囲。大きいログを読んでいる間、CLI を待たせない (中断の合図にも応じられなくなる) */
 const LOG_TAIL_BYTES = 256 * 1024;
 
-/** file の from バイト目より後のうち、終わりの LOG_TAIL_BYTES まで。途中から読むときは、最初の (切れている) 行を除く */
+/**
+ * file の from バイト目より後のうち、終わりの LOG_TAIL_BYTES まで。途中から読むときは、最初の (切れている) 行を除く。
+ * 切れている行しかなければ、頭に印を付けて、その残りを返す
+ */
 async function logTail(file: string, from: number): Promise<string> {
   const handle = await open(file, "r");
   try {
     const { size } = await handle.stat();
-    const start = Math.max(from, size - LOG_TAIL_BYTES);
+    // 行の境目で切れたのかが分かるように、1 バイト前から読む
+    const start = Math.max(from, size - LOG_TAIL_BYTES - 1);
     if (start >= size) return "";
     const buffer = Buffer.alloc(size - start);
     let filled = 0;
@@ -544,7 +548,14 @@ async function logTail(file: string, from: number): Promise<string> {
       filled += bytesRead;
     }
     const text = buffer.subarray(0, filled);
-    return text.subarray(start > from ? text.indexOf(10) + 1 : 0).toString("utf8");
+    if (start === from) return text.toString("utf8");
+    const newline = text.indexOf(10);
+    const rest = newline < 0 ? "" : text.subarray(newline + 1).toString("utf8");
+    if (rest.trim()) return rest;
+    // 文字の途中から始まっていれば、その文字の残り (UTF-8 の 2 バイト目以降) を除く
+    let first = 0;
+    while (first < 3 && ((text[first] ?? 0) & 0xc0) === 0x80) first++;
+    return `…${text.subarray(first).toString("utf8")}`;
   } finally {
     await handle.close();
   }
