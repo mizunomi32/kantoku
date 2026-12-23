@@ -27,6 +27,7 @@ import {
   type LogSink,
   MAX_LINE_CHARS,
   MAX_TIMEOUT_MS,
+  type OpenLog,
   OUTPUT_CUT_REASON,
   processesUsingDir,
   processesUsingDirs,
@@ -282,6 +283,14 @@ describe("runProcess", () => {
         if (count === 2) proc(21, "21 (sleep) S 20 4242 4242 0 -1");
       };
       expect(groupState(4242, root, step)).toBe("live");
+    });
+
+    test("新しいセッションを作るプロセスが次々と現れても、動いている子がいることにしない", () => {
+      const step = (count: number) => {
+        const pid = 100 + count;
+        proc(pid, `${pid} (setsid) S 1 ${pid} ${pid} 0 -1`);
+      };
+      expect(groupState(4242, root, step)).toBe("zombies");
     });
 
     test("落ち着く前に、消えたものの作った子が見つかれば、動いているとする", () => {
@@ -1305,6 +1314,7 @@ describe("シグナルを送れないプロセス", () => {
         script = "sleep 30 > /dev/null 2>&1 & echo done",
         mountinfo = (): string => "2 1 0:5 / /proc rw - proc proc rw,hidepid=2\n",
         stat?: () => never,
+        openLog?: OpenLog,
       ) => {
         let pgid = 0;
         let count = 0;
@@ -1331,6 +1341,7 @@ describe("シグナルを送れないプロセス", () => {
             sh(script),
             opts({
               closeGraceMs,
+              ...(openLog ? { openLog } : {}),
               onSpawn: (p) => {
                 pgid = p;
               },
@@ -1399,6 +1410,26 @@ describe("シグナルを送れないプロセス", () => {
         },
       );
 
+      test("確かめ終わっても、ログの結果が出るまで待つ", async () => {
+        let fail = () => {};
+        const log = Object.assign(
+          new Writable({
+            write(_chunk, _encoding, callback) {
+              fail = () => callback(new Error("ENOSPC"));
+            },
+          }),
+          { bytesWritten: 0 },
+        );
+        // 出力が閉じ、ログを書き終えるのを待ち始めてから、誰もいないと答え、そのあとで書き込みを失敗させる
+        const probe = () => {
+          if (!log.writableEnded) return undefined;
+          setTimeout(() => fail(), 50);
+          return "ESRCH";
+        };
+        const res = await run(60_000, probe, undefined, undefined, undefined, () => log);
+        expect(res.logError).toContain("ENOSPC");
+      });
+
       test("回収されないままなら、隠れて残ったものがいるかもしれないので、止めたことにしない", async () => {
         const res = await run(300, () => undefined);
         expect(res.unstopped).toContain("すべて止まったかを確かめられません");
@@ -1453,6 +1484,71 @@ describe("シグナルを送れないプロセス", () => {
       expect(res.tail).toContain("last");
     });
   });
+
+  describe.skipIf(process.platform !== "linux" || !hasSetsid)(
+    "先頭が終わったあとも、残った子が出力を書くとき",
+    () => {
+      /** 1 回の書き込みに 10 ミリ秒かかるログ。bytesWritten は、大きな書き込みが終わったときだけ進む */
+      const slowLog = () => {
+        const log = Object.assign(
+          new Writable({
+            write(chunk: Buffer, _encoding, callback) {
+              if (chunk.length < 1_000) return callback();
+              setTimeout(() => {
+                log.bytesWritten += chunk.length;
+                callback();
+              }, 10);
+            },
+          }),
+          { bytesWritten: 0 },
+        );
+        return log;
+      };
+
+      test("書き続けて終わらなくても、期限の何回分かで、読むのをやめて返す", async () => {
+        const pidFile = path.join(dir, "endless.pid");
+        try {
+          const res = await runProcess(
+            sh(
+              `setsid timeout 25 sh -c 'echo $$ > ${pidFile}; exec yes' & while [ ! -s ${pidFile} ]; do sleep 0.02; done`,
+            ),
+            opts({ closeGraceMs: 300, openLog: slowLog }),
+          );
+          expect(res).toMatchObject({ exitCode: 0, outputCut: true, outputCutReason: OUTPUT_CUT_REASON });
+          // ログは進んでいるので、止まったことにはしない
+          expect(res.logError).toBeUndefined();
+        } finally {
+          // 空のファイルを pid 0 (自分のグループ) と読まない
+          const writer = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+          if (writer > 1 && isAlive(writer)) process.kill(writer, "SIGKILL");
+        }
+      }, 30_000);
+
+      test("イベントループが止まっている間に届いた出力を、多くても最後まで読む", async () => {
+        const flag = path.join(dir, "arrived");
+        const ready = path.join(dir, "ready");
+        const child = `while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; echo "{}"; sleep 0.1; head -c 60000 /dev/zero; echo > ${flag}; head -c 90000 /dev/zero; echo last`;
+        const res = await runProcess(
+          sh(`setsid sh -c 'echo > ${ready}; ${child}' sh $$ & while [ ! -e ${ready} ]; do sleep 0.02; done`),
+          opts({
+            closeGraceMs: 2_000,
+            openLog: slowLog,
+            // 期限を過ぎ、出力がもう届いているところまで、イベントループを止める
+            onEvent: () => {
+              const started = Date.now();
+              const cell = new Int32Array(new SharedArrayBuffer(4));
+              while (Date.now() - started < 2_100 || (!existsSync(flag) && Date.now() - started < 20_000)) {
+                Atomics.wait(cell, 0, 0, 10);
+              }
+            },
+          }),
+        );
+        expect(res.outputCut).toBeUndefined();
+        expect(res.logError).toBeUndefined();
+        expect(res.tail).toContain("last");
+      }, 30_000);
+    },
+  );
 
   // 本物の EPERM。CAP_KILL を外した root から、別のユーザーのプロセスを起動する (root でないと用意できない)
   const canDropKill =
