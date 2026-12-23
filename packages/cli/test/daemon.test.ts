@@ -1851,7 +1851,7 @@ describe.skipIf(process.platform !== "linux")("プロセスの開始時刻での
     expect(stopped.code).toBe(1);
     expect(stopped.stdout).not.toContain("止めました");
     expect(stopped.stderr).toContain(
-      `そのプロセス (pid ${bystander.pid}) は、この CLI から見えるものではないので、CLI からは止められません`,
+      `そのプロセス (pid ${bystander.pid}) をこの CLI からは確かめられないので、CLI からは止められません`,
     );
 
     const shown = await daemonCli(["status", "--json"], hooks);

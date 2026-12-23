@@ -637,9 +637,9 @@ const unseenNote = (info: DaemonInfo, url: string) =>
     ? `この daemon (${url}) は PID 1（コンテナの最初のプロセス）として動いているので、CLI からは止められません。\n` +
       "  kantoku は、PID 1 には決してシグナルを送りません（取り違えると、ホストやコンテナの init を止めてしまうため）。\n" +
       "  コンテナを止めるか、コンテナの外から daemon のプロセスに SIGTERM を送ってください\n"
-    : `この daemon (${url}) は応答していますが、そのプロセス (pid ${info.pid}) は、この CLI から見えるものではないので、CLI からは止められません。\n` +
-      `  ここから見える pid ${info.pid} は別のプロセスか、存在しません。daemon は別のコンテナ（pid の名前空間）で動いています。\n` +
-      "  daemon を動かしているコンテナの中で kantoku daemon stop を実行するか、そのコンテナを止めてください\n";
+    : `この daemon (${url}) は応答していますが、そのプロセス (pid ${info.pid}) をこの CLI からは確かめられないので、CLI からは止められません。\n` +
+      `  ここから見える pid ${info.pid} は、別のプロセスかもしれません。daemon は、別のコンテナなど、名前空間の違うところで動いているようです。\n` +
+      "  daemon を起動したのと同じところ（コンテナの中など）で kantoku daemon stop を実行するか、そのコンテナを止めてください\n";
 
 /** pid のプロセスはあるが、daemon として応答しないときの説明。confirmed は、開始時刻でその daemon のプロセスと確かめたか */
 const silentNote = (info: DaemonInfo, target: Target, confirmed: boolean) =>

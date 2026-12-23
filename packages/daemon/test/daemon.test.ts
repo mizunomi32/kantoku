@@ -1,8 +1,11 @@
+import { once } from "node:events";
 import { readFileSync, readlinkSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { type AddressInfo, createServer } from "node:net";
 import path from "node:path";
+
 import { Store } from "@kantoku/core";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { type Daemon, startDaemon, stopOnSignals } from "../src/daemon.ts";
 import {
   DaemonAlreadyRunningError,
@@ -29,10 +32,28 @@ let repo: string;
 const daemons: Daemon[] = [];
 const logs: string[] = [];
 
-async function start(extra: { maxAgents?: number } = {}) {
+async function start(extra: { maxAgents?: number; port?: number } = {}) {
   const d = await startDaemon({ repo, killGraceMs: 200, log: (m) => logs.push(m), ...extra });
   daemons.push(d);
   return d;
+}
+
+/** 前の daemon が落ちて running のまま残った実行を記録する */
+function seedOrphan(id = "orphan", pid = deadPid()) {
+  const store = Store.forRepo(repo);
+  store.createRun({
+    id,
+    repo,
+    baseRef: "HEAD",
+    baseCommit: "abc",
+    taskFile: "k.yaml",
+    concurrency: 1,
+    status: "running",
+    startedAt: "2026-12-20T10:00:00.000Z",
+    pid,
+    tasks: [{ id: "a", agent: "command", status: "running", branch: "b", worktree: "w" }],
+  });
+  store.close();
 }
 
 beforeEach(async () => {
@@ -232,24 +253,71 @@ describe("startDaemon", () => {
   });
 
   test("起動時に、前の daemon が残した実行を interrupted にする", async () => {
-    const store = Store.forRepo(repo);
-    store.createRun({
-      id: "orphan",
-      repo,
-      baseRef: "HEAD",
-      baseCommit: "abc",
-      taskFile: "k.yaml",
-      concurrency: 1,
-      status: "running",
-      startedAt: "2026-12-20T10:00:00.000Z",
-      pid: deadPid(),
-      tasks: [{ id: "a", agent: "command", status: "running", branch: "b", worktree: "w" }],
-    });
-    store.close();
+    seedOrphan();
 
     const d = await start();
     expect(d.store.getRun("orphan")).toMatchObject({ status: "interrupted" });
     expect(logs.join("\n")).toContain("orphan");
+  });
+
+  test("起動時の片付けは、この daemon のプロセスが動かしている実行には触れない", async () => {
+    // 同じプロセスで runTasks などを使っていれば、起動の前から動いている実行がありうる
+    seedOrphan("mine", process.pid);
+    seedOrphan();
+    const d = await start();
+    expect(d.store.getRun("mine")).toMatchObject({ status: "running" });
+    expect(d.store.getRun("orphan")).toMatchObject({ status: "interrupted" });
+  });
+
+  test("待ち受けに失敗したら、前の daemon が残した実行を書き換えない", async () => {
+    seedOrphan();
+    // ポートを先に使っておき、待ち受けを失敗させる
+    const blocker = createServer();
+    blocker.listen(0, "127.0.0.1");
+    await once(blocker, "listening");
+    try {
+      await expect(start({ port: (blocker.address() as AddressInfo).port })).rejects.toThrow(/EADDRINUSE/);
+    } finally {
+      blocker.close();
+      await once(blocker, "close");
+    }
+    expect(await readDaemonFile(repo)).toBeUndefined();
+    const store = Store.forRepo(repo);
+    try {
+      const run = store.getRun("orphan");
+      expect(run).toMatchObject({ status: "running" });
+      expect(run?.endedAt).toBeUndefined();
+      expect(run?.tasks[0]?.status).toBe("running");
+    } finally {
+      store.close();
+    }
+    expect(logs.join("\n")).not.toContain("orphan");
+
+    // 起動できた daemon が片付ける
+    const d = await start();
+    expect(d.store.getRun("orphan")).toMatchObject({
+      status: "interrupted",
+      recoveredAt: expect.any(String),
+    });
+  });
+
+  test("公開したあとの復旧に失敗したら、サーバーを閉じて daemon.json を消す", async () => {
+    let port = 0;
+    const recover = vi.spyOn(Store.prototype, "recoverInterrupted").mockImplementation(() => {
+      // この時点で daemon.json は公開されている
+      port = JSON.parse(readFileSync(daemonFilePath(repo), "utf8")).port;
+      throw new Error("db broken");
+    });
+    try {
+      await expect(start()).rejects.toThrow("db broken");
+    } finally {
+      recover.mockRestore();
+    }
+    expect(port).toBeGreaterThan(0);
+    expect(await readDaemonFile(repo)).toBeUndefined();
+    await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow();
+    // 残骸がないので、次は起動できる
+    await start();
   });
 
   test("stop は動いている実行を interrupted にし、daemon.json を消してポートを閉じる", async () => {
