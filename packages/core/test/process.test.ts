@@ -20,6 +20,7 @@ import {
   MAX_LINE_CHARS,
   MAX_TIMEOUT_MS,
   processesUsingDir,
+  processesUsingDirs,
   runProcess,
   type SpawnSpec,
 } from "../src/process.ts";
@@ -555,10 +556,39 @@ describe("processesUsingDir", () => {
     // 使っているスレッドがいくつあっても、pid は 1 度だけ返す
     thread(24, 24, { cwd: wt });
     thread(24, 25, { cwd: wt });
+    // 番号の並びが同じ表は 1 度しか読まないが、並びが違う表は読む (先頭と同じ並びのスレッドを挟んでも)
+    thread(28, 28, { cwd: "/", fds: ["/dev/null"] });
+    thread(28, 29, { cwd: "/", fds: ["/dev/null"] });
+    thread(28, 30, { cwd: "/", fds: ["/dev/null", path.join(wt, "b.log")] });
     // どのスレッドも使っていない
     thread(26, 26, { cwd: "/" });
     thread(26, 27, { cwd: dir, fds: ["/dev/null"] });
-    expect(processesUsingDir(wt, root)).toEqual([20, 22, 24]);
+    expect(processesUsingDir(wt, root)).toEqual([20, 22, 24, 28]);
+  });
+
+  test("processesUsingDirs は、いくつものディレクトリを 1 度の読み取りで調べる", () => {
+    const a = path.join(dir, "a");
+    const b = path.join(dir, "b");
+    mkdirSync(a);
+    mkdirSync(b);
+    const root = fakeProc({
+      [process.pid]: { cwd: "/" },
+      10: { cwd: a },
+      11: { cwd: b },
+      // 1 つのプロセスが両方を使っている
+      12: { cwd: a, fds: [path.join(b, "out.log")] },
+      13: { cwd: "/" },
+    });
+    const empty = path.join(dir, "empty");
+    expect(processesUsingDirs([a, b, empty], root)).toEqual(
+      new Map([
+        [a, [10, 12]],
+        [b, [11, 12]],
+        [empty, []],
+      ]),
+    );
+    expect(processesUsingDirs([], root)).toEqual(new Map());
+    expect(processesUsingDirs([a], path.join(dir, "no-proc"))).toBeUndefined();
   });
 
   test("シンボリックリンク越しに指定しても、解決したパスで比べる", () => {

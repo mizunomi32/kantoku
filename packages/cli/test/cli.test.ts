@@ -13,6 +13,11 @@ beforeEach(async () => {
   repo = await initRepo();
 });
 
+/** どの worktree も同じプロセスが使っている (pids が undefined なら確かめられない) という答えを返す */
+const scan = (pids: number[] | undefined) => ({
+  processesUsingDirs: (dirs: string[]) => pids && new Map(dirs.map((d) => [d, pids])),
+});
+
 const exists = (p: string) =>
   access(p).then(
     () => true,
@@ -232,8 +237,12 @@ describe("run", () => {
         await once(child, "spawn");
         const clean = await cli(repo, "clean", runId);
         expect(clean.code).toBe(1);
-        expect(clean.stderr).toContain(`コミットしていない変更があるので残します: ${rel}`);
-        expect(clean.stderr).toContain(`使っているプロセスがあるので残します: ${rel}（pid ${child.pid}。`);
+        // --force の案内は、プロセスの理由のほうに 1 度だけ、止めずに消すという注意と一緒に出す
+        expect(clean.stderr).toBe(
+          `コミットしていない変更があるので残します: ${rel}\n` +
+            `使っているプロセスがあるので残します: ${rel}（pid ${child.pid}。先にプロセスを止めてから、やり直してください。` +
+            "--force はプロセスを止めずに worktree を消します。プロセスは書き込みを続けるかもしれず、コミットしていない変更も確かめずに消します）\n",
+        );
         expect(await exists(alpha)).toBe(true);
 
         const forced = await cli(repo, "clean", runId, "--force");
@@ -254,8 +263,21 @@ describe("run", () => {
     const res = await cli(repo, "run", "kantoku.yaml");
     const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
     const alpha = path.join(repo, ".kantoku", "worktrees", runId, "alpha");
-    const io = { processesUsingDir: () => [4242] };
-    expect((await cliWith(io, repo, "clean", runId)).code).toBe(1);
+    const io = scan([4242]);
+    let scans = 0;
+    const counting = {
+      processesUsingDirs: (dirs: string[]) => {
+        scans++;
+        return io.processesUsingDirs(dirs);
+      },
+    };
+    const refused = await cliWith(counting, repo, "clean", runId);
+    expect(refused.code).toBe(1);
+    // worktree が 2 つあっても、プロセスを調べるのは 1 度だけ
+    expect(scans).toBe(1);
+    expect(refused.stderr).toContain(`.kantoku/worktrees/${runId}/alpha（pid 4242。先にプロセスを止めてから`);
+    expect(refused.stderr).toContain(`.kantoku/worktrees/${runId}/beta（pid 4242。先にプロセスを止めてから`);
+    expect(refused.stderr).toContain("--force はプロセスを止めずに worktree を消します");
     expect(await exists(alpha)).toBe(true);
     const forced = await cliWith(io, repo, "clean", runId, "--force");
     expect(forced.code).toBe(0);
@@ -269,7 +291,7 @@ describe("run", () => {
     // 誰も使っていなければ、--force でも警告は出さない
     const quiet = await cli(repo, "run", "kantoku.yaml");
     const quietId = /実行 (\S+)（/.exec(quiet.stdout)?.[1] as string;
-    expect(await cliWith({ processesUsingDir: () => [] }, repo, "clean", quietId, "--force")).toMatchObject({
+    expect(await cliWith(scan([]), repo, "clean", quietId, "--force")).toMatchObject({
       code: 0,
       stderr: "",
     });
@@ -278,7 +300,7 @@ describe("run", () => {
   test("clean は、プロセスを確かめられない環境では、復旧で閉じた実行だけを --force なしでは消さない", async () => {
     await writeTasks(TWO_TASKS);
     // /proc のない環境 (macOS など) にあたる
-    const io = { processesUsingDir: () => undefined };
+    const io = scan(undefined);
     const runIdOf = (stdout: string) => /実行 (\S+)（/.exec(stdout)?.[1] as string;
 
     // ふつうに終わった実行は、これまでどおり片付ける
@@ -299,6 +321,7 @@ describe("run", () => {
     expect(clean.stderr).toContain(
       `プロセスが残っていないことを確かめられないので残します: .kantoku/worktrees/${runId}/alpha`,
     );
+    expect(clean.stderr).toContain("--force はコミットしていない変更も確かめずに消します");
     expect(await exists(alpha)).toBe(true);
     expect(await exists(path.join(repo, ".kantoku", "worktrees", runId, "beta"))).toBe(true);
 
@@ -307,7 +330,7 @@ describe("run", () => {
     const dirty = await cliWith(io, repo, "clean", runId);
     expect(dirty.code).toBe(1);
     expect(dirty.stderr).toContain(
-      `コミットしていない変更があるので残します: .kantoku/worktrees/${runId}/alpha`,
+      `コミットしていない変更があるので残します: .kantoku/worktrees/${runId}/alpha\n`,
     );
     expect(dirty.stderr).toContain(
       `プロセスが残っていないことを確かめられないので残します: .kantoku/worktrees/${runId}/alpha`,
@@ -315,7 +338,7 @@ describe("run", () => {
     await rm(path.join(alpha, "unsaved.txt"));
 
     // 確かめられる環境で誰も使っていなければ、--force なしで片付けられる
-    expect((await cliWith({ processesUsingDir: () => [] }, repo, "clean", runId)).code).toBe(0);
+    expect((await cliWith(scan([]), repo, "clean", runId)).code).toBe(0);
     expect(await exists(alpha)).toBe(false);
   });
 
@@ -327,7 +350,7 @@ describe("run", () => {
     store.db.prepare("UPDATE runs SET status = 'running', pid = ? WHERE id = ?").run(deadPid(), runId);
     expect(store.recoverInterrupted(new Date().toISOString())).toEqual([runId]);
     store.close();
-    const forced = await cliWith({ processesUsingDir: () => undefined }, repo, "clean", runId, "--force");
+    const forced = await cliWith(scan(undefined), repo, "clean", runId, "--force");
     expect(forced.code).toBe(0);
     expect(forced.stderr).toContain(
       `警告: プロセスが残っていないことを確かめられないまま消します: .kantoku/worktrees/${runId}/alpha`,
