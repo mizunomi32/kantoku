@@ -194,9 +194,14 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
 
 const RUN_STATUSES: readonly string[] = Object.keys(RUN_STATUS_LABEL);
 const TASK_STATUSES: readonly string[] = Object.keys(STATUS_LABEL);
+const LOG_STATES: readonly string[] = ["complete", "incomplete", "cut"];
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const optional = (v: unknown, type: "string" | "number") => v === undefined || typeof v === type;
+
+/** ログの状態 (無いこともある)。知らない状態は、表に書く言葉がないので受け付けない */
+const isLogStatus = (v: unknown) =>
+  v === undefined || (isObject(v) && LOG_STATES.includes(v.state as string) && optional(v.reason, "string"));
 
 /** 表に描ける形の、実行の記録か。daemon から受け取ったものを描く前に確かめる (描くのに使う項目だけを見る) */
 export function isRunRecord(v: unknown): v is RunRecord {
@@ -224,7 +229,9 @@ export function isRunRecord(v: unknown): v is RunRecord {
           typeof a.attempt === "number" &&
           typeof a.startedAt === "string" &&
           optional(a.endedAt, "string") &&
-          optional(a.costUsd, "number"),
+          optional(a.costUsd, "number") &&
+          isLogStatus(a.agentLog) &&
+          isLogStatus(a.verifyLog),
       ),
   );
 }

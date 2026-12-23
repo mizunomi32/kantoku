@@ -72,6 +72,17 @@ function taskCost(t: TaskRecord): number {
   return t.attempts.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
 }
 
+const LOG_KIND_LABEL = { agent: "エージェント", verify: "検証" } as const;
+/**
+ * ログの状態。試行の結果がどうなったかは書かない (結果は、タスクの状態とエラーの欄で示す)。
+ * 書き込みの失敗はふつう結果に影響しないが、失敗を記録できずに止めた試行などでは結果の原因になっている。
+ * 読むのを打ち切った試行はエラーにするが、その結果を記録できずに実行が閉じられると、エラーとは記録されない
+ */
+const LOG_STATE_LABEL = {
+  incomplete: "書き込みに失敗し、欠けているかもしれません",
+  cut: "途中までです（出力を読むのを打ち切りました）",
+} as const;
+
 function formatDiff(t: TaskRecord): string {
   if (!t.diff || t.diff.files === 0) return "-";
   return `${t.diff.files} files +${t.diff.insertions} -${t.diff.deletions}`;
@@ -151,6 +162,22 @@ export function formatRun(run: RunRecord, opts: FormatRunOptions = {}): string {
     for (const t of problems) lines.push(`  ${sanitizeLine(t.id)}: ${sanitize(t.error ?? "")}`);
   }
 
+  // 書き込みに失敗しただけならタスクの結果は変わらないので、黙って成功に見せないよう、ここで示す。
+  // 試行の結果にどう関わるかは状態によって違うので、行ごとに書く
+  const logs = run.tasks.flatMap((t) =>
+    t.attempts.flatMap((a) =>
+      (["agent", "verify"] as const).flatMap((kind) => {
+        const log = kind === "agent" ? a.agentLog : a.verifyLog;
+        if (!log || log.state === "complete") return [];
+        const reason = log.reason ? `: ${sanitizeLine(log.reason)}` : "";
+        return [
+          `  ${sanitizeLine(t.id)} 試行 ${a.attempt} の${LOG_KIND_LABEL[kind]}のログは${LOG_STATE_LABEL[log.state]}${reason}`,
+        ];
+      }),
+    ),
+  );
+  if (logs.length) lines.push("", "ログ:", ...logs);
+
   const passed = run.tasks.find((t) => t.status === "passed");
   if (passed) {
     const base = sanitizeLine(run.baseCommit.slice(0, 8));
@@ -193,6 +220,13 @@ function eventText(e: OrchestratorEvent): string | undefined {
       return `[${e.taskId}] 検証中`;
     case "task.retry":
       return `[${e.taskId}] ${e.reason}。再試行します`;
+    case "task.log":
+      return (
+        `[${e.taskId}] 試行 ${e.attempt} の${LOG_KIND_LABEL[e.kind]}のログは${LOG_STATE_LABEL[e.state]}: ${e.reason}` +
+        (e.recordError
+          ? `。このことを記録できないため、この試行をエラーにします（動いているプロセスは止めます）: ${e.recordError}`
+          : "")
+      );
     case "task.finished": {
       const diff =
         e.diff && e.diff.files > 0

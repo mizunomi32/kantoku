@@ -1,9 +1,10 @@
 import { appendFileSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import fsPromises, { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { attemptLogPath, Store } from "@kantoku/core";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "../src/app.ts";
 import { isSafeId, readLogChunk, utf8Boundary } from "../src/logs.ts";
 import { idle } from "./helpers.ts";
@@ -182,7 +183,9 @@ describe("GET .../log?follow=1", () => {
     });
     const logs = messages.filter((m) => m.event === "log").map((m) => JSON.parse(m.data) as { text: string });
     expect(logs.map((l) => l.text).join("")).toBe("one\ntwo\nthree\n");
-    expect(messages.at(-1)).toMatchObject({ event: "end", data: JSON.stringify({ offset: 14 }) });
+    // 試行は閉じたが、ログの状態は記録されていない (unknown)。ファイルはある
+    expect(messages.at(-1)?.event).toBe("end");
+    expect(JSON.parse(messages.at(-1)?.data ?? "")).toEqual({ offset: 14, state: "unknown", missing: false });
     // id は次に読む位置。再接続のときに Last-Event-ID として送る
     expect(messages.filter((m) => m.event === "log").at(-1)?.id).toBe("14");
   });
@@ -204,6 +207,175 @@ describe("GET .../log?follow=1", () => {
     }, 100);
     const messages = await readSse(res);
     expect(messages.map((m) => m.event)).toEqual(["log", "end"]);
+  });
+});
+
+describe("ログの状態", () => {
+  const ended = "2026-12-20T10:01:00.000Z";
+  const endOf = async (q: string) => {
+    const messages = await readSse(await app().request(url(q), { headers: auth }));
+    expect(messages.at(-1)?.event).toBe("end");
+    return JSON.parse(messages.at(-1)?.data ?? "") as Record<string, unknown>;
+  };
+
+  test("試行の JSON に、エージェントと検証のログの状態が入る", async () => {
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "incomplete", reason: "ENOSPC: no space left on device" },
+      verifyLog: { state: "complete" },
+      endedAt: ended,
+    });
+    const res = await app().request("/api/runs/run-1", { headers: auth });
+    const body = (await res.json()) as { run: { tasks: { attempts: unknown[] }[] } };
+    expect(body.run.tasks[0]?.attempts[0]).toMatchObject({
+      agentLog: { state: "incomplete", reason: "ENOSPC: no space left on device" },
+      verifyLog: { state: "complete" },
+    });
+  });
+
+  test("通常の取得は、完全・欠けたかもしれない・途中まで・分からないを X-Log-State で区別する", async () => {
+    await writeLog("agent\n");
+    await writeLog("verify\n", "verify");
+    const state = async (q = "") => {
+      const res = await app().request(url(q), { headers: auth });
+      expect(res.status).toBe(200);
+      return res.headers.get("x-log-state");
+    };
+    // 書き出しを終える前は、分からない
+    expect(await state()).toBe("unknown");
+    expect(await state("?kind=verify")).toBe("unknown");
+
+    store.updateAttempt("run-1", "a", 1, { agentLog: { state: "complete" } });
+    expect(await state()).toBe("complete");
+    // 種類ごとに別々に返す
+    expect(await state("?kind=verify")).toBe("unknown");
+
+    store.updateAttempt("run-1", "a", 1, { verifyLog: { state: "incomplete", reason: "EIO" } });
+    expect(await state("?kind=verify")).toBe("incomplete");
+    // 書き込みの失敗のあとで読むのも打ち切ったら、cut に上がる
+    store.updateAttempt("run-1", "a", 1, {
+      verifyLog: { state: "cut", reason: "子が残った" },
+      endedAt: ended,
+    });
+    expect(await state("?kind=verify")).toBe("cut");
+    expect(await state()).toBe("complete");
+  });
+
+  test("試行が閉じていても、状態の記録がなければ complete とは返さない", async () => {
+    // 途中で親が落ちた試行や、状態を記録する前の版で動かした試行
+    await writeLog("agent\n");
+    store.closeRun("run-1", ended);
+    const res = await app().request(url(), { headers: auth });
+    expect(res.headers.get("x-log-state")).toBe("unknown");
+    expect(await endOf("?follow=1")).toEqual({ offset: 6, state: "unknown", missing: false });
+  });
+
+  test("追従の end に、ログの状態と理由が入る", async () => {
+    await writeLog("agent\n");
+    await writeLog("verify\n", "verify");
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "incomplete", reason: "ENOSPC: no space left on device" },
+      verifyLog: { state: "complete" },
+      endedAt: ended,
+    });
+    expect(await endOf("?follow=1")).toEqual({
+      offset: 6,
+      state: "incomplete",
+      reason: "ENOSPC: no space left on device",
+      missing: false,
+    });
+    expect(await endOf("?kind=verify&follow=1")).toEqual({ offset: 7, state: "complete", missing: false });
+  });
+
+  test("追従の end で、途中まで (cut) を書き込みの失敗 (incomplete) と区別できる", async () => {
+    await writeLog("agent\n");
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "cut", reason: "子が残った" },
+      endedAt: ended,
+    });
+    expect(await endOf("?follow=1")).toEqual({
+      offset: 6,
+      state: "cut",
+      reason: "子が残った",
+      missing: false,
+    });
+  });
+
+  test("追従している間に記録された状態も、end に入る", async () => {
+    const file = await writeLog("one\n");
+    const res = await app().request(url("?follow=1"), { headers: auth });
+    let marked = false;
+    const messages = await readSse(res, (m) => {
+      if (m.event !== "log" || marked) return;
+      marked = true;
+      void (async () => {
+        store.updateAttempt("run-1", "a", 1, { agentLog: { state: "incomplete", reason: "EIO" } });
+        await appendFile(file, "two\n");
+        store.updateAttempt("run-1", "a", 1, { agentLog: { state: "complete" }, endedAt: ended });
+      })();
+    });
+    expect(JSON.parse(messages.at(-1)?.data ?? "")).toEqual({
+      offset: 8,
+      state: "incomplete",
+      reason: "EIO",
+      missing: false,
+    });
+  });
+
+  test("ログのファイルがない試行の追従は、end でファイルがないことを伝える", async () => {
+    // エージェントのログは開けなかった。検証は動かしていない
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "incomplete", reason: "EACCES: permission denied" },
+      endedAt: ended,
+    });
+    const messages = await readSse(await app().request(url("?follow=1"), { headers: auth }));
+    expect(messages.map((m) => m.event)).toEqual(["end"]);
+    expect(JSON.parse(messages[0]?.data ?? "")).toEqual({
+      offset: 0,
+      state: "incomplete",
+      reason: "EACCES: permission denied",
+      missing: true,
+    });
+    expect(await endOf("?kind=verify&follow=1")).toEqual({ offset: 0, state: "unknown", missing: true });
+    // 通常の取得は、これまでどおり log_not_found
+    const res = await app().request(url(), { headers: auth });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error: { code: "log_not_found" } });
+  });
+
+  test("ログの置き場を作れなかった試行も、ファイルがないものとして答える", async () => {
+    // 実行のディレクトリの場所にファイルがあると、ログを開くときのエラーは ENOENT ではなく ENOTDIR になる
+    const runDir = path.dirname(path.dirname(attemptLogPath(repo, "run-1", "a", 1, "agent")));
+    await rm(runDir, { recursive: true, force: true });
+    await mkdir(path.dirname(runDir), { recursive: true });
+    await writeFile(runDir, "");
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "incomplete", reason: "ENOTDIR: not a directory" },
+      endedAt: ended,
+    });
+    const res = await app().request(url(), { headers: auth });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error: { code: "log_not_found" } });
+    expect(await endOf("?follow=1")).toEqual({
+      offset: 0,
+      state: "incomplete",
+      reason: "ENOTDIR: not a directory",
+      missing: true,
+    });
+  });
+
+  test("追従の途中でファイルが消えたときも、end でファイルがないことを伝える", async () => {
+    const file = await writeLog("one\n");
+    const res = await app().request(url("?follow=1"), { headers: auth });
+    let removed = false;
+    const messages = await readSse(res, (m) => {
+      if (m.event !== "log" || removed) return;
+      removed = true;
+      void (async () => {
+        await rm(file);
+        store.updateAttempt("run-1", "a", 1, { agentLog: { state: "complete" }, endedAt: ended });
+      })();
+    });
+    expect(JSON.parse(messages.at(-1)?.data ?? "")).toEqual({ offset: 4, state: "complete", missing: true });
   });
 });
 
@@ -233,7 +405,76 @@ describe("途中で切れた文字", () => {
     await writeFile(file, partial);
     store.updateAttempt("run-1", "a", 1, { endedAt: "2026-12-20T10:01:00.000Z" });
     const messages = await readSse(await app().request(url("?follow=1"), { headers: auth }));
-    expect(messages.at(-1)).toMatchObject({ event: "end", data: JSON.stringify({ offset: 7 }) });
+    expect(messages.at(-1)?.event).toBe("end");
+    expect(JSON.parse(messages.at(-1)?.data ?? "")).toMatchObject({ offset: 7 });
+  });
+});
+
+describe("ログを読む権限がないとき", () => {
+  // テストは root で動くこともあり、権限を外しても読めてしまうので、開く処理を差し替えて EACCES を起こす
+  const denied = (file: string) =>
+    Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES", path: file });
+  let spy: ReturnType<typeof vi.spyOn> | undefined;
+  const denyLogs = () => {
+    const real = fsPromises.open;
+    spy = vi
+      .spyOn(fsPromises, "open")
+      .mockImplementation(((file: string, ...rest: unknown[]) =>
+        String(file).endsWith(".log")
+          ? Promise.reject(denied(String(file)))
+          : (real as (...a: unknown[]) => unknown)(file, ...rest)) as typeof fsPromises.open);
+    // 名前付きで取り込んだ側 (logs.ts の open) にも差し替えを届ける
+    syncBuiltinESMExports();
+  };
+  afterEach(() => {
+    spy?.mockRestore();
+    spy = undefined;
+    syncBuiltinESMExports();
+  });
+  const guarded = (errors: unknown[]) =>
+    createApp({
+      ...idle,
+      token: TOKEN,
+      store,
+      info: { version: "0", repo, pid: 1 },
+      logPollMs: 50,
+      logError: (e) => errors.push(e),
+    });
+
+  test("通常の取得は、ないことにはせず 500 を返し、応答にパスを入れない", async () => {
+    // ログの失敗を記録した試行でも、ファイルがあるかどうかは確かめられないので log_not_found にはしない
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "incomplete", reason: "EACCES: permission denied" },
+      endedAt: "2026-12-20T10:01:00.000Z",
+    });
+    denyLogs();
+    const errors: unknown[] = [];
+    const res = await guarded(errors).request(url(), { headers: auth });
+    expect(res.status).toBe(500);
+    const body = await res.text();
+    expect(JSON.parse(body)).toMatchObject({ error: { code: "internal_error" } });
+    expect(body).not.toContain(repo);
+    expect(body).not.toContain("EACCES");
+    // 理由は daemon の側に残す
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as NodeJS.ErrnoException).code).toBe("EACCES");
+  });
+
+  test("追従は、missing の end にはせず event: error を送って閉じ、応答にパスを入れない", async () => {
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "incomplete", reason: "EACCES: permission denied" },
+      endedAt: "2026-12-20T10:01:00.000Z",
+    });
+    denyLogs();
+    const errors: unknown[] = [];
+    const res = await guarded(errors).request(url("?follow=1"), { headers: auth });
+    const text = await res.text();
+    expect(text).toContain("event: error");
+    expect(text).toContain("internal_error");
+    expect(text).not.toContain("event: end");
+    expect(text).not.toContain(repo);
+    expect(text).not.toContain("EACCES");
+    expect(errors).toHaveLength(1);
   });
 });
 

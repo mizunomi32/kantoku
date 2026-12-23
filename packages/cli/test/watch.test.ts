@@ -836,6 +836,24 @@ describe("status --watch: 第 3 回のレビューで直したこと", () => {
     ],
     ["diff の形が違う", () => ({ run: withTask({ diff: { files: "x" } }) })],
     ["branch がない", () => ({ run: withTask({ branch: undefined }) })],
+    [
+      "ログの状態が知らないもの",
+      () => ({
+        run: withTask({
+          attempts: [{ attempt: 1, startedAt: "2026-12-20T10:00:00.000Z", agentLog: { state: "lost" } }],
+        }),
+      }),
+    ],
+    [
+      "ログの理由が文字列でない",
+      () => ({
+        run: withTask({
+          attempts: [
+            { attempt: 1, startedAt: "2026-12-20T10:00:00.000Z", verifyLog: { state: "cut", reason: 5 } },
+          ],
+        }),
+      }),
+    ],
     ["commit が文字列でない", () => ({ run: withTask({ commit: 5 }) })],
     [
       "終わった実行の、合格したタスクの commit が文字列でない",

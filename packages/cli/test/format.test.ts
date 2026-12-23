@@ -72,6 +72,72 @@ describe("formatRun", () => {
     expect(text).toContain("kantoku clean 20261220-100000-abcd");
   });
 
+  test("ログが欠けた試行を、タスクの結果とは別に示す", () => {
+    const ok = run.tasks[0] as RunRecord["tasks"][number];
+    const text = formatRun({
+      ...run,
+      tasks: [
+        {
+          ...ok,
+          attempts: [
+            {
+              attempt: 1,
+              startedAt: "x",
+              agentLog: { state: "incomplete", reason: "ENOSPC" },
+              verifyLog: { state: "complete" },
+            },
+            { attempt: 2, startedAt: "y", agentLog: { state: "complete" }, verifyLog: { state: "cut" } },
+          ],
+        },
+      ],
+    });
+    expect(text).toContain("\nログ:\n");
+    expect(text).toContain(
+      "  ok 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません: ENOSPC",
+    );
+    expect(text).toContain("  ok 試行 2 の検証のログは途中までです（出力を読むのを打ち切りました）");
+    expect(text).not.toContain("試行 1 の検証");
+    // 欠けたログがなければ、見出しも出さない
+    expect(formatRun(run)).not.toContain("ログ:");
+  });
+
+  test("ログの理由に入った制御文字は、見える形にして表示する", () => {
+    const ok = run.tasks[0] as RunRecord["tasks"][number];
+    const text = formatRun({
+      ...run,
+      tasks: [
+        {
+          ...ok,
+          attempts: [
+            { attempt: 1, startedAt: "x", agentLog: { state: "incomplete", reason: "a\x1b[2J\nb\u202ec" } },
+          ],
+        },
+      ],
+    });
+    expect(text).toContain(": a\\x1b[2J\\nb\\u202ec");
+    expect(text).not.toContain("\x1b");
+  });
+
+  test("書き込みの失敗が試行の結果に影響しなかったとは言わない", () => {
+    // 記録できずに止めた試行や、書き込みが進まず時間切れになった試行では、ログの失敗が結果の原因になっている
+    const bad = run.tasks[1] as RunRecord["tasks"][number];
+    const agentLog = { state: "incomplete", reason: "ENOSPC" } as const;
+    const text = formatRun({
+      ...run,
+      tasks: [
+        {
+          ...bad,
+          attempts: [
+            { attempt: 1, startedAt: "x", error: "ログを書き込めません: ENOSPC", agentLog },
+            { attempt: 2, startedAt: "x", timedOut: true, agentLog },
+          ],
+        },
+      ],
+    });
+    expect(text.match(/欠けているかもしれません: ENOSPC/g)).toHaveLength(2);
+    expect(text).not.toContain("影響しません");
+  });
+
   test("成功したタスクがなければマージの手順は出さない", () => {
     const text = formatRun({ ...run, tasks: [run.tasks[1] as RunRecord["tasks"][number]] });
     expect(text).not.toContain("git merge");
@@ -157,6 +223,48 @@ describe("formatEvent", () => {
       }),
     ).toBe("[a] 検証失敗（1 files +2 -3）: 検証コマンドが終了コード 1 で失敗しました");
     expect(formatEvent({ ...meta, type: "run.finished", status: "completed" })).toBeUndefined();
+  });
+
+  test("ログが欠けたことを、種類と理由を付けて表す", () => {
+    expect(
+      formatEvent({
+        ...meta,
+        type: "task.log",
+        taskId: "a",
+        attempt: 2,
+        kind: "verify",
+        state: "incomplete",
+        reason: "ENOSPC",
+      }),
+    ).toBe("[a] 試行 2 の検証のログは書き込みに失敗し、欠けているかもしれません: ENOSPC");
+    expect(
+      formatEvent({
+        ...meta,
+        type: "task.log",
+        taskId: "a",
+        attempt: 1,
+        kind: "agent",
+        state: "cut",
+        reason: "子が残っています",
+      }),
+    ).toBe("[a] 試行 1 のエージェントのログは途中までです（出力を読むのを打ち切りました）: 子が残っています");
+  });
+
+  test("ログが欠けたことを記録できなかったときは、その理由と、プロセスを止めることも表す", () => {
+    const line = formatEvent({
+      ...meta,
+      type: "task.log",
+      taskId: "a",
+      attempt: 1,
+      kind: "agent",
+      state: "incomplete",
+      reason: "ENOSPC\x07",
+      recordError: "database or disk is full\r\x1b[31m",
+    });
+    expect(line).toBe(
+      "[a] 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません: ENOSPC\\x07" +
+        "。このことを記録できないため、この試行をエラーにします（動いているプロセスは止めます）: database or disk is full\\r\\x1b[31m",
+    );
   });
 });
 
