@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { readFileSync, readlinkSync } from "node:fs";
 import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { kantokuDir, processAlive } from "@kantoku/core";
@@ -13,7 +14,86 @@ export interface DaemonInfo {
   /** 参照だけを許すトークン。これを入れる前の版が書いた daemon.json にはない */
   readToken?: string;
   startedAt: string;
+  /**
+   * daemon のプロセスの開始時刻 (/proc/self/stat の starttime。起動からの時間を clock tick で数えたもの)。
+   * pid の数字が同じでも、これが違えば別のプロセスと分かる。/proc がない環境 (macOS など) と、これを入れる前の版が書いた daemon.json にはない
+   */
+  startTime?: string;
+  /**
+   * daemon の pid の名前空間 (/proc/self/ns/pid のリンク先。"pid:[4026531836]" の形)。
+   * これが読む側と違えば、読む側からは daemon のプロセスが見えない (同じ番号の pid は別のプロセス)。ない条件は startTime と同じ
+   */
+  pidNs?: string;
+  /** daemon を起動したときの、マシンの起動ごとの ID (/proc/sys/kernel/random/boot_id)。コンテナごとに違う値を見せる環境もあるので、これだけでは決めない (これが違い、pid の名前空間が同じなら、daemon のプロセスはもうない)。ない条件は startTime と同じ */
+  bootId?: string;
+  /** daemon のネットワークの名前空間 (/proc/self/ns/net)。これが読む側と違えば、読む側の同じアドレスとポートは daemon のものではない */
+  netNs?: string;
+  /** daemon の時刻の名前空間 (/proc/self/ns/time)。これが読む側と違えば、開始時刻の数え方が違い、startTime は比べられない */
+  timeNs?: string;
   version: string;
+}
+
+/** プロセスを見分けるための、そのプロセス自身の情報。読めなかったものは入らない */
+export interface ProcessIdentity {
+  startTime?: string;
+  pidNs?: string;
+  bootId?: string;
+  netNs?: string;
+  timeNs?: string;
+  /**
+   * /proc が、このプロセスの pid の名前空間のものか (/proc/self がこのプロセスの pid を指すか)。
+   * false なら、/proc/<pid> は別の名前空間のプロセスを指すので、ほかのプロセスの確認には使えない
+   */
+  procTrusted: boolean;
+}
+
+function attempt<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch {
+    return undefined;
+  }
+}
+
+/** このプロセスの開始時刻・pid の名前空間・マシンの起動 ID。/proc がなければどれも入らない */
+export function ownIdentity(): ProcessIdentity {
+  const startTime = ownStartTime();
+  // /proc/self は、/proc が別の名前空間のものでも、読んでいるプロセス自身を指す。その ns/pid は本当の名前空間
+  const pidNs = attempt(() => readlinkSync("/proc/self/ns/pid"));
+  const netNs = attempt(() => readlinkSync("/proc/self/ns/net"));
+  const timeNs = attempt(() => readlinkSync("/proc/self/ns/time"));
+  const bootId = attempt(() => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()) || undefined;
+  return {
+    ...(startTime !== undefined ? { startTime } : {}),
+    ...(pidNs !== undefined ? { pidNs } : {}),
+    ...(bootId !== undefined ? { bootId } : {}),
+    ...(netNs !== undefined ? { netNs } : {}),
+    ...(timeNs !== undefined ? { timeNs } : {}),
+    procTrusted: attempt(() => readlinkSync("/proc/self")) === String(process.pid),
+  };
+}
+
+/** /proc/<pid>/stat の中身から、プロセスの開始時刻 (22 番目の欄) を取り出す。読み取れなければ undefined */
+export function parseStartTime(stat: string): string | undefined {
+  // 2 番目の欄 (コマンド名) は括弧で囲まれ、空白や括弧を含み得るので、最後の ")" より後ろを数える。その直後が 3 番目の欄
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return undefined;
+  const value = stat
+    .slice(close + 1)
+    .trim()
+    .split(/\s+/)[19];
+  return value !== undefined && /^\d+$/.test(value) ? value : undefined;
+}
+
+/** このプロセスの開始時刻。/proc がない、または読めなければ undefined */
+export function ownStartTime(
+  read: () => string = () => readFileSync("/proc/self/stat", "utf8"),
+): string | undefined {
+  try {
+    return parseStartTime(read());
+  } catch {
+    return undefined;
+  }
 }
 
 export class DaemonAlreadyRunningError extends Error {
@@ -29,16 +109,27 @@ export function daemonFilePath(repo: string): string {
   return path.join(kantokuDir(repo), "daemon.json");
 }
 
+/** トークンは base64url の文字だけ。改行などが入ったものは HTTP のヘッダーに入れられないので、壊れたファイルとして扱う */
+const isToken = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9_-]+$/.test(v);
+
 function isDaemonInfo(v: unknown): v is DaemonInfo {
   if (typeof v !== "object" || v === null) return false;
   const o = v as Record<string, unknown>;
   return (
     Number.isInteger(o.pid) &&
     typeof o.host === "string" &&
+    // 0 や範囲の外のポートは、つなぐ側が別のポート (0 なら既定の 80) に読み替えてしまう
     Number.isInteger(o.port) &&
-    typeof o.token === "string" &&
-    (o.readToken === undefined || typeof o.readToken === "string") &&
+    (o.port as number) >= 1 &&
+    (o.port as number) <= 65535 &&
+    isToken(o.token) &&
+    (o.readToken === undefined || isToken(o.readToken)) &&
     typeof o.startedAt === "string" &&
+    (o.startTime === undefined || typeof o.startTime === "string") &&
+    (o.pidNs === undefined || typeof o.pidNs === "string") &&
+    (o.bootId === undefined || typeof o.bootId === "string") &&
+    (o.netNs === undefined || typeof o.netNs === "string") &&
+    (o.timeNs === undefined || typeof o.timeNs === "string") &&
     typeof o.version === "string"
   );
 }
