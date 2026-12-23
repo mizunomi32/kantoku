@@ -14,7 +14,7 @@ import {
 import { git } from "../src/git.ts";
 import { runTasks } from "../src/orchestrator.ts";
 import { failedTaskIds, planRerun } from "../src/rerun.ts";
-import { MAX_DETAIL_CHARS, MIGRATIONS, Store } from "../src/store.ts";
+import { MAX_DETAIL_CHARS, MIGRATIONS, type RunRecord, Store, type TaskStatus } from "../src/store.ts";
 import { initRepo, tempDir } from "./helpers.ts";
 
 const YAML = `
@@ -201,6 +201,26 @@ describe("大きな設定", () => {
     }
   });
 });
+
+// 状態を足したら、ここにも足さないと型が合わない
+const RERUN_BY_FAILED: Record<TaskStatus, boolean> = {
+  pending: true,
+  running: true,
+  verifying: true,
+  passed: false,
+  failed: true,
+  "no-changes": false,
+  timeout: true,
+  error: true,
+  interrupted: true,
+};
+test.each(Object.entries(RERUN_BY_FAILED) as [TaskStatus, boolean][])(
+  "failedTaskIds が %s のタスクを含めるか: %s",
+  (status, included) => {
+    const task = { id: "a", agent: "command" as const, status, branch: "b", worktree: "w", attempts: [] };
+    expect(failedTaskIds({ tasks: [task] } as unknown as RunRecord)).toEqual(included ? ["a"] : []);
+  },
+);
 
 describe("planRerun", () => {
   let repo: string;

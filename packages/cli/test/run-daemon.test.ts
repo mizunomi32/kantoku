@@ -423,6 +423,34 @@ describe("rerun", () => {
     expect(listed()).toHaveLength(1);
   });
 
+  test("送り直した先が前の版の daemon なら、前に送った分が届いたかもしれないので、--local を勧めない", async () => {
+    await firstRun();
+    await start();
+    let sent = 0;
+    const net = spy(async (s, pass) => {
+      if (s.method !== "POST") return pass();
+      if (sent++ === 0) throw lost();
+      return apiErrorResponse(404, "not_found", "POST はありません");
+    });
+    const res = await rerun(net);
+    expect(res.code).toBe(1);
+    expect(net.posts()).toHaveLength(2);
+    expect(res.stderr).toContain("再実行に対応していない前の版");
+    expect(res.stderr).toContain("CLI の中では実行しませんでした");
+    expect(res.stderr).not.toContain("--local");
+    expect(listed()).toHaveLength(1);
+  });
+
+  test("実行中なら、いままでのタスクがすべて成功していても、--failed は実行中として断る", async () => {
+    const first = await firstRun({ a: "echo a > a.txt" });
+    openStore(repo).db.exec("UPDATE runs SET status = 'running'");
+    const res = await cli(repo, "rerun", first, "--failed");
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("実行中として記録されている");
+    expect(res.stderr).not.toContain("成功しなかったタスクはありません");
+    expect(listed()).toHaveLength(1);
+  });
+
   test("成功しなかったタスクがなければ、--failed は何も動かさず、そう伝えて 0 で終わる", async () => {
     const first = await firstRun({ a: "echo a > a.txt", b: "true" });
     const res = await cli(repo, "rerun", "--failed");
