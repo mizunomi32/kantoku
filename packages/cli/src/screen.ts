@@ -1,6 +1,7 @@
 import type { RunRecord } from "@kantoku/core";
 import { displayWidth, formatRun } from "./format.ts";
 import type { Io } from "./io.ts";
+import { sanitizeLine } from "./sanitize.ts";
 
 /** 別画面に切り替えて、カーソルを隠す */
 export const ENTER_SCREEN = "\x1b[?1049h\x1b[?25l";
@@ -97,7 +98,8 @@ function cellWidth(ch: string): number {
     (cp >= 0x2900 && cp <= 0x297f) ||
     (cp >= 0x2b00 && cp <= 0x2bff) ||
     (cp >= 0x1f000 && cp <= 0x1f2ff);
-  return maybeWide ? 2 : displayWidth(ch);
+  // 前の文字に重なる文字も、端末によっては 1 文字分を進めるので、0 とは数えない
+  return maybeWide ? 2 : Math.max(1, displayWidth(ch));
 }
 
 /**
@@ -198,7 +200,7 @@ function screenPainter(io: Io, hint: () => string): Painter {
     const size = io.terminalSize?.();
     const columns = size && size.columns > 0 ? size.columns : 80;
     const rows = size && size.rows > 0 ? size.rows : 24;
-    let lines = [...formatRun(run, { now: now() }).split("\n"), "", ...notes, hint()];
+    let lines = [...formatRun(run, { now: now() }).split("\n"), "", ...[...notes, hint()].map(sanitizeLine)];
     // 画面より長いと先頭が流れてしまうので、収まる分だけ描く
     const max = Math.max(1, rows - 1);
     if (lines.length > max) lines = [...lines.slice(0, max - 1), "…（画面に収まらない行は省いています）"];

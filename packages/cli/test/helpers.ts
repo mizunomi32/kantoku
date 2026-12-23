@@ -221,11 +221,12 @@ export function apiErrorResponse(status: number, code: string, message: string):
   return Response.json({ error: { code, message } }, { status });
 }
 
-/** 端末の表示を変えられる文字 (タブと改行以外の制御文字、文字の向きを変える文字) が残っているか */
+/** 端末の表示を変えられる文字 (タブと改行以外の制御文字、文字の向きを変える文字、組になっていないサロゲート) が残っているか */
 export function hasControl(text: string): boolean {
   for (const ch of text) {
     const c = ch.codePointAt(0) ?? 0;
     if ((c < 0x20 && c !== 0x09 && c !== 0x0a) || (c >= 0x7f && c <= 0x9f)) return true;
+    if (c === 0x061c || c === 0x200e || c === 0x200f || (c >= 0xd800 && c <= 0xdfff)) return true;
     if ((c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) return true;
   }
   return false;

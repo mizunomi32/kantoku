@@ -1,4 +1,4 @@
-import { sanitize, sanitizeLine } from "./sanitize.ts";
+import { sanitizeBlock, sanitizeLine } from "./sanitize.ts";
 
 /**
  * 想定していないエラーを、利用者に伝える文にする。ふだんは 1 行。
@@ -9,7 +9,7 @@ export function describeFatal(error: unknown, debug: boolean): string {
   const message = error instanceof Error ? error.message : String(error);
   const head = `予期しないエラーで終了します: ${sanitizeLine(message)}${typeof code === "string" && !message.includes(code) ? `（${sanitizeLine(code)}）` : ""}`;
   if (debug) {
-    const stack = error instanceof Error && error.stack ? `\n${sanitize(error.stack)}` : "";
+    const stack = error instanceof Error && error.stack ? `\n${sanitizeBlock(error.stack)}` : "";
     return `${head}${stack}\n`;
   }
   return `${head}（KANTOKU_DEBUG=1 を付けると、詳しい情報を表示します）\n`;

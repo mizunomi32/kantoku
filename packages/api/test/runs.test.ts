@@ -303,6 +303,13 @@ describe("GET /api/events", () => {
     await sse.cancel();
   });
 
+  test("Last-Event-ID の続きがなくても、繋がったことをコメント行ですぐ伝える", async () => {
+    hub.publish(event("run-1", 1));
+    const { sse } = await open("", { "Last-Event-ID": id(1) });
+    expect(await sse.next()).toEqual({ comment: "connected" });
+    await sse.cancel();
+  });
+
   test("Last-Event-ID: 0 なら、最初のイベントから送る。最初の分が消えていれば reset", async () => {
     hub.publish(event("run-1", 1));
     const { sse } = await open("", { "Last-Event-ID": "0" });
