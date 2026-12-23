@@ -395,25 +395,50 @@ export interface NewWorktree {
   branch: string;
   mark: string;
   commit: string;
+  /** 作る前から、その場所にほかの人のものがあった (placeTaken)。Git はそこに worktree を作らない */
+  taken: boolean;
+}
+
+/** 何もないか、空のディレクトリか (Git は、空のディレクトリには worktree を作る) */
+async function vacant(p: string): Promise<boolean> {
+  if (!(await pathPresent(p))) return true;
+  return readdir(p).then(
+    (names) => names.length === 0,
+    () => false,
+  );
+}
+
+const registeredAt = async (repo: string, at: string | undefined) =>
+  (await readAdmins(await adminRoot(repo))).filter((r) => r.at === at);
+
+/** worktree を作る場所に、すでに何かがあるか、登録があるか。確かめられなければ false (作れなかったときに、残ったものを広く疑う側) */
+export async function placeTaken(repo: string, worktree: string): Promise<boolean> {
+  try {
+    return !(await vacant(worktree)) || (await registeredAt(repo, await locate(worktree))).length > 0;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * 作ったばかりのブランチを消す。残したら false。
  * post-checkout フックがコミットしていることがあるので、作ったときのコミットを指しているときだけ消す (確認と削除は Git が 1 度に行う)。
- * worktree が残っているか、ほかの worktree が使っていれば、HEAD を切り離してコミットした作業があるかもしれないので残す
+ * worktree が残っているか、ほかの worktree が使っていれば、HEAD を切り離してコミットした作業があるかもしれないので残す。
+ * 作る前からあったもの (taken) は、kantoku の worktree ではないので、残っていてもブランチは消してよい
  */
 export async function discardNewBranch(w: NewWorktree): Promise<boolean> {
-  const { repo, worktree, branch, mark, commit } = w;
+  const { repo, worktree, branch, mark, commit, taken } = w;
   try {
     // 印のないブランチは、衝突した既存のもの。kantoku の残したものはない
     if (!(await branchHasMark(repo, branch, mark))) return true;
     const ref = `refs/heads/${branch}`;
-    const at = await locate(worktree);
-    const { main, linked } = await readRegistrations(repo);
-    if (at === undefined || [...main, ...linked].some((r) => r.at === at || !r.certain)) return false;
+    if (!taken) {
+      const at = await locate(worktree);
+      const { main, linked } = await readRegistrations(repo);
+      if (at === undefined || [...main, ...linked].some((r) => r.at === at || !r.certain)) return false;
+      if (!(await vacant(worktree))) return false;
+    }
     if ((await listWorktrees(repo)).some((r) => r.branch === ref)) return false;
-    // 登録も .git もないディレクトリは、Git が worktree を作る前からあった、ほかの人のもの
-    if (await pathPresent(path.join(worktree, ".git"))) return false;
     await git(repo, ["update-ref", "-d", ref, commit]);
     return true;
   } catch {
@@ -421,12 +446,27 @@ export async function discardNewBranch(w: NewWorktree): Promise<boolean> {
   }
 }
 
-/** 作ったばかりの worktree を消す。フックがコミットしたか、変更を残していれば、消さずに false */
+/**
+ * 作ったばかりの worktree を消す。フックがコミットしたか、変更や途中の操作 (rebase など) を残していれば、消さずに false。
+ * フックがもう消していれば true
+ */
 export async function discardNewWorktree(w: NewWorktree): Promise<boolean> {
+  const { repo, worktree, commit } = w;
   try {
-    const head = await git(w.worktree, ["rev-parse", "HEAD"]);
-    if (head !== w.commit) return false;
-    await removeWorktree(w.repo, w.worktree);
+    const at = await locate(worktree);
+    if (at === undefined) return false;
+    const [own, ...others] = await registeredAt(repo, at);
+    const present = await pathPresent(at);
+    if (!own) return !present;
+    const { admin } = own;
+    if (others.length || admin === undefined) return false;
+    const check = async () => {
+      if ((await git(repo, [`--git-dir=${admin}`, "rev-parse", "HEAD"])) !== commit) throw new Error("HEAD");
+      const state = { kind: present ? "normal" : "missing", dir: at, path: own.path, admin } as const;
+      const lost = await lostWithRegistration(repo, state);
+      if (lost) throw new Error(lost.kind);
+    };
+    await removeWorktree(repo, own.path, { check });
     return true;
   } catch {
     return false;

@@ -1,6 +1,6 @@
 import { ChildProcess, spawnSync } from "node:child_process";
 import fs, { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { chmod, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
@@ -2049,7 +2049,9 @@ describe("post-checkout フックが worktree の中でコミットしたとき"
     const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
     try {
       const failure = runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-hook", store });
-      await expect(failure).rejects.toThrow("kantoku clean run-hook");
+      // コミットごと消すコマンドは勧めない
+      await expect(failure).rejects.toThrow("コミットや変更があるかもしれないので、先に中を確かめてください");
+      await expect(failure).rejects.not.toThrow("--delete-branches");
       const left = worktreePath(repo, "run-hook", "a");
       expect(await git(left, ["log", "-1", "--format=%s", rev])).toBe("from-hook");
       expect(store.getRun("run-hook")?.tasks[0]?.creationMark).toBeDefined();
@@ -2057,4 +2059,93 @@ describe("post-checkout フックが worktree の中でコミットしたとき"
       store.close();
     }
   });
+
+  /** created を記録できない Store で動かしたときの、失敗の文 */
+  async function unrecorded(): Promise<string> {
+    class FailingStore extends Store {
+      override updateTask(...args: Parameters<Store["updateTask"]>): void {
+        if (args[2].created) throw new Error("disk full");
+        super.updateTask(...args);
+      }
+    }
+    const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+    try {
+      return await runTasks(config([task("a", "true")]), {
+        taskFile: "k.yaml",
+        runId: "run-hook",
+        store,
+      }).then(
+        () => "",
+        (e: Error) => e.message,
+      );
+    } finally {
+      store.close();
+    }
+  }
+  const REMOVE = `wt=$PWD; cd "$MAIN"; git worktree remove --force "$wt"`;
+
+  test("フックが worktree を消していたら、残ったとは伝えない", async () => {
+    await hook(`MAIN=${q(repo)}; ${COMMIT}; ${REMOVE}`);
+    const message = await unrecorded();
+    expect(message).toContain("作った ブランチ kantoku/run-hook/a を残しました");
+    expect(message).not.toContain(`worktree ${worktreePath(repo, "run-hook", "a")}`);
+    expect(await subject("kantoku/run-hook/a")).toBe("from-hook");
+  });
+
+  test("フックが worktree を消し、ほかに何も残していなければ、ブランチも消して元の失敗だけを返す", async () => {
+    await hook(`MAIN=${q(repo)}; ${REMOVE}`);
+    expect(await unrecorded()).toBe("disk full");
+    expect(await git(repo, ["branch", "--list", "kantoku/run-hook/a"])).toBe("");
+  });
+
+  test("フックが rebase の途中で止めていたら、退避した変更を消さない", async () => {
+    await writeFile(path.join(repo, "tracked.txt"), "one\n");
+    await git(repo, ["add", "tracked.txt"]);
+    await git(repo, ["commit", "-q", "-m", "tracked"]);
+    await hook(
+      `echo two > tracked.txt; GIT_SEQUENCE_EDITOR='echo break >' git rebase -q -i --autostash HEAD >/dev/null 2>&1`,
+    );
+    const message = await unrecorded();
+    const left = worktreePath(repo, "run-hook", "a");
+    expect(message).toContain(`worktree ${left}`);
+    const saved = await readFile(
+      path.join(await git(left, ["rev-parse", "--absolute-git-dir"]), "rebase-merge", "autostash"),
+      "utf8",
+    );
+    expect(await git(repo, ["show", `${saved.trim()}:tracked.txt`])).toBe("two");
+  });
+
+  test("作る場所に空のディレクトリがあっただけなら、フックのコミットと印を残す", async () => {
+    await mkdir(worktreePath(repo, "run-hook", "a"), { recursive: true });
+    await hook(`git checkout -q --detach; ${COMMIT}; exit 1`);
+    const run = await runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-hook" });
+    expect(run.tasks[0]).toMatchObject({ status: "error", creationMark: expect.any(String) });
+    expect(await git(repo, ["branch", "--list", "kantoku/run-hook/a"])).not.toBe("");
+  });
+});
+
+test.each([
+  ["clone", (at: string) => git(repo, ["clone", "-q", repo, at])],
+  ["worktree", (at: string) => git(repo, ["worktree", "add", "-q", "-b", "mine", at])],
+])("作る場所に利用者の %s があれば、それには触れず、作ったブランチと印だけを消す", async (_, put) => {
+  const at = worktreePath(repo, "run-taken", "a");
+  await mkdir(path.dirname(at), { recursive: true });
+  await put(at);
+  await writeFile(path.join(at, "mine.txt"), "mine");
+  const run = await runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-taken" });
+  expect(run.tasks[0]).toMatchObject({ status: "error", created: false });
+  expect(run.tasks[0]?.creationMark).toBeUndefined();
+  expect(await git(repo, ["branch", "--list", "kantoku/run-taken/a"])).toBe("");
+  expect(await readFile(path.join(at, "mine.txt"), "utf8")).toBe("mine");
+  expect(await git(at, ["status", "--porcelain"])).toBe("?? mine.txt");
+});
+
+test("作る場所に利用者の worktree の登録だけが残っていても、作ったブランチと印だけを消す", async () => {
+  const at = worktreePath(repo, "run-taken", "a");
+  await git(repo, ["worktree", "add", "-q", "-b", "mine", at]);
+  await rm(at, { recursive: true });
+  const run = await runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-taken" });
+  expect(run.tasks[0]?.creationMark).toBeUndefined();
+  expect(await git(repo, ["branch", "--list", "kantoku/run-taken/a"])).toBe("");
+  expect(await git(repo, ["worktree", "list", "--porcelain"])).toContain("run-taken/a");
 });

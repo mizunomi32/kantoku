@@ -31,7 +31,7 @@ import {
   type Submission,
   type TaskStatus,
 } from "./store.ts";
-import { discardNewBranch, discardNewWorktree } from "./worktree.ts";
+import { discardNewBranch, discardNewWorktree, placeTaken } from "./worktree.ts";
 
 /** イベントの中身。送るときに runId と時刻を付ける */
 export type OrchestratorEventData =
@@ -734,7 +734,8 @@ class TaskRunner {
     // 作り始めることを、先に印と一緒に記録する。created を記録する前に落ちても、clean が、同じ印の付いたブランチを見つけて
     // 片付けられる。印だけでは kantoku のものとはみなさないので、衝突した既存のものが clean の対象になることはない
     const creationMark = randomUUID();
-    const made = { repo, worktree, branch, mark: creationMark, commit: baseCommit };
+    const taken = await placeTaken(repo, worktree);
+    const made = { repo, worktree, branch, mark: creationMark, commit: baseCommit, taken };
     store.updateTask(runId, task.id, { creationMark });
     try {
       await addWorktree(repo, worktree, branch, baseCommit, creationMark);
@@ -751,15 +752,15 @@ class TaskRunner {
     try {
       store.updateTask(runId, task.id, { created: true, creationMark: null });
     } catch (e) {
-      // 作ったことを記録できなければ、いま作ったものをここで消してから失敗を返す (フックのコミットや変更があれば残す。印があるので clean で消せる)
+      // 作ったことを記録できなければ、いま作ったものをここで消してから失敗を返す (フックのコミットや変更があれば残す)
       const left: string[] = [];
       if (!(await discardNewWorktree(made))) left.push(`worktree ${worktree}`);
       if (!(await discardNewBranch(made))) left.push(`ブランチ ${branch}`);
       if (left.length === 0) throw e;
-      // 何が残ったかを失敗に含めて返す
+      // 何が残ったかを失敗に含めて返す。残したのは、消すと失うものがあるかもしれないからなので、ブランチごと消すコマンドは勧めない
       const reason = messageOf(e);
       const err = new Error(
-        `${reason} (作った ${left.join(" と ")} が残っています。kantoku clean ${runId} --delete-branches で片付けられます)`,
+        `${reason} (作った ${left.join(" と ")} を残しました。post-checkout フックなどのコミットや変更があるかもしれないので、先に中を確かめてください。確かめたあと、worktree は kantoku clean ${runId} で片付けられます。ブランチは残ります)`,
         {
           cause: e,
         },
