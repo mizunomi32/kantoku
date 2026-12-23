@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createWriteStream, readdirSync, readFileSync } from "node:fs";
+import { createWriteStream, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 /** 起動するプロセスの指定 */
@@ -170,6 +171,59 @@ export function groupState(
     seen = scan.pids;
   }
   return "live";
+}
+
+/**
+ * ディレクトリ (その中を含む) を使っているプロセスの pid を返す。
+ * 作業ディレクトリ (cwd) がその中にあるものと、その中のファイルを開いているものを、/proc から探す。自分自身は数えない。
+ * 親が落ちたあと、別のプロセスグループやセッションに移って残った子孫も、cwd を引き継いでいれば見つかる。
+ *
+ * /proc を読めない環境 (macOS など) では確かめられないので undefined を返す (「誰もいない」とは区別する)。
+ * 自分の cwd を /proc から読めないときも、/proc が Linux のものでないか壊れているので undefined にする。
+ *
+ * 見つけられないもの:
+ * - cwd をよそへ移し、ファイルも開かずに、絶対パスで書き込むプロセス
+ * - 別のユーザーのプロセスなど、cwd や開いているファイルを読む権限のないもの (いないものとして扱う)
+ * - マウント名前空間が違い、同じディレクトリが別のパスに見えているプロセス (コンテナーの中など)
+ * - 調べたあとに始まったプロセス、調べている間にできた子 (ある時点の一覧であり、削除と同時には確かめられない)
+ */
+export function processesUsingDir(dir: string, procRoot = "/proc"): number[] | undefined {
+  let entries: string[];
+  try {
+    entries = readdirSync(procRoot);
+    readlinkSync(`${procRoot}/${process.pid}/cwd`);
+  } catch {
+    return undefined;
+  }
+  // /proc のリンクは解決済みのパスを指すので、比べる側もシンボリックリンクを解決する
+  let real: string;
+  try {
+    real = realpathSync(dir);
+  } catch {
+    real = path.resolve(dir);
+  }
+  const inside = (target: string) => target === real || target.startsWith(`${real}${path.sep}`);
+  const uses = (pid: string): boolean => {
+    try {
+      if (inside(readlinkSync(`${procRoot}/${pid}/cwd`))) return true;
+      for (const fd of readdirSync(`${procRoot}/${pid}/fd`)) {
+        try {
+          if (inside(readlinkSync(`${procRoot}/${pid}/fd/${fd}`))) return true;
+        } catch {
+          // 読む間に閉じられた
+        }
+      }
+    } catch {
+      // 読む間に終わったプロセスか、読む権限のないプロセス
+    }
+    return false;
+  };
+  const pids: number[] = [];
+  for (const name of entries) {
+    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
+    if (uses(name)) pids.push(Number(name));
+  }
+  return pids;
 }
 
 function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {

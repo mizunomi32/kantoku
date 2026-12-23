@@ -1,5 +1,16 @@
-import { spawnSync } from "node:child_process";
-import { closeSync, constants, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
@@ -8,6 +19,7 @@ import {
   killAllProcesses,
   MAX_LINE_CHARS,
   MAX_TIMEOUT_MS,
+  processesUsingDir,
   runProcess,
   type SpawnSpec,
 } from "../src/process.ts";
@@ -478,4 +490,78 @@ describe("runProcess", () => {
     expect(res.spawnError).toMatch(/ENOENT/);
     expect(res.exitCode).toBeNull();
   });
+});
+
+describe("processesUsingDir", () => {
+  /** 偽の /proc を作る。cwd と開いているファイルは、本物と同じくシンボリックリンクで表す */
+  function fakeProc(procs: Record<number, { cwd?: string; fds?: string[] }>): string {
+    const root = path.join(dir, "proc");
+    for (const [pid, p] of Object.entries(procs)) {
+      mkdirSync(path.join(root, pid, "fd"), { recursive: true });
+      if (p.cwd !== undefined) symlinkSync(p.cwd, path.join(root, pid, "cwd"));
+      (p.fds ?? []).forEach((target, i) => {
+        symlinkSync(target, path.join(root, pid, "fd", String(i)));
+      });
+    }
+    // プロセスでない項目は読み飛ばす
+    mkdirSync(path.join(root, "self"), { recursive: true });
+    writeFileSync(path.join(root, "uptime"), "1.00 1.00\n");
+    return root;
+  }
+
+  test("cwd がその中にあるプロセスと、その中のファイルを開いているプロセスを返す", () => {
+    const wt = path.join(dir, "wt");
+    mkdirSync(path.join(wt, "sub"), { recursive: true });
+    const root = fakeProc({
+      [process.pid]: { cwd: wt },
+      10: { cwd: wt },
+      11: { cwd: path.join(wt, "sub") },
+      12: { cwd: "/", fds: ["/dev/null", "pipe:[123]", path.join(wt, "out.log")] },
+      // 名前が同じ文字で始まるだけの隣のディレクトリ、親のディレクトリ、消えた cwd は数えない
+      13: { cwd: `${wt}-other`, fds: [`${wt}.lock`] },
+      14: { cwd: dir },
+      15: { cwd: "/gone (deleted)" },
+      // cwd を読めないプロセス (読む間に終わった、権限がない)
+      16: {},
+    });
+    // 自分自身は数えない
+    expect(processesUsingDir(wt, root)).toEqual([10, 11, 12]);
+    expect(processesUsingDir(path.join(wt, "sub"), root)).toEqual([11]);
+    expect(processesUsingDir(path.join(dir, "empty"), root)).toEqual([]);
+  });
+
+  test("シンボリックリンク越しに指定しても、解決したパスで比べる", () => {
+    const wt = path.join(dir, "wt");
+    mkdirSync(wt);
+    symlinkSync(wt, path.join(dir, "link"));
+    const root = fakeProc({ [process.pid]: { cwd: "/" }, 10: { cwd: wt } });
+    expect(processesUsingDir(path.join(dir, "link"), root)).toEqual([10]);
+  });
+
+  test("/proc がない、または自分の cwd を読めないときは、確かめられないとして undefined を返す", () => {
+    expect(processesUsingDir(dir, path.join(dir, "no-proc"))).toBeUndefined();
+    // 自分の項目がない /proc は、Linux のものではないか壊れている。「誰もいない」とは答えない
+    const root = fakeProc({ 10: { cwd: "/" } });
+    expect(processesUsingDir(dir, root)).toBeUndefined();
+  });
+
+  test.skipIf(!existsSync("/proc/self/cwd"))(
+    "本物の /proc から、別のプロセスグループに移ったプロセスも見つける",
+    async () => {
+      const wt = path.join(dir, "wt");
+      mkdirSync(wt);
+      expect(processesUsingDir(wt)).toEqual([]);
+      // detached で、自分とは別のプロセスグループ (とセッション) で動かす
+      const child = spawn("sleep", ["30"], { cwd: wt, detached: true, stdio: "ignore" });
+      try {
+        await once(child, "spawn");
+        expect(processesUsingDir(wt)).toEqual([child.pid]);
+        expect(processesUsingDir(dir)).toEqual([child.pid]);
+      } finally {
+        child.kill("SIGKILL");
+        await once(child, "exit");
+      }
+      expect(processesUsingDir(wt)).toEqual([]);
+    },
+  );
 });

@@ -204,7 +204,7 @@ describe("Store", () => {
     expect(second.getRun("run-1")?.tasks).toHaveLength(2);
 
     const raw = new DatabaseSync(file);
-    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+    expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
     expect(raw.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     raw.close();
   });
@@ -231,6 +231,27 @@ describe("Store", () => {
 
   describe("recoverInterrupted", () => {
     const endedAt = "2026-12-20T12:00:00.000Z";
+
+    test("片付けた実行には recoveredAt を入れる。自分で閉じた実行や終わった実行には入れない", () => {
+      const store = open();
+      seed(store, "dead", "2026-12-20T10:00:00.000Z", 111);
+      seed(store, "closed", "2026-12-20T10:00:00.000Z", 222);
+      seed(store, "done", "2026-12-20T10:00:00.000Z", 222);
+      store.closeRun("closed", "2026-12-20T11:00:00.000Z");
+      store.finishRun("done", "completed", "2026-12-20T11:00:00.000Z");
+
+      expect(
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        ),
+      ).toEqual(["dead"]);
+      expect(store.getRun("dead")).toMatchObject({ status: "interrupted", recoveredAt: endedAt });
+      expect(store.getRun("closed")).toMatchObject({ status: "interrupted" });
+      expect(store.getRun("closed")?.recoveredAt).toBeUndefined();
+      expect(store.getRun("done")?.recoveredAt).toBeUndefined();
+    });
 
     test("プロセスがもう動いていない実行と、その終わっていないタスク・試行を interrupted にする", () => {
       const store = open();
@@ -413,6 +434,37 @@ describe("Store", () => {
     expect(store.getRun("run-1")).toMatchObject({ concurrency: 9 });
     const [code] = await once(child, "exit");
     expect(code).toBe(0);
+  });
+
+  test("版 3 の DB を開くと recovered_at を足し、前からある実行はそのまま読める", async () => {
+    const dir = await tempDir("store");
+    const file = path.join(dir, "kantoku.db");
+    const raw = new DatabaseSync(file);
+    for (const sql of MIGRATIONS.slice(0, 3)) raw.exec(sql);
+    raw.exec("PRAGMA user_version = 3");
+    raw.exec(`
+      INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at, ended_at, pid)
+      VALUES ('old-done', '/repo', 'main', 'abc', 'k.yaml', 1, 'interrupted', '2026-12-20T09:00:00.000Z', '2026-12-20T09:30:00.000Z', 111),
+             ('old-running', '/repo', 'main', 'abc', 'k.yaml', 1, 'running', '2026-12-20T10:00:00.000Z', NULL, 111);
+    `);
+    raw.close();
+
+    const store = open(file);
+    expect(store.db.prepare("PRAGMA user_version").get()).toEqual({ user_version: MIGRATIONS.length });
+    // 前の版が interrupted にした実行には印がない (前の版と同じ扱いのまま)
+    const old = store.getRun("old-done");
+    expect(old).toMatchObject({ status: "interrupted", pid: 111 });
+    expect(old?.recoveredAt).toBeUndefined();
+    // 移行したあとに片付けた実行には印が付く
+    const endedAt = "2026-12-20T12:00:00.000Z";
+    expect(
+      store.recoverInterrupted(
+        endedAt,
+        () => false,
+        () => false,
+      ),
+    ).toEqual(["old-running"]);
+    expect(store.getRun("old-running")?.recoveredAt).toBe(endedAt);
   });
 
   test("古い DB を複数のプロセスが同時に開いても、移行は 1 度だけ行う", async () => {

@@ -1,9 +1,12 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { access, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { loadConfig, Store, VERSION } from "@kantoku/core";
 import { beforeEach, describe, expect, test } from "vitest";
 import { TEMPLATE } from "../src/cli.ts";
-import { cli, git, initRepo } from "./helpers.ts";
+import { cli, cliWith, deadPid, git, initRepo } from "./helpers.ts";
 
 let repo: string;
 beforeEach(async () => {
@@ -181,6 +184,94 @@ describe("run", () => {
     const forced = await cli(repo, "clean", runId, "--force");
     expect(forced.code).toBe(0);
     expect(await exists(alpha)).toBe(false);
+  });
+
+  test.skipIf(!existsSync("/proc/self/cwd"))(
+    "clean は、worktree を使っているプロセスがあれば --force なしでは消さない",
+    async () => {
+      await writeTasks(TWO_TASKS);
+      const res = await cli(repo, "run", "kantoku.yaml");
+      const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+      const alpha = path.join(repo, ".kantoku", "worktrees", runId, "alpha");
+      // 親が落ちたあと、別のプロセスグループに移って残ったエージェントの子孫にあたる
+      const child = spawn("sleep", ["30"], { cwd: alpha, detached: true, stdio: "ignore" });
+      try {
+        await once(child, "spawn");
+        const clean = await cli(repo, "clean", runId, "--delete-branches");
+        expect(clean.code).toBe(1);
+        expect(clean.stderr).toContain(
+          `使っているプロセスがあるので残します: .kantoku/worktrees/${runId}/alpha（pid ${child.pid}。`,
+        );
+        expect(await exists(alpha)).toBe(true);
+        // 残した worktree のブランチは消さない。使われていない worktree は片付ける
+        expect(await git(repo, ["branch", "--list", `kantoku/${runId}/alpha`])).not.toBe("");
+        expect(clean.stdout).toContain(`worktree を削除: .kantoku/worktrees/${runId}/beta`);
+      } finally {
+        child.kill("SIGKILL");
+        await once(child, "exit");
+      }
+      // プロセスが止まれば片付けられる
+      const again = await cli(repo, "clean", runId);
+      expect(again.code).toBe(0);
+      expect(await exists(alpha)).toBe(false);
+    },
+  );
+
+  test("clean は、使っているプロセスがあっても --force なら消す", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    const alpha = path.join(repo, ".kantoku", "worktrees", runId, "alpha");
+    const io = { processesUsingDir: () => [4242] };
+    expect((await cliWith(io, repo, "clean", runId)).code).toBe(1);
+    expect(await exists(alpha)).toBe(true);
+    expect((await cliWith(io, repo, "clean", runId, "--force")).code).toBe(0);
+    expect(await exists(alpha)).toBe(false);
+  });
+
+  test("clean は、プロセスを確かめられない環境では、復旧で閉じた実行だけを --force なしでは消さない", async () => {
+    await writeTasks(TWO_TASKS);
+    // /proc のない環境 (macOS など) にあたる
+    const io = { processesUsingDir: () => undefined };
+    const runIdOf = (stdout: string) => /実行 (\S+)（/.exec(stdout)?.[1] as string;
+
+    // ふつうに終わった実行は、これまでどおり片付ける
+    const normal = runIdOf((await cli(repo, "run", "kantoku.yaml")).stdout);
+    expect((await cliWith(io, repo, "clean", normal, "--delete-branches")).code).toBe(0);
+    expect(await exists(path.join(repo, ".kantoku", "worktrees", normal, "alpha"))).toBe(false);
+
+    // 動かしていたプロセスが落ち、daemon の起動時の復旧が interrupted にした実行
+    const runId = runIdOf((await cli(repo, "run", "kantoku.yaml")).stdout);
+    const store = Store.forRepo(repo);
+    store.db.prepare("UPDATE runs SET status = 'running', pid = ? WHERE id = ?").run(deadPid(), runId);
+    expect(store.recoverInterrupted(new Date().toISOString())).toEqual([runId]);
+    store.close();
+    const alpha = path.join(repo, ".kantoku", "worktrees", runId, "alpha");
+
+    const clean = await cliWith(io, repo, "clean", runId);
+    expect(clean.code).toBe(1);
+    expect(clean.stderr).toContain(
+      `プロセスが残っていないことを確かめられないので残します: .kantoku/worktrees/${runId}/alpha`,
+    );
+    expect(await exists(alpha)).toBe(true);
+    expect(await exists(path.join(repo, ".kantoku", "worktrees", runId, "beta"))).toBe(true);
+
+    // 確かめられる環境で誰も使っていなければ、--force なしで片付けられる
+    expect((await cliWith({ processesUsingDir: () => [] }, repo, "clean", runId)).code).toBe(0);
+    expect(await exists(alpha)).toBe(false);
+  });
+
+  test("clean は、プロセスを確かめられない環境でも、復旧で閉じた実行を --force なら消す", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    const store = Store.forRepo(repo);
+    store.db.prepare("UPDATE runs SET status = 'running', pid = ? WHERE id = ?").run(deadPid(), runId);
+    expect(store.recoverInterrupted(new Date().toISOString())).toEqual([runId]);
+    store.close();
+    const forced = await cliWith({ processesUsingDir: () => undefined }, repo, "clean", runId, "--force");
+    expect(forced.code).toBe(0);
+    expect(await exists(path.join(repo, ".kantoku", "worktrees", runId, "alpha"))).toBe(false);
   });
 
   test("成功しなかったタスクがあれば終了コード 2", async () => {

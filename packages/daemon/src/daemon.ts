@@ -94,15 +94,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   await ensureExcluded(repo, ".kantoku/");
   const store = Store.forRepo(repo);
   let server: Server | undefined;
+  let published = false;
   try {
-    const recovered = store.recoverInterrupted(new Date().toISOString());
-    if (recovered.length) {
-      log(
-        `前の daemon が止まったままだった実行を interrupted にしました: ${recovered.join(", ")}\n` +
-          "  エージェントのプロセスが残っていることがあります。必要なら確かめて止めてください",
-      );
-    }
-
     const hub = new EventHub(opts.eventBuffer ?? DEFAULT_EVENT_BUFFER);
     const manager = new RunManager({
       repo,
@@ -134,6 +127,18 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       version: VERSION,
     };
     await writeDaemonFile(repo, info);
+    published = true;
+
+    // 前の daemon の実行を片付けるのは、待ち受けと daemon.json の公開に成功してから。
+    // 起動に失敗した daemon は、履歴を書き換えない
+    const recovered = store.recoverInterrupted(new Date().toISOString());
+    if (recovered.length) {
+      log(
+        `前の daemon が止まったままだった実行を interrupted にしました: ${recovered.join(", ")}\n` +
+          "  エージェントのプロセスが残っていることがあります。必要なら確かめて止めてください" +
+          "（kantoku clean は、worktree を使っているプロセスが見つかるか、いないことを確かめられないときは、--force なしでは消しません）",
+      );
+    }
 
     let stopping: Promise<void> | undefined;
     const stop = () => {
@@ -155,6 +160,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   } catch (e) {
     if (server?.listening) await closeServer(server);
     store.close();
+    // 公開したあとの失敗 (復旧の書き込みなど) では、自分の daemon.json を残さない
+    if (published) await removeDaemonFile(repo, process.pid).catch(() => {});
     throw e;
   }
 }

@@ -8,6 +8,7 @@ import {
   git,
   hasUncommittedChanges,
   loadConfig,
+  processesUsingDir,
   removeWorktree,
   repoRoot,
   runTasks,
@@ -23,6 +24,11 @@ export interface Io {
   cwd: string;
   /** Ctrl-C などで中断するためのシグナル */
   signal?: AbortSignal;
+  /**
+   * ディレクトリを使っているプロセスの pid。確かめられない環境では undefined。
+   * 省略すると core の processesUsingDir (テストで差し替える)
+   */
+  processesUsingDir?: (dir: string) => number[] | undefined;
 }
 
 export const HELP = `kantoku ${VERSION} — コーディングエージェントを git worktree で並列に動かすオーケストレーター
@@ -41,7 +47,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --json                  status: JSON で出力する
   -n, --limit <n>         list: 表示する件数（既定: 20）
   --delete-branches       clean: ブランチも削除する
-  --force                 clean: 実行中の記録や、コミットしていない変更があっても片付ける
+  --force                 clean: 実行中の記録や、コミットしていない変更、worktree を使っているプロセスがあっても片付ける
   -h, --help              このヘルプを表示する
   -v, --version           バージョンを表示する
 
@@ -264,6 +270,27 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
               );
               kept = true;
               continue;
+            }
+            if (!values.force) {
+              // 親が落ちたあとに残ったエージェントの子孫などが、まだこの worktree で動いていることがある。
+              // 消す直前に確かめる (ある時点の確認なので、このあとに始まるプロセスまでは防げない)
+              const users = (io.processesUsingDir ?? processesUsingDir)(t.worktree);
+              if (users?.length) {
+                io.stderr(
+                  `使っているプロセスがあるので残します: ${path.relative(repo, t.worktree)}（pid ${users.join(", ")}。止めてからやり直すか、消すときは --force を付けてください）\n`,
+                );
+                kept = true;
+                continue;
+              }
+              // 確かめられない環境では、落ちた daemon の実行 (recoverInterrupted が閉じたもの) だけを断る。
+              // その実行は、親と試行のプロセスグループしか確かめずに interrupted にしている
+              if (users === undefined && record.recoveredAt) {
+                io.stderr(
+                  `プロセスが残っていないことを確かめられないので残します: ${path.relative(repo, t.worktree)}（動かしていたプロセスが落ちたあとに閉じた実行です。エージェントや検証のプロセスが止まっていることを確かめてから --force を付けてください）\n`,
+                );
+                kept = true;
+                continue;
+              }
             }
             // 確認のあとに書き込まれた変更は、削除する Git がもう一度確かめて断る
             try {
