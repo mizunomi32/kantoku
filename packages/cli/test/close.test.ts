@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ownExecutorMark, PID_SPAWNING } from "@kantoku/core";
-import { startDaemon } from "@kantoku/daemon";
+import { acquireDaemonLock, daemonFilePath, daemonLockPath, startDaemon } from "@kantoku/daemon";
 import { beforeEach, describe, expect, test } from "vitest";
 import { cli, deadPid, git, initRepo, openStore, seedRun, tempDir } from "./helpers.ts";
 
@@ -84,6 +84,86 @@ describe("kantoku close", () => {
     } finally {
       await daemon.stop();
     }
+  });
+
+  describe.skipIf(!existsSync("/proc/self/stat"))("daemon につながないとき", () => {
+    const at = "2026-12-21T10:00:00.000Z";
+    /** この pid の daemon の daemon.json と、その daemon が動かしている実行。over は両方のプロセスの値を変える */
+    async function seedDaemon(over: { bootId?: string; pidNs?: string } = {}, file: object = {}) {
+      const own = { ...ownExecutorMark(), ...over };
+      seed(process.pid, own);
+      const lock = await acquireDaemonLock(repo);
+      openStore(repo)
+        .db.prepare("UPDATE runs SET started_at = ?, daemon_lock = ?")
+        .run(at, lock.id ?? null);
+      const info = { pid: process.pid, host: "127.0.0.1", port: 1, token: "t", startedAt: at, version: "0" };
+      await writeFile(daemonFilePath(repo), JSON.stringify({ ...info, ...own, ...file }));
+      return lock;
+    }
+    const OTHER = { bootId: "00000000-0000-0000-0000-000000000000" };
+    const force = async () => {
+      const res = await cli(repo, "close", RUN, "--force");
+      return { ...res, status: record().status };
+    };
+
+    test.each<[string, object, object]>([
+      ["起動 ID が違う", OTHER, {}],
+      ["起動 ID と pid の名前空間が違う", { ...OTHER, pidNs: "pid:[2]" }, {}],
+      ["pid とネットワークの名前空間が違う", { pidNs: "pid:[2]" }, { netNs: "net:[2]" }],
+      ["待ち受けているアドレスがこのマシンのものではない", OTHER, { host: "203.0.113.9" }],
+      ["応答しない", { pidNs: "pid:[2]" }, {}],
+    ])(
+      "%s daemon でも、daemon.lock を持っていれば動いているので、--force でも閉じない。外れれば --force で閉じられる",
+      async (_name, over, file) => {
+        const lock = await seedDaemon(over, file);
+        try {
+          expect(await force()).toMatchObject({
+            code: 1,
+            status: "running",
+            stderr: expect.stringContaining("まだ動いているので、閉じません"),
+          });
+          // その daemon の起動より前の実行は、その daemon のものではない
+          const { db } = openStore(repo);
+          db.prepare("UPDATE runs SET started_at = '2026-12-21T09:59:59.000Z'").run();
+          expect(await force()).toMatchObject({ code: 0, status: "interrupted" });
+          db.prepare("UPDATE runs SET status = 'running', started_at = ?").run(at);
+        } finally {
+          lock.release();
+        }
+        // マシンの再起動の前のものなど
+        expect((await cli(repo, "close", RUN)).code).toBe(1);
+        expect(await force()).toMatchObject({ code: 0, status: "interrupted" });
+      },
+    );
+
+    test("daemon.json が消えていても、daemon の実行で、daemon.lock を持つものがいれば、--force でも閉じない", async () => {
+      const lock = await seedDaemon(OTHER);
+      try {
+        await rm(daemonFilePath(repo));
+        expect(await force()).toMatchObject({
+          code: 1,
+          status: "running",
+          stderr: expect.stringContaining("まだ動いているかもしれないので、閉じません"),
+        });
+        // daemon が動かしていた実行でなければ、ロックは関係がない
+        openStore(repo).db.prepare("UPDATE runs SET daemon_lock = NULL").run();
+        expect(await force()).toMatchObject({ code: 0, status: "interrupted" });
+      } finally {
+        lock.release();
+      }
+    });
+
+    test("daemon.lock を読めなければ、--force でも閉じない。ファイルを消して直せば閉じられる", async () => {
+      (await seedDaemon(OTHER)).release();
+      await writeFile(daemonLockPath(repo), "x".repeat(4096));
+      expect(await force()).toMatchObject({
+        code: 1,
+        status: "running",
+        stderr: expect.stringContaining(".kantoku/daemon.lock を読めるようにしてから"),
+      });
+      await rm(daemonLockPath(repo));
+      expect(await force()).toMatchObject({ code: 0, status: "interrupted" });
+    });
   });
 
   test.each([
