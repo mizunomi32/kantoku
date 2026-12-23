@@ -55,18 +55,20 @@ describe("kantoku close", () => {
     expect(record().endedAt).toBe(run.endedAt);
   });
 
-  test("動いていると分かっている実行は、--force でも閉じない", async () => {
-    seed(process.pid, ownExecutorMark());
-    // /proc のない環境では、動いているとまでは分からない
-    if (ownExecutorMark().startTime === undefined) return;
-    for (const args of [[], ["--force"]]) {
-      const res = await cli(repo, "close", RUN, ...args);
-      expect(res.code).toBe(1);
-      expect(res.stderr).toContain("まだ動いているので、閉じません");
-      expect(res.stderr).toContain(`kantoku cancel ${RUN}`);
-      expect(record().status).toBe("running");
-    }
-  });
+  // /proc のない環境では、動いているとまでは分からない
+  test.skipIf(!existsSync("/proc/self/stat"))(
+    "動いていると分かっている実行は、--force でも閉じない",
+    async () => {
+      seed(process.pid, ownExecutorMark());
+      for (const args of [[], ["--force"]]) {
+        const res = await cli(repo, "close", RUN, ...args);
+        expect(res.code).toBe(1);
+        expect(res.stderr).toContain("まだ動いているので、閉じません");
+        expect(res.stderr).toContain(`kantoku cancel ${RUN}`);
+        expect(record().status).toBe("running");
+      }
+    },
+  );
 
   test("動いている daemon の pid なら、見分ける値がなくても閉じない。daemon より前に登録された実行は別", async () => {
     const daemon = await startDaemon({ repo, log: () => {} });
@@ -115,7 +117,7 @@ describe("kantoku close", () => {
     expect(record()).toMatchObject({ status: "interrupted", recoveredAt: expect.any(String) });
   });
 
-  test("残っていそうなエージェントがいるまま閉じると、試行に残し、clean が worktree を消さない理由になる", async () => {
+  test("残っていそうなエージェントがいるまま閉じると、止まったことを確かめていないと試行に残す", async () => {
     seed(deadPid());
     // このテストのプロセスグループの代わりに、起動しかけの印を使う (実在するグループに頼らない)
     attempt(PID_SPAWNING);

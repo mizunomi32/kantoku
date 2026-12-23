@@ -387,4 +387,57 @@ describe("記録を閉じられなかった実行", () => {
     expect(manager.unclosed()).toEqual([]);
     expect(store.getRun(runId)?.status).toBe("interrupted");
   });
+
+  test("閉じ直すときは、ほかの接続のロックを待たない。停止のときに待つのは 1 度だけ", async () => {
+    const first = await leave();
+    const { runId: second } = await manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" });
+    await manager.wait(second);
+    const close = vi.spyOn(store, "closeRun");
+    const waits = () => close.mock.calls.splice(0).map(([, , opts]) => opts?.wait !== false);
+    manager.cancel(first);
+    expect(waits()).toEqual([false, false]);
+    await manager.shutdown();
+    expect(waits()).toEqual([true, false]);
+    expect(manager.unclosed()).toEqual([first, second]);
+  });
+
+  test("閉じ直す間隔を、上限まで倍に延ばす。閉じられたら最初に戻し、停止したらやめる", async () => {
+    /** 閉じ直しのタイマーだけを、テストから動かす (ほかのタイマーの時間とは重ならない値にする) */
+    const DELAYS = [7001, 14_002, 28_004, 30_000];
+    const timers: { delay: number; run: () => void; handle: NodeJS.Timeout }[] = [];
+    const real = globalThis.setTimeout;
+    const set = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      run: () => void,
+      delay: number,
+      ...args: unknown[]
+    ) => {
+      if (!DELAYS.includes(delay)) return real(() => (run as (...a: unknown[]) => void)(...args), delay);
+      const handle = real(() => {}, 0);
+      timers.push({ delay, run, handle });
+      return handle;
+    }) as typeof setTimeout);
+    const clear = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      const runId = await leave(7001);
+      for (let i = 0; i < 4; i++) timers.at(-1)?.run();
+      expect(timers.map((t) => t.delay)).toEqual([...DELAYS, 30_000]);
+      repair();
+      timers.at(-1)?.run();
+      expect(store.getRun(runId)?.status).toBe("interrupted");
+      expect(timers).toHaveLength(5);
+
+      breakRuns();
+      const again = await manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" });
+      await manager.wait(again.runId);
+      expect(timers.at(-1)?.delay).toBe(7001);
+      await manager.shutdown();
+      expect(clear).toHaveBeenCalledWith(timers.at(-1)?.handle);
+      // 止めたあとは、もう予約しない
+      manager.cancel(again.runId);
+      expect(timers).toHaveLength(6);
+    } finally {
+      set.mockRestore();
+      clear.mockRestore();
+    }
+  });
 });
