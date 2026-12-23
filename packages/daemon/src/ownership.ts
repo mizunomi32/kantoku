@@ -141,7 +141,8 @@ function lockFailure(file: string, e: unknown): DaemonLockError {
       owner !== undefined && owner !== process.geteuid?.() ? { owner } : {},
     );
   }
-  return new DaemonLockError(String((e as NodeJS.ErrnoException)?.message ?? e), e);
+  // 文にはパスが入る。その改行で、別の行を装えないようにする
+  return new DaemonLockError(String((e as NodeJS.ErrnoException)?.message ?? e).replaceAll("\n", "\\n"), e);
 }
 
 /**

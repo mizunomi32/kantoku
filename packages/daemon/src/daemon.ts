@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createAdaptorServer } from "@hono/node-server";
-import { createApp } from "@kantoku/api";
+import { createApp, type StreamLimits } from "@kantoku/api";
 import {
   type AgentAdapter,
   type AgentKind,
@@ -32,6 +32,8 @@ export interface DaemonOptions {
   eventBuffer?: number;
   /** 停止のとき、SSE の接続が最後まで送って閉じるのを待つ時間 (ミリ秒)。既定は 1 秒 */
   closeGraceMs?: number;
+  /** SSE の接続の上限。省略すると api の既定値 */
+  streamLimits?: StreamLimits;
   /** 起動時の警告などを伝える。省略すると console.error */
   log?: (message: string) => void;
   /** テスト用 */
@@ -177,6 +179,7 @@ async function startOwned(
       runs: manager,
       events: hub,
       info: { version: VERSION, repo, pid: process.pid },
+      ...(opts.streamLimits ? { streamLimits: opts.streamLimits } : {}),
       logError: (e) => log(`API でエラーが起きました: ${(e as Error)?.stack ?? e}`),
     });
     const httpServer = createAdaptorServer({

@@ -16,7 +16,7 @@ import {
 } from "./client.ts";
 import { formatEvent, formatRun, runExitCode } from "./format.ts";
 import { EXIT_INTERRUPTED, type Io, sleep } from "./io.ts";
-import { sanitize, sanitizeLine } from "./sanitize.ts";
+import { sanitize, sanitizeBlock, sanitizeLine } from "./sanitize.ts";
 import type { Painter } from "./screen.ts";
 import { abandonedMessage, isObject, runAbandoned, TASK_STATUSES, track } from "./watch.ts";
 
@@ -182,7 +182,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
           reason = "daemon の応答を読み取れません";
         } else {
           const error = await readApiError(res, timeoutMs);
-          const shown = sanitize(error.message);
+          const shown = sanitizeBlock(error.message);
           // 探してから送るまでに daemon が再起動した。断られているので、登録はされていない
           if (res.status === 401) reason = shown;
           else if (

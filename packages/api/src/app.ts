@@ -5,7 +5,7 @@ import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { bearerAuth } from "hono/bearer-auth";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
-import { streamSSE } from "hono/streaming";
+import { type SSEStreamingApi, streamSSE } from "hono/streaming";
 import { apiError } from "./errors.ts";
 import {
   attemptFinished,
@@ -35,6 +35,7 @@ import {
   submissionDigest,
   submitRejection,
 } from "./runs.ts";
+import { type StreamLimits, StreamSlots, watchConnection } from "./streams.ts";
 
 /** 実行の記録のうち、API が読むもの。daemon は core の Store をそのまま渡す */
 export interface RunReader {
@@ -62,8 +63,10 @@ export interface ApiDeps {
   logError?: (error: unknown) => void;
   /** ログの追従で、ファイルを読み直す間隔 (ミリ秒)。読み直しの最短の間隔 (100ms) より短くすると、そちらもこの値になる (テスト用) */
   logPollMs?: number;
-  /** イベントの SSE で、接続を保つコメント行を送る間隔 (ミリ秒)。既定は 15 秒 */
+  /** SSE (イベントとログの追従) で、接続を保つコメント行を送る間隔 (ミリ秒)。既定は 15 秒 */
   keepAliveMs?: number;
+  /** SSE の接続の上限 (全体とトークンの種類ごとの数、受け取らない相手を待つ時間)。数を超えた要求は 429 too_many_streams にする */
+  streamLimits?: StreamLimits;
 }
 
 /** トークンで許される範囲。read は参照だけ、full はすべて */
@@ -145,6 +148,47 @@ function parseLimit(raw: string | undefined): number | undefined {
 export function createApp(deps: ApiDeps) {
   const scopeOf = tokenScopeResolver(deps.token, deps.readToken);
   const logError = deps.logError ?? ((e: unknown) => console.error(e));
+  const keepAliveMs = deps.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
+  const slots = new StreamSlots(deps.streamLimits);
+
+  /**
+   * SSE を始める。SSE のルートは、上限から漏れないよう、必ずこれを使う。
+   * 数えた分を返すのは、応答を渡し終えたか、接続が切れたとき。run が終わっても、相手が受け取らなければ
+   * 送りきれない分とソケットが残るので、まだ返さない。run が読み出しなどで止まっていても、接続が切れれば返す。
+   * 接続を見られないとき (app.request など) だけは、run が終わったときに返す
+   */
+  const sse = (c: Context<AppEnv>, run: (stream: SSEStreamingApi) => Promise<void>) => {
+    const release = slots.acquire(c.get("scope"));
+    if (!release) {
+      return c.json(
+        apiError(
+          "too_many_streams",
+          "同時に開ける SSE の接続の上限に達しています。ほかの接続が閉じてから、やり直してください",
+        ),
+        429,
+      );
+    }
+    return streamSSE(c, async (stream) => {
+      stream.onAbort(release);
+      const running = run(stream);
+      // run が onAbort を登録したあとに見始める (もう切れていれば、すぐ中断するため)
+      const watched = watchConnection(c.env, slots.stallMs, () => {
+        if (!stream.closed) stream.abort();
+        release();
+      });
+      try {
+        await running;
+      } catch (e) {
+        try {
+          logError(e);
+        } catch {
+          // 記録に失敗しても、接続は閉じる
+        }
+      } finally {
+        if (!watched) release();
+      }
+    });
+  };
 
   // authenticated: 認証を通った要求の印。これより後で投げられた HTTPException は、そのまま返さない
   const app = new Hono<AppEnv>()
@@ -311,8 +355,7 @@ export function createApp(deps: ApiDeps) {
         id: eventId(epoch, seq),
         data: JSON.stringify({ seq }),
       });
-      const keepAliveMs = deps.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
-      return streamSSE(c, async (stream) => {
+      return sse(c, async (stream) => {
         const wanted = (e: FeedEvent) => runId === undefined || e.runId === runId;
         // 先に購読してから、これまでの分を読む。間に起きたイベントを落とさないため
         let pending: FeedEvent[] = [];
@@ -358,6 +401,8 @@ export function createApp(deps: ApiDeps) {
             const replay = lastEventId === null ? undefined : deps.events.since(lastEventId);
             if (lastEventId !== null && replay?.complete) {
               sent = lastEventId;
+              // 続きが 1 件もなくても、繋がったことはすぐ伝える (何も届かずに切れたときと区別できるように)
+              await stream.write(": connected\n\n");
               for (const e of replay.events) {
                 if (ac.signal.aborted) return;
                 sent = e.seq;
@@ -449,10 +494,11 @@ export function createApp(deps: ApiDeps) {
       const resume = parseNonNegativeInt(c.req.header("Last-Event-ID"), offset) ?? offset;
       const pollMs = deps.logPollMs ?? DEFAULT_LOG_POLL_MS;
       const gapMs = Math.min(MIN_LOG_READ_GAP_MS, pollMs);
-      return streamSSE(c, async (stream) => {
+      return sse(c, async (stream) => {
         const ac = new AbortController();
         stream.onAbort(() => ac.abort());
         let position = resume;
+        let sentAt = performance.now();
         try {
           while (!ac.signal.aborted) {
             const started = Date.now();
@@ -478,6 +524,7 @@ export function createApp(deps: ApiDeps) {
                 id: String(position),
                 data: JSON.stringify({ text: chunk.text, offset: position }),
               });
+              sentAt = performance.now();
             }
             if (ac.signal.aborted) return;
             if (finished) {
@@ -492,6 +539,11 @@ export function createApp(deps: ApiDeps) {
                 }),
               });
               return;
+            }
+            // 書き込みのない間も送る。送らないと、相手が黙っていなくなった接続に気づけず、上限の 1 本分がふさがったままになる
+            if (performance.now() - sentAt >= keepAliveMs) {
+              await stream.write(": keep-alive\n\n");
+              sentAt = performance.now();
             }
             await waitForChange(file, pollMs, ac.signal);
             const rest = gapMs - (Date.now() - started);

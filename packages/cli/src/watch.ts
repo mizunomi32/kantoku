@@ -96,7 +96,9 @@ function formatInterval(ms: number): string {
  * 新しい接続では ready を待ってから状態を取る (購読が始まってから取るので、以後のイベントと合わせて取りこぼさない)。
  * 接続が切れたら Last-Event-ID を付けて繋ぎ直し、続けて失敗したら DB を読み直す方式に切り替える。
  * 「繋がった」と数えるのは、状態を取って描けたとき (onEvent があれば、描かずに、実行中の状態を取れたとき)。
- * 接続できても状態を取れなければ、失敗に数える
+ * 接続できても状態を取れなければ、失敗に数える。
+ * onEvent があるときは、状態を取れても描かないので、何も届かない接続が続いたら、それだけでも切り替える
+ * (そうしないと、daemon が応答する限り、進み具合が出ないまま繋ぎ直し続ける)
  */
 async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<Outcome> {
   const { runId, signal, painter, io } = ctx;
@@ -129,6 +131,8 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
   const always = ctx.onEvent === undefined;
   let stale = always;
   let failures = 0;
+  // 何も (接続を保つ行も) 届かないまま終わった接続が、続いた回数
+  let silent = 0;
   // 前の接続が end で終わった。止まりかけの daemon は繋ぐたびに end を返すので、
   // 続きのイベントが届くまでは、繋ぎ直せても失敗の数を戻さない
   let afterEnd = false;
@@ -136,6 +140,7 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
     for (;;) {
       if (signal.aborted) return { kind: "aborted" };
       const connection = new AbortController();
+      let arrived = false;
       const request = AbortSignal.any([signal, connection.signal]);
       /** 状態を取って描く。実行が終わっていれば、その記録を返す */
       const refresh = async (connected: boolean): Promise<RunRecord | undefined> => {
@@ -181,7 +186,9 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
           // もう終わっていれば、失敗の数を戻さない (残りのイベントが届かないまま切れ続けても、記録を読んで終われるように)
           if ((await fetchRun(request)).status === "running") failures = 0;
         }
-        for await (const message of readSse(res, idleTimeoutMs)) {
+        for await (const message of readSse(res, idleTimeoutMs, () => {
+          arrived = true;
+        })) {
           if (message.id !== undefined) lastEventId = message.id;
           // daemon が止まる。繋ぎ直しを試み、だめなら DB を読む
           if (message.event === "end") {
@@ -210,7 +217,8 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
       }
       if (signal.aborted) return { kind: "aborted" };
       failures++;
-      if (failures >= maxFailures) {
+      silent = arrived ? 0 : silent + 1;
+      if (failures >= maxFailures || (!always && silent >= maxFailures)) {
         painter.note("daemon との接続が切れたので、記録を読み直して表示します");
         return { kind: "fallback" };
       }
