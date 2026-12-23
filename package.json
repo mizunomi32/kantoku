@@ -7,7 +7,7 @@
     "node": ">=26"
   },
   "scripts": {
-    "build": "tsc -b packages/cli packages/api packages/daemon packages/shared && pnpm --filter @kantoku/web build",
+    "build": "tsc -b packages/cli packages/api packages/daemon packages/shared && pnpm --filter @kantoku/web build && node scripts/copy-web.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p packages/web",
     "lint": "biome check .",
     "format": "biome check --write .",

@@ -49,8 +49,10 @@ export function TokenForm({ rejected }: { rejected: boolean }) {
             </p>
           )}
           <p id="token-hint" className="hint">
-            リポジトリの <code>.kantoku/daemon.json</code> の <code>token</code>（すべての操作）か{" "}
-            <code>readToken</code>（参照のみ）の値です。このタブを閉じるまで、ブラウザに置いておきます。
+            リポジトリで <code>kantoku web</code> を実行して表示される URL
+            を開けば、入力は要りません。手で入れるなら、
+            <code>.kantoku/daemon.json</code> の <code>token</code>（すべての操作）か <code>readToken</code>
+            （参照のみ）の値です。このタブを閉じるまで、ブラウザに置いておきます。
           </p>
           <button type="submit" className="primary">
             接続する

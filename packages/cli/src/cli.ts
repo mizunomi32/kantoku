@@ -39,13 +39,15 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   kantoku daemon start             daemon（実行を管理し、API を配信する常駐プロセス）を起動する
   kantoku daemon stop              daemon を止める（動いている実行は中断する）
   kantoku daemon status            daemon が動いているか、接続先、実行中の実行を表示する
+  kantoku web                      ブラウザで画面を開くための URL を表示する（daemon が要る。URL にはトークンが入る）
 
 オプション:
   -j, --concurrency <n>   run: 同時に動かすエージェントの数（1〜${MAX_CONCURRENCY}。タスクファイルの値を上書き）
   --dry-run               run: 実行せずに計画だけ表示する
   -d, --detach            run: daemon に任せたら、実行 ID を表示してすぐ終わる（daemon が動いていなければエラー）
   --local                 run: daemon が動いていても、この CLI の中で実行する
-  --repo <dir>            status / logs / list / cancel / close / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
+  --read                  web: 見るだけで操作はできない、参照用のトークンの URL を表示する
+  --repo <dir>            status / logs / list / cancel / close / clean / daemon / web: 対象のリポジトリ（既定: カレントディレクトリ）
   --json                  status / daemon status: JSON で出力する
   -w, --watch             status: 表示し続ける。端末では画面を描き直し、パイプでは変わった行だけを追記する
   --run <runId>           logs: 対象の実行（既定: 最新）
@@ -195,6 +197,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       verify: { type: "boolean" },
       follow: { type: "boolean", short: "f" },
       raw: { type: "boolean" },
+      read: { type: "boolean" },
       foreground: { type: "boolean" },
       host: { type: "string" },
       port: { type: "string" },
@@ -456,6 +459,12 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       } finally {
         store?.close();
       }
+    }
+
+    case "web": {
+      if (arg !== undefined) throw new UsageError(`余分な引数があります: ${sanitizeLine(arg)}`);
+      const { showWebUrl } = await import("./web.ts");
+      return await showWebUrl({ repo: await targetRepo(), read: values.read === true, io: textIo });
     }
 
     case "daemon": {
