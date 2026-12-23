@@ -4,7 +4,6 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import {
-  connectHost,
   directFetch,
   findDaemon,
   IdleTimeoutError,
@@ -13,8 +12,19 @@ import {
   readSse,
   type SseMessage,
 } from "../src/client.ts";
+import type { DaemonHooks } from "../src/daemon.ts";
 import type { Io } from "../src/io.ts";
-import { FAKE_READ_TOKEN, FAKE_TOKEN, fakeDaemon, fakeSse, tempDir } from "./helpers.ts";
+import {
+  cliWith,
+  FAKE_READ_TOKEN,
+  FAKE_TOKEN,
+  fakeDaemon,
+  fakeSse,
+  initRepo,
+  openStore,
+  seedRun,
+  tempDir,
+} from "./helpers.ts";
 
 const io = (fetchImpl: typeof fetch): Io => ({
   cwd: "/",
@@ -48,30 +58,6 @@ describe("isLoopbackHost", () => {
   ])("%s はこのマシンの外として扱う", (host) => {
     expect(isLoopbackHost(host)).toBe(false);
   });
-});
-
-describe("connectHost", () => {
-  test.each([
-    ["127.0.0.1", "127.0.0.1"],
-    ["127.9.9.9", "127.9.9.9"],
-    ["LocalHost", "localhost"],
-    ["::1", "::1"],
-    ["[::1]", "::1"],
-    // すべてのアドレスで待ち受ける daemon には、同じ系統のループバックで繋ぐ
-    ["0.0.0.0", "127.0.0.1"],
-    ["::", "::1"],
-    ["[::]", "::1"],
-    ["0:0:0:0:0:0:0:0", "::1"],
-  ])("%s には %s で繋ぐ", (host, expected) => {
-    expect(connectHost(host)).toBe(expected);
-  });
-
-  test.each(["192.168.0.1", "10.0.0.1", "0.0.0.1", "example.com", "::ffff:0.0.0.0", "fe80::1", ""])(
-    "%s には繋がない",
-    (host) => {
-      expect(connectHost(host)).toBeUndefined();
-    },
-  );
 });
 
 describe("directFetch", () => {
@@ -242,6 +228,145 @@ describe("findDaemon", () => {
     const started = Date.now();
     expect(await findDaemon(repo, { ...io(hang), timing: { healthTimeoutMs: 20 } })).toEqual({});
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
+describe("findDaemon がつなぐ相手", () => {
+  /** daemon.json の一部を over に替えて探し、送った要求の宛先と、伝えたことを返す */
+  async function lookup(over: Record<string, unknown>, daemon: DaemonHooks = {}) {
+    const repo = await tempDir("client");
+    await fakeDaemon(repo, () => undefined, "127.0.0.1", FAKE_READ_TOKEN);
+    const file = path.join(repo, ".kantoku", "daemon.json");
+    await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), ...over }));
+    const written = await readFile(file, "utf8");
+    const urls: string[] = [];
+    const fetchImpl = ((input: Parameters<typeof fetch>[0]) => {
+      urls.push(String(input));
+      return Promise.resolve(Response.json({ ok: true, repo }));
+    }) as typeof fetch;
+    const { client, note } = await findDaemon(repo, { ...io(fetchImpl), daemon });
+    // 見るだけなので、つながなくてもファイルは片付けない
+    expect(await readFile(file, "utf8")).toBe(written);
+    return { origin: client?.origin, urls, note };
+  }
+  const BOTH = { interfaces: () => ["127.0.0.1", "::1", "192.168.0.1"] };
+
+  test.each([
+    ["127.0.0.1", "http://127.0.0.1:4310"],
+    ["127.9.9.9", "http://127.9.9.9:4310"],
+    ["::1", "http://[::1]:4310"],
+    // すべてのアドレスで待ち受ける daemon には、同じ系統のループバックで繋ぐ
+    ["0.0.0.0", "http://127.0.0.1:4310"],
+    ["::", "http://[::1]:4310"],
+    ["0:0:0:0:0:0:0:0", "http://[::1]:4310"],
+  ])("%s には %s で繋ぐ", async (host, origin) => {
+    expect(await lookup({ host }, BOTH)).toEqual({
+      origin,
+      urls: [`${origin}/api/health`],
+      note: undefined,
+    });
+  });
+
+  test.each([
+    // このマシンのアドレスでも、ループバックでなければ繋がない
+    "192.168.0.1",
+    "10.0.0.1",
+    "0.0.0.1",
+    "example.com",
+    // 名前は、daemon が待ち受けているのとは別のアドレスになり得る (127.0.0.1 と ::1)
+    "localhost",
+    "fe80::1",
+    "::1%lo",
+    "",
+  ])("「%s」には繋がない", async (host) => {
+    const found = await lookup({ host }, BOTH);
+    expect(found).toMatchObject({ origin: undefined, urls: [] });
+    expect(found.note).toContain("ここからはつなぎません");
+  });
+
+  const here = { pidNs: "pid:[1]", bootId: "b", netNs: "net:[1]", timeNs: "time:[1]" };
+  const self = () => ({ ...here, procTrusted: true });
+  const NET =
+    "daemon.json の daemon は、別のネットワークの名前空間（別のコンテナなど）で待ち受けているので、ここからはつなぎません。記録とログを直接読みます";
+
+  test("::1 がこのマシンになければ、:: で待ち受ける daemon には 127.0.0.1 で繋ぐ", async () => {
+    const found = await lookup({ host: "::" }, { interfaces: () => ["127.0.0.1"] });
+    expect(found).toMatchObject({ origin: "http://127.0.0.1:4310", note: undefined });
+  });
+
+  // サンドボックスなどで netlink のソケットを作れないと、os.networkInterfaces は例外を投げる
+  test.each([
+    ["127.0.0.1", "http://127.0.0.1:4310"],
+    ["0.0.0.0", "http://127.0.0.1:4310"],
+    ["::", "http://[::1]:4310"],
+    ["192.168.0.1", undefined],
+  ])("このマシンのアドレスの一覧を読めなくても、失敗しない (%s)", async (host, origin) => {
+    const interfaces = () => {
+      throw new Error("uv_interface_addresses returned EPERM");
+    };
+    expect(await lookup({ host }, { interfaces })).toMatchObject({
+      origin,
+      urls: origin ? [`${origin}/api/health`] : [],
+    });
+  });
+
+  test("ネットワークの名前空間が違っても、もういないと分かる daemon のことは伝えない", async () => {
+    const over = { ...here, startTime: "1", netNs: "net:[2]" };
+    expect(await lookup(over, { self, procStat: () => undefined })).toEqual({
+      origin: undefined,
+      urls: [],
+      note: undefined,
+    });
+  });
+
+  test.each<[string, Record<string, unknown>, string | undefined]>([
+    ["ネットワークの名前空間だけが違う", { ...here, startTime: "1", netNs: "net:[2]" }, NET],
+    ["ネットワークと pid の名前空間が違う", { ...here, pidNs: "pid:[2]", netNs: "net:[2]" }, NET],
+    ["ネットワークの名前空間しか記録がなく、違う", { netNs: "net:[2]" }, NET],
+    // 参照用のトークンがない前の版のファイルなら、送るのはすべての操作を許すトークンになる
+    ["参照用のトークンがなく、ネットワークの名前空間が違う", { netNs: "net:[2]", readToken: undefined }, NET],
+    ["マシンが起動し直している", { ...here, bootId: "old" }, undefined],
+    ["pid があり得ない", { pid: 0 }, undefined],
+  ])("%s daemon には、トークンを送らない", async (_name, over, note) => {
+    // 開始時刻 (22 番目の欄) が 1 のプロセス
+    const procStat = () => `4242 (node) S ${"0 ".repeat(18)}1 0`;
+    expect(await lookup(over, { self, procStat })).toEqual({ origin: undefined, urls: [], note });
+  });
+
+  test.each<[string, Record<string, unknown>]>([
+    ["名前空間がどれも同じ", { ...here, startTime: "1" }],
+    ["pid の名前空間だけが違う (ホストのネットワークを使うコンテナ)", { ...here, pidNs: "pid:[2]" }],
+    ["名前空間を記録しない前の版", {}],
+  ])("%s daemon には、これまでどおり繋ぐ", async (_name, over) => {
+    const found = await lookup(over, { self, procStat: () => undefined });
+    expect(found).toMatchObject({ origin: "http://127.0.0.1:4310", note: undefined });
+  });
+
+  test("status・list・logs -f は、別のネットワークの名前空間の daemon にはつながず、記録とログを読む", async () => {
+    const repo = await initRepo();
+    const daemon = await fakeDaemon(repo, () => undefined);
+    const file = path.join(repo, ".kantoku", "daemon.json");
+    await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), netNs: "net:[2]" }));
+    const store = openStore(repo);
+    seedRun(store, repo, "r1", [{ id: "a" }]);
+    const at = "2026-12-20T10:00:01.000Z";
+    const log = path.join(repo, ".kantoku", "runs", "r1", "a", "attempt-1.agent.log");
+    await mkdir(path.dirname(log), { recursive: true });
+    await writeFile(log, "ログの中身\n");
+    store.startAttempt("r1", "a", 1, at);
+    store.updateAttempt("r1", "a", 1, { endedAt: at });
+    store.updateTask("r1", "a", { status: "passed" });
+    const io = { fetch: daemon.fetch, daemon: { self } };
+
+    const status = await cliWith(io, repo, "status");
+    expect(status).toMatchObject({ code: 0, stderr: "" });
+    expect(status.stdout).toContain("実行 r1");
+    const list = await cliWith(io, repo, "list");
+    expect(list).toMatchObject({ code: 0, stderr: "" });
+    expect(list.stdout).toContain("r1");
+    const logs = await cliWith(io, repo, "logs", "a", "-f");
+    expect(logs).toEqual({ code: 0, stdout: "ログの中身\n", stderr: `${NET}\n` });
+    expect(daemon.requests).toEqual([]);
   });
 });
 
