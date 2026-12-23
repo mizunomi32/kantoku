@@ -23,8 +23,8 @@ export function stubLog(
   const followers: Follower[] = [];
   /** follow でない読み出しの offset */
   const reads: number[] = [];
-  /** 読み出しの応答を、これが解決するまで待たせる */
-  const gate: { wait?: Promise<unknown>; fail?: () => Response | undefined } = {};
+  /** wait は、読み出しの応答をこれが解決するまで待たせる。stream なら、追いかけている接続に sync するまで送らない */
+  const gate: { wait?: Promise<unknown>; fail?: () => Response | undefined; stream?: boolean } = {};
 
   const chunk = (offset: number, limit = CHUNK_BYTES) => {
     const all = bytes ?? Buffer.alloc(0);
@@ -88,7 +88,7 @@ export function stubLog(
       },
     };
     followers.push(follower);
-    follower.sync();
+    if (!gate.stream) follower.sync();
     return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
   });
 

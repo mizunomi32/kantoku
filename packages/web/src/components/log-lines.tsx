@@ -21,7 +21,13 @@ const END_THRESHOLD_PX = 24;
 /** 末尾から離れたと見なすまでの時間。行が足されて位置を合わせるまでの、一瞬の離れを数えない */
 const LEAVE_MS = 150;
 
-const RowText = memo(({ text }: { text: string }) => <>{text}</>);
+/**
+ * まとまりどうしは別々に置いた要素なので、コピーで行がつながらないよう、行の終わりなら改行も入れる。
+ * 空の行だけのまとまりや、空の行で終わるまとまりの高さも、これで保たれる
+ */
+const RowText = memo(({ text, endsLine }: { text: string; endsLine: boolean }) => (
+  <>{endsLine ? `${text}\n` : text}</>
+));
 
 /** 折り返したあとの行数の見積もり。大きく外れると、測るたびに位置を直すことになり、先頭や末尾へのスクロールがずれる */
 function wrappedLines(text: string, columns: number): number {
@@ -210,7 +216,7 @@ export function LogLines({
                 className={row.continued ? "log-row log-row-continued" : "log-row"}
                 style={{ transform: `translateY(${item.start}px)` }}
               >
-                <RowText text={row.text} />
+                <RowText text={row.text} endsLine={!rows[item.index + 1]?.continued} />
               </div>
             )
           );

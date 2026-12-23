@@ -38,14 +38,9 @@ const taskLogRoute = createRoute({
   validateSearch: parseTaskLogSearch,
   component: () => {
     const { runId, taskId } = taskLogRoute.useParams();
-    return (
-      <TaskLogPage
-        key={`${runId}/${taskId}`}
-        runId={runId}
-        taskId={taskId}
-        search={taskLogRoute.useSearch()}
-      />
-    );
+    // useSearch は、validateSearch が除いた値も、URL にあれば残して返す
+    const search = parseTaskLogSearch({ ...taskLogRoute.useSearch() });
+    return <TaskLogPage key={`${runId}/${taskId}`} runId={runId} taskId={taskId} search={search} />;
   },
 });
 

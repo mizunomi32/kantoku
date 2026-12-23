@@ -80,13 +80,25 @@ function LossNotice({ state, reason }: LogRecord) {
 }
 
 /** 本文に 1 行もないときの説明 */
-function NoRows({ snapshot, kind }: { snapshot: LogSnapshot; kind: LogSource["kind"] }) {
+function NoRows({
+  snapshot,
+  kind,
+  verified,
+}: {
+  snapshot: LogSnapshot;
+  kind: LogSource["kind"];
+  verified: boolean;
+}) {
   const { phase, earlierBytes, formatted, hasLater } = snapshot;
   if (phase.kind === "loading" || phase.kind === "failed") return null;
   if (phase.kind === "ended" && phase.end.missing) {
     return kind === "verify" ? (
       <Empty title="検証のログはありません">
-        <p>この試行では、検証を実行していません。</p>
+        <p>
+          {verified
+            ? "検証は実行しましたが、ログのファイルが見つかりません。"
+            : "この試行には、検証を実行した記録がありません。"}
+        </p>
       </Empty>
     ) : (
       <Empty title="エージェントのログはありません">
@@ -114,6 +126,7 @@ export function LogPanel({
   source,
   format,
   recorded,
+  verified,
   onEnded,
 }: {
   source: LogSource;
@@ -121,6 +134,8 @@ export function LogPanel({
   format: LineFormat | undefined;
   /** 試行の記録にあるログの状態。書き出しが終わる前でも、欠けたと分かれば付く */
   recorded: LogRecord | undefined;
+  /** 検証を実行した記録がある */
+  verified: boolean;
   /** 試行が終わったと分かった */
   onEnded(): void;
 }) {
@@ -146,12 +161,21 @@ export function LogPanel({
     feed.setAtEnd(value);
     setAtEnd(value);
   };
+  // 押したボタンが消えると、フォーカスが行き場をなくすので、本文に移す
+  const pressed = useRef(false);
+  useEffect(() => {
+    if (!pressed.current) return;
+    if (document.activeElement === document.body) lines.current?.focus();
+    if (reading === undefined) pressed.current = false;
+  });
   const loadEarlier = () => {
+    pressed.current = true;
     // いちばん上に移ってから足す。足した分は、見ているところのすぐ上に入る
     lines.current?.toStart();
     void feed.loadEarlier();
   };
   const loadLater = () => {
+    pressed.current = true;
     lines.current?.toEnd();
     void feed.loadLater();
   };
@@ -192,7 +216,7 @@ export function LogPanel({
           hasLater={hasLater}
           onAtEnd={changeAtEnd}
         />
-        {rows.length === 0 && <NoRows snapshot={snapshot} kind={source.kind} />}
+        {rows.length === 0 && <NoRows snapshot={snapshot} kind={source.kind} verified={verified} />}
       </div>
       <div className="log-bar log-foot">
         <p role="status">

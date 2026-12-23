@@ -16,6 +16,9 @@ const FORMATS: Partial<Record<string, LineFormat>> = {
   codex: formatCodexLine,
 };
 
+/** イベントを受け取れない間に、実行の記録を取り直す間隔 */
+export const POLL_MS = 5000;
+
 /** ルーターは、いまの URL に合うリンクに aria-current を付ける。URL に余分な指定があるときは、合うと見なさない */
 const EXACT = { activeOptions: { exact: true } };
 
@@ -32,7 +35,12 @@ function Choice({ label, children }: { label: string; children: ReactNode }) {
 export function TaskLogPage(props: { runId: string; taskId: string; search: TaskLogSearch }) {
   const { runId, taskId, search } = props;
   const query = runQuery(runId);
-  const { data, error, refetch } = useQuery(query);
+  // イベントを受け取れているか。この daemon が動かしていない実行 (kantoku run --local など) は 409 になる
+  const [live, setLive] = useState(false);
+  const { data, error, refetch } = useQuery({
+    ...query,
+    refetchInterval: ({ state }) => (state.data?.run.status === "running" && !live ? POLL_MS : false),
+  });
   const queryClient = useQueryClient();
   const refresh = () => void queryClient.invalidateQueries({ queryKey: query.queryKey });
   const running = data?.run.status === "running";
@@ -41,7 +49,16 @@ export function TaskLogPage(props: { runId: string; taskId: string; search: Task
   useEffect(() => {
     if (!running) return;
     const sync = () => void queryClient.invalidateQueries({ queryKey: runQuery(runId).queryKey });
-    return followEvents({ runId, onSync: sync, onEvent: sync });
+    const close = followEvents({
+      runId,
+      onSync: sync,
+      onEvent: sync,
+      onState: (state) => setLive(state.kind === "open"),
+    });
+    return () => {
+      close();
+      setLive(false);
+    };
   }, [running, runId, queryClient]);
 
   const task = data?.run.tasks.find((t) => t.id === taskId);
@@ -147,6 +164,7 @@ function TaskLog({
           source={{ runId, taskId, attempt, kind }}
           format={format}
           recorded={kind === "agent" ? record.agentLog : record.verifyLog}
+          verified={record.verifyExitCode !== undefined || record.verifyLog !== undefined}
           onEnded={onEnded}
         />
       ) : (
