@@ -252,6 +252,31 @@ describe("進められなければ、何も動かさずに、作業のある場�
     expect(await readFile(path.join(worktree(), "x"), "utf8")).toBe("x\n");
   });
 
+  test("前の試行のコミットをエージェントが捨てていたら、コミットに失敗しても、それを作業として記録しない", async () => {
+    const first = `test -e ${q(path.join(shared, "x"))} || { ${commit("x")}; ${note("x")}; exit 0; }`;
+    const t = await run(
+      `${first}; git reset -q --hard HEAD~1; echo y > y; touch "$(git rev-parse --git-dir)/index.lock"`,
+      { retries: 1, verify: "false" },
+    );
+    expect(t).toMatchObject({ status: "error", attempts: [{ attempt: 1 }, { attempt: 2 }] });
+    expect(t.commit).toBeUndefined();
+    expect(t.diff).toBeUndefined();
+    expect(t.offBranch).toBeUndefined();
+    expect(t.error).toContain("タスクのブランチにコミットした作業はありません");
+    expect(t.error).toContain(`コミットしていない変更があれば、worktree ${worktree()} に残っています`);
+  });
+
+  test("検証がブランチをベースまで巻き戻し、コミットにも失敗したら、エージェントのコミットを記録して伝える", async () => {
+    const t = await run(`${commit("x")}; ${note("x")}`, {
+      verify: 'git reset -q --hard HEAD~1; echo y > y; touch "$(git rev-parse --git-dir)/index.lock"',
+    });
+    const x = await noted("x");
+    expect(t).toMatchObject({ status: "error", commit: x, offBranch: true, diff: { files: 1 } });
+    expect(t.error).toContain(
+      `コミット ${x.slice(0, 12)} までの作業は、タスクのブランチ ${BRANCH} から外れています`,
+    );
+  });
+
   test("変更をコミットできず、検証の前にも作業がなければ、ベースのコミットを記録しない", async () => {
     const t = await run("true", { verify: "echo x > x; rm .git" });
     expect(t.status).toBe("error");

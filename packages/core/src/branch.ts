@@ -133,14 +133,19 @@ export class TaskBranch {
       const head = await this.head();
       // ベースのコミットは、このタスクの作業ではない
       const own = (c: string | null | undefined) => (c === null || c === this.baseCommit ? undefined : c);
-      commit = work === undefined ? (own(head) ?? own(tip) ?? this.known) : own(work);
+      const must = own(opts.must);
+      // HEAD もブランチもベースのままと分かっているなら、前に確かめたコミット (known) は、エージェントが捨てたもの。
+      // 登録がなくなっていれば、ブランチのない HEAD にコミットしていたかもしれないので、作業がないとは言えない
+      const none = head === this.baseCommit && tip === this.baseCommit;
+      commit = work === undefined ? (own(head) ?? own(tip) ?? (none ? undefined : this.known)) : own(work);
+      if (none && work === undefined) diff = undefined;
       if (work === undefined) {
         const unusable = misplaced || head === undefined;
         if (commit === undefined) {
-          // 登録がなくなっていれば、ブランチのない HEAD にコミットしていたかもしれないので、ないとは言えない
-          const none = head === this.baseCommit && tip === this.baseCommit;
-          const unknown = "作業のあるコミットを特定できません";
-          problems.push(none ? "タスクのブランチにコミットした作業はありません" : unknown);
+          const nothing = must
+            ? `コミット ${short(must)} までの作業は、タスクのブランチ ${this.branch} から外れています`
+            : "タスクのブランチにコミットした作業はありません";
+          problems.push(none ? nothing : "作業のあるコミットを特定できません");
         } else if (unusable) {
           // worktree か登録がなくなったか、替わっている。コミットした分が残っている場所を伝える
           const onBranch = tip && (await contains(this.repo, tip, commit).catch(() => false));
@@ -154,7 +159,6 @@ export class TaskBranch {
         problems.push("作業のあるコミットを特定できません");
       }
       // 検証が HEAD をほかの所へ移しただけなら、HEAD にあるのはエージェントの作業ではない
-      const must = own(opts.must);
       if (must && !(commit && (await contains(this.repo, commit, must).catch(() => false)))) commit = must;
     }
     if (commit !== undefined) {
