@@ -237,6 +237,23 @@ describe("ほかの人のリポジトリで、root で動かしたコマンド",
     expect((await cliWith({ user }, repo, "run", "kantoku.yaml")).stderr).toContain("実行するには、--local");
   });
 
+  test.skipIf(process.platform !== "linux")(
+    "別のネットワークの名前空間の daemon には、root でもトークンを送らず、何も変えずに断る",
+    async () => {
+      const fake = await fakeDaemon(repo, () => undefined);
+      const file = path.join(repo, ".kantoku", "daemon.json");
+      const info = { ...JSON.parse(await readFile(file, "utf8")), netNs: "net:[1]" };
+      await writeFile(file, JSON.stringify(info));
+      const before = await files();
+      const res = await cliWith(asRoot({ fetch: fake.fetch }), repo, "run", "kantoku.yaml");
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain("別のネットワークの名前空間");
+      expect(res.stderr).toContain("--allow-root と --local を付けてください");
+      expect(fake.requests).toEqual([]);
+      expect(await files()).toEqual(before);
+    },
+  );
+
   test("daemon.json が残ったものでも、daemon がロックしていれば、いないとは言わない", async () => {
     await fakeDaemon(repo, () => undefined);
     const file = path.join(repo, ".kantoku", "daemon.json");
