@@ -163,7 +163,7 @@ export async function findDaemon(repo: string, io: Io): Promise<DaemonLookup> {
   }
   // この CLI が送るのは GET だけなので、参照用のトークンがあればそれを使う (すべての操作を許すトークンは送らない)。
   // 参照用のトークンを書かない古い daemon には、これまでのトークンを使う
-  const token = info.readToken || info.token;
+  const token = info.readToken ?? info.token;
   if (info.port < 1 || info.port > 65535 || !token) return {};
 
   const doFetch = io.fetch ?? directFetch;

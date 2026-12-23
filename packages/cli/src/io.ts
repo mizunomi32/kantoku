@@ -1,3 +1,5 @@
+import type { DaemonHooks } from "./daemon.ts";
+
 /** 待ち時間と回数。テストで短くできるようにまとめてある (単位はミリ秒) */
 export interface Timing {
   /** status --watch: daemon がないときに DB を読み直す間隔。既定は 1 秒 */
@@ -60,6 +62,10 @@ export interface Io {
   /** daemon の API を呼ぶ fetch。既定は globalThis.fetch */
   fetch?: typeof fetch;
   timing?: Timing;
+  /** 呼び出し側が掛けている SIGINT / SIGTERM の処理を外す。フォアグラウンドの daemon が自分で受けるため */
+  releaseSignals?: () => void;
+  /** daemon のコマンドの待ち時間などの調整。テストや組み込みのためのもの */
+  daemon?: DaemonHooks;
 }
 
 /** ms だけ待つ。signal で中断されたら、待たずに戻る */

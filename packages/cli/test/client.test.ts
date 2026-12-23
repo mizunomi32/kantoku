@@ -167,13 +167,13 @@ describe("findDaemon", () => {
     expect(JSON.stringify(found)).not.toContain(FAKE_READ_TOKEN);
   });
 
-  test("参照用のトークンが空文字（使えない）なら、これまでのトークンを使う", async () => {
+  test("参照用のトークンが空文字の daemon.json は壊れたものとして扱い、すべてを許すトークンも送らない", async () => {
     const repo = await tempDir("client");
     const daemon = await fakeDaemon(repo, () => Response.json({ ok: 1 }));
     const file = path.join(repo, ".kantoku", "daemon.json");
     await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), readToken: "" }));
-    expect((await findDaemon(repo, io(daemon.fetch))).client).toBeDefined();
-    expect(daemon.requests.map((r) => r.authorization)).toEqual([`Bearer ${FAKE_TOKEN}`]);
+    expect((await findDaemon(repo, io(daemon.fetch))).client).toBeUndefined();
+    expect(daemon.requests).toEqual([]);
   });
 
   test("IPv6 のループバックは [] で囲んで繋ぐ。転送には従わない", async () => {

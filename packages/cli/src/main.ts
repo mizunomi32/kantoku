@@ -33,7 +33,7 @@ let settled = false;
 const exitIfOnlyOutputRemains = () => {
   if (viewOnly && settled) process.exit(130);
 };
-process.on("SIGINT", () => {
+const onSigint = () => {
   exitIfOnlyOutputRemains();
   interrupts++;
   if (interrupts === 1) {
@@ -45,11 +45,15 @@ process.on("SIGINT", () => {
     restoreTerminal();
     process.exit(130);
   }
-});
-process.on("SIGTERM", () => {
+};
+const onSigterm = () => {
   exitIfOnlyOutputRemains();
   controller.abort("SIGTERM");
-});
+};
+process.on("SIGINT", onSigint);
+process.on("SIGTERM", onSigterm);
+// フォアグラウンドの daemon が、シグナルを自分で受けている
+let released = false;
 
 // Ctrl-Z: 別画面 (status --watch) のままシェルに戻らないよう、元の画面に戻してから止まる。fg で戻ったら描き直す。
 // シグナルを受けるのは、別画面に切り替えている間だけ (run などは、既定の動作のまま)
@@ -90,6 +94,8 @@ try {
   fatal(e);
   code = 1;
 }
+// フォアグラウンドの daemon はシグナルを自分で受けて止まる。強制終了のときは停止の処理が残っていても終える
+if (released) process.exit(code);
 process.exitCode = controller.signal.aborted ? 130 : code;
 // 受け手が読まずに詰まっていると、書きかけの出力が残っていて、プロセスが終わらない。
 // 中断された見るだけのコマンドは、それを待たずに終わる (run は、最後の報告を書き終えるまで待つ)
@@ -111,6 +117,11 @@ function run(): Promise<number> {
     },
     cwd: process.cwd(),
     signal: controller.signal,
+    releaseSignals: () => {
+      released = true;
+      process.off("SIGINT", onSigint);
+      process.off("SIGTERM", onSigterm);
+    },
     outputClosed: outputClosed.signal,
     // TERM=dumb の端末は ANSI のエスケープを解釈しないので、パイプと同じ追記にする
     isTTY: process.stdout.isTTY === true && process.env.TERM !== "dumb",
