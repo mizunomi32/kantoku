@@ -5,5 +5,10 @@
     "outDir": "dist"
   },
   "include": ["src"],
-  "references": [{ "path": "../core" }, { "path": "../api" }, { "path": "../daemon" }]
+  "references": [
+    { "path": "../core" },
+    { "path": "../api" },
+    { "path": "../daemon" },
+    { "path": "../shared" }
+  ]
 }

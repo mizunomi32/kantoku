@@ -16,6 +16,7 @@
   "dependencies": {
     "@kantoku/api": "workspace:*",
     "@kantoku/core": "workspace:*",
-    "@kantoku/daemon": "workspace:*"
+    "@kantoku/daemon": "workspace:*",
+    "@kantoku/shared": "workspace:*"
   }
 }

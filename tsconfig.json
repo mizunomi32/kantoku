@@ -7,5 +7,7 @@
     "noEmit": true,
     "customConditions": ["source"]
   },
-  "include": ["packages/*/src", "packages/*/test", "vitest.config.ts"]
+  "include": ["packages/*/src", "packages/*/test", "vitest.config.ts"],
+  // 画面はブラウザ向けの設定で確かめる (packages/web/tsconfig.json)
+  "exclude": ["packages/web"]
 }

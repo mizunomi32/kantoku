@@ -1,0 +1,31 @@
+import type { AppType } from "@kantoku/api";
+import { queryOptions } from "@tanstack/react-query";
+import { type ClientResponse, hc } from "hono/client";
+import type { SuccessStatusCode } from "hono/utils/http-status";
+import { readJson, timedFetch } from "./request.ts";
+
+/**
+ * 型付きの API クライアント。@kantoku/api から import するのは型だけにする (値を import すると Node のコードが入り、
+ * ビルドが失敗する)。応答は call で読む。
+ * hc は param の値をエンコードせずに URL に入れる。画面の URL などから来た値は、encodeURIComponent してから渡す
+ */
+export const { api } = hc<AppType>(window.location.origin, { fetch: timedFetch });
+
+/** 応答の型のうち、成功したときの本文 */
+type SuccessBody<R> =
+  R extends ClientResponse<infer Body, infer Status, "json">
+    ? [Extract<Status, SuccessStatusCode>] extends [never]
+      ? never
+      : Body
+    : never;
+
+/** 要求の結果を読む。成功なら型の付いた本文を返し、失敗なら ApiFailure か ConnectionFailure を投げる */
+export async function call<R extends ClientResponse<unknown>>(request: Promise<R>): Promise<SuccessBody<R>> {
+  return (await readJson((await request) as unknown as Response)) as SuccessBody<R>;
+}
+
+/** daemon の情報と、このトークンで許される範囲 (scope) */
+export const healthQuery = queryOptions({
+  queryKey: ["health"],
+  queryFn: ({ signal }) => call(api.health.$get({}, { init: { signal } })),
+});

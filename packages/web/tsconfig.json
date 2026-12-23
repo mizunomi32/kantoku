@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "noEmit": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "customConditions": ["source"],
+    "jsx": "react-jsx",
+    "lib": ["ES2024", "DOM", "DOM.Iterable", "DOM.AsyncIterable"],
+    // node は、AppType の型をたどって読む api と core のソースと、vite.config.ts のため。
+    // 画面のコードで Node のモジュールを使うと、lint (noNodejsModules) とビルドの確認 (build-check.ts) で失敗する
+    "types": ["node", "vite/client"]
+  },
+  "include": ["src", "test", "*.ts"]
+}
