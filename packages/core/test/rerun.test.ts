@@ -2,11 +2,19 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { ConfigError, decodeConfig, encodeConfig, parseConfig } from "../src/config.ts";
+import {
+  ConfigError,
+  decodeConfig,
+  encodeConfig,
+  MAX_STORED_CONFIG_BYTES,
+  parseConfig,
+  type RunConfig,
+  type TaskSpec,
+} from "../src/config.ts";
 import { git } from "../src/git.ts";
 import { runTasks } from "../src/orchestrator.ts";
 import { failedTaskIds, planRerun } from "../src/rerun.ts";
-import { MIGRATIONS, Store } from "../src/store.ts";
+import { MAX_DETAIL_CHARS, MIGRATIONS, Store } from "../src/store.ts";
 import { initRepo, tempDir } from "./helpers.ts";
 
 const YAML = `
@@ -68,12 +76,129 @@ describe("記録に残す設定", () => {
     ["既定値が埋まっていない", (c: string) => c.replace('"retries":0,', "")],
     ["パスに使えない ID", (c: string) => c.replace('"id":"ok"', '"id":"../x"')],
     ["ID の重なり", (c: string) => c.replace('"id":"ok"', '"id":"bad"')],
-    ["command の run がない", (c: string) => c.replace(/,"command":\{[^}]*\}/, "")],
+    ["command の run がない", (c: string) => c.replace(/,"command":0/, "")],
+    ["番号の指す先がない", (c: string) => c.replace('"verify":0', '"verify":9')],
   ])("この版で使えない設定は断る (%s)", (_, change) => {
     const stored = encodeConfig(parseConfig(YAML, "/repo"));
     const changed = change(stored);
     expect(changed).not.toBe(stored);
     expect(() => decodeConfig(changed, "/repo")).toThrow(ConfigError);
+  });
+});
+
+describe("大きな設定", () => {
+  const KB = 1024;
+  /** tasks 個のタスクで、defaults のように同じ値を共有する設定 */
+  const shared = (tasks: number, over: (i: number) => Partial<TaskSpec> = () => ({})): RunConfig => ({
+    repo: "/repo",
+    base: "main",
+    concurrency: 1,
+    tasks: Array.from({ length: tasks }, (_, i) => ({
+      id: `t${i}`,
+      prompt: `p${i}`,
+      agent: "command",
+      retries: 0,
+      timeoutMinutes: 1,
+      agentOptions: { claude: {}, codex: {}, command: { run: "true" } },
+      ...over(i),
+    })),
+  });
+  const register = (store: Store, config: RunConfig) =>
+    store.createRun({
+      id: "big",
+      repo: config.repo,
+      baseRef: config.base,
+      baseCommit: "abc",
+      taskFile: "k.yaml",
+      concurrency: 1,
+      status: "completed",
+      startedAt: "2026-12-20T09:00:00.000Z",
+      config,
+      tasks: config.tasks.map(({ id, agent }) => ({
+        id,
+        agent,
+        status: "failed",
+        branch: "b",
+        worktree: "w",
+      })),
+    });
+
+  test("共通の値は 1 度だけ残す。詳細に並べるのは上限までで、再実行には全部を使う", async () => {
+    const verify = "v".repeat(100 * KB);
+    const run = "r".repeat(100 * KB);
+    const config = shared(1000, () => ({
+      verify,
+      agentOptions: { claude: {}, codex: {}, command: { run } },
+    }));
+    const text = encodeConfig(config);
+    expect(text.length).toBeLessThan(500 * KB);
+    expect(decodeConfig(text, "/repo").tasks.every((t) => t.verify === verify)).toBe(true);
+
+    const store = new Store(":memory:");
+    try {
+      register(store, config);
+      const details = store.getRun("big", { details: true });
+      expect(JSON.stringify(details).length).toBeLessThan(2 * MAX_DETAIL_CHARS);
+      expect(details).toMatchObject({ rerunnable: true });
+      // プロンプトは全部入り、verify は収まった分だけ。省いたタスクには印が付く
+      expect(details?.tasks.map((t) => t.prompt)).toEqual(config.tasks.map((t) => t.prompt));
+      expect(details?.tasks[0]).toMatchObject({ verify });
+      expect(details?.tasks[0]).not.toHaveProperty("textOmitted");
+      expect(details?.tasks[999]).toMatchObject({ textOmitted: true });
+      expect(details?.tasks[999]).not.toHaveProperty("verify");
+      expect(store.storedConfig("big", "/repo")?.tasks[999]?.verify).toBe(verify);
+    } finally {
+      store.close();
+    }
+  });
+
+  const big = "x".repeat(400 * KB);
+  test.each<[string, () => RunConfig]>([
+    // 全部を 1 つの文字列にすると、文字列の長さの上限 (約 512 MiB) を超えて失敗する
+    [
+      "共有していない配列",
+      () =>
+        shared(2000, () => ({
+          agentOptions: { claude: { extraArgs: [big] }, codex: {}, command: { run: "true" } },
+        })),
+    ],
+    [
+      "1 つのタスクの中で繰り返す値",
+      () =>
+        shared(1, () => ({
+          agentOptions: { claude: { extraArgs: Array(2000).fill(big) }, codex: {}, command: { run: "true" } },
+        })),
+    ],
+    ["大きなプロンプト", () => shared(20, () => ({ prompt: big }))],
+    ["エスケープで増える文字", () => shared(3, () => ({ prompt: "\u0001".repeat(400 * KB) }))],
+    ["UTF-8 で増える文字", () => shared(4, () => ({ prompt: "あ".repeat(400 * KB) }))],
+  ])("上限を超えても登録でき、再実行は、大きすぎたことを理由に断る (%s)", async (_, make) => {
+    const config = make();
+    expect(encodeConfig(config).length).toBeLessThan(100);
+    const store = new Store(":memory:");
+    try {
+      register(store, config);
+      expect(store.getRun("big", { details: true })).toMatchObject({ rerunnable: false });
+      await expect(planRerun(store, "/repo", "big")).rejects.toMatchObject({
+        code: "rerun_unavailable",
+        message: expect.stringMatching(/^(?!.*前の版).*設定が大きすぎて/),
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("上限を超える設定が DB に残っていても、読み込まない", async () => {
+    const store = new Store(":memory:");
+    try {
+      register(store, shared(1));
+      const padded = encodeConfig(shared(1)) + " ".repeat(MAX_STORED_CONFIG_BYTES);
+      store.db.prepare("UPDATE run_configs SET config = ?").run(padded);
+      expect(store.getRun("big", { details: true })).toMatchObject({ rerunnable: false });
+      await expect(planRerun(store, "/repo", "big")).rejects.toThrow("設定が大きすぎて");
+    } finally {
+      store.close();
+    }
   });
 });
 
@@ -127,6 +252,11 @@ describe("planRerun", () => {
       code: "unknown_task",
       message: expect.stringContaining('"nope"'),
     });
+    // 要求の中身を、そのまま全部は返さない
+    const many = Array.from({ length: 1000 }, (_, i) => `${i}-${"x".repeat(10_000)}`);
+    const error = await ids(many).catch((e: Error) => e);
+    expect((error as Error).message).toMatch(/"0-x+…", .* ほか 990 件$/);
+    expect((error as Error).message.length).toBeLessThan(1000);
     await expect(ids([])).rejects.toMatchObject({ code: "unknown_task" });
     expect(failedTaskIds(store.getRun("run-1") as never)).toEqual(["bad"]);
   });
@@ -136,7 +266,12 @@ describe("planRerun", () => {
     await expect(planRerun(store, repo, "run-1")).rejects.toMatchObject({
       name: "RerunError",
       code: "base_not_found",
-      message: expect.stringContaining('ベース "main"'),
+      message: expect.stringMatching(/ベース "main".*消したか、名前を変えた/s),
+    });
+    // リポジトリを読めないだけなら、消したとは言わない
+    await expect(planRerun(store, await tempDir("not-a-repo"), "run-1")).rejects.toMatchObject({
+      code: "base_not_found",
+      message: expect.not.stringContaining("消したか"),
     });
   });
 
@@ -145,7 +280,7 @@ describe("planRerun", () => {
     store.db.exec("UPDATE runs SET status = 'running'");
     await expect(planRerun(store, repo, "run-1")).rejects.toMatchObject({ code: "run_not_finished" });
     expect(store.getRun("run-1", { details: true })).toMatchObject({ rerunnable: false });
-    store.db.exec(`UPDATE runs SET status = 'completed', config = '{"v":2}'`);
+    store.db.exec(`UPDATE runs SET status = 'completed'; UPDATE run_configs SET config = '{"v":2}'`);
     await expect(planRerun(store, repo, "run-1")).rejects.toMatchObject({ code: "rerun_unavailable" });
     const run = store.getRun("run-1", { details: true });
     expect(run).toMatchObject({ rerunnable: false });

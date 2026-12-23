@@ -103,7 +103,7 @@ describe("再実行", () => {
     expect(both.map((r) => r.status)).toEqual([202, 202]);
     const [one, two] = await Promise.all(both.map(idOf));
     expect(two).toBe(one);
-    daemon.store.db.prepare("UPDATE runs SET config = NULL WHERE id = ?").run(first);
+    daemon.store.db.prepare("DELETE FROM run_configs WHERE run_id = ?").run(first);
     const replayed = await rerun(first, {}, key);
     expect(replayed.headers.get("Idempotency-Replayed")).toBe("true");
     expect(await idOf(replayed)).toBe(one);
