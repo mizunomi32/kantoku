@@ -1,6 +1,8 @@
+import { constants } from "node:buffer";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -44,10 +46,11 @@ function gitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-/** git の標準入力に渡す文字列と、入出力の文字コード (なければ UTF-8) */
+/** git の標準入力に渡す文字列、入出力の文字コード (なければ UTF-8)、受け取る出力の上限 (超えたら失敗。なければ 64 MiB) */
 interface GitIo {
   input?: string;
   encoding?: BufferEncoding;
+  maxBuffer?: number;
 }
 
 /** git を実行して stdout を返す。シェルは通さない。リポジトリは cwd から決める。env は、足す環境変数 */
@@ -72,13 +75,13 @@ async function gitOutput(
   cwd: string,
   args: string[],
   env?: NodeJS.ProcessEnv,
-  { input, encoding = "utf8" }: GitIo = {},
+  { input, encoding = "utf8", maxBuffer = 64 * 1024 * 1024 }: GitIo = {},
 ): Promise<{ stdout: string; stderr: string }> {
   try {
     const running = execFileAsync("git", args, {
       cwd,
       env: { ...gitEnv(), ...env },
-      maxBuffer: 64 * 1024 * 1024,
+      maxBuffer,
       encoding,
     });
     if (input !== undefined) {
@@ -285,7 +288,7 @@ export const hasUncommittedChanges = async (worktree: string): Promise<boolean> 
 
 /**
  * 中に、コミットしていない変更 (追跡していないファイルを含む) が残っている submodule のパス。worktree の add -A には入らない。
- * 初期化していないものと、変更を無視する設定 (submodule.<名前>.ignore) のものは数えない。
+ * 初期化していないものは、その場所にファイルがあれば数える。変更を無視する設定 (submodule.<名前>.ignore) のものは数えない。
  * 改行の変換などのせいで、取り出しただけで Git が変更とみなし続けるファイルは、取り出したままの中身なら数えない
  */
 export async function dirtySubmodules(worktree: string, env?: NodeJS.ProcessEnv): Promise<string[]> {
@@ -295,41 +298,70 @@ export async function dirtySubmodules(worktree: string, env?: NodeJS.ProcessEnv)
     if (!/^S.(M|.U)/.test(submodule)) continue;
     if (await hasWork(path.join(worktree, name))) dirty.push(name);
   }
-  return dirty;
+  return [...dirty, ...(await filledSubmodules(worktree, env))];
 }
 
-/** git status の 1 行。submodule は「S...」の 4 文字、ふつうのファイルは「N...」 */
+/**
+ * リポジトリがない (初期化していないか、.git を消された) のに、無視していないファイルがある submodule のパス。git status には出ない。
+ * 空の索引で追跡していないファイルを探させる。リポジトリがあれば「パス/」とだけ出て、なければ中のファイルが出る
+ */
+async function filledSubmodules(worktree: string, env?: NodeJS.ProcessEnv): Promise<string[]> {
+  const index = await git(worktree, ["ls-files", "-s", "-z"], env, {
+    maxBuffer: constants.MAX_STRING_LENGTH,
+  });
+  const links = [...index.matchAll(/(?:^|\0)160000 \S+ \d\t([^\0]+)/g)].map((m) => m[1] as string);
+  if (!links.length) return [];
+  const args = ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", ...links];
+  // 索引のファイルがなければ、Git は空とみなす (読むだけなので、作りもしない)
+  const empty = { GIT_INDEX_FILE: path.join(tmpdir(), `kantoku-no-index-${randomUUID()}`) };
+  const files = (await git(worktree, args, { ...env, ...empty })).split("\0");
+  return links.filter((link) => files.some((f) => f.startsWith(`${link}/`) && f !== `${link}/`));
+}
+
+/** git status の 1 行。submodule は「S...」の 4 文字、ふつうのファイルは「N...」。raw は、パスのバイト列 (UTF-8 とは限らない) を latin1 で読んだもの */
 async function changedEntries(worktree: string, env?: NodeJS.ProcessEnv) {
   // 読むだけにする。既定では、ついでに索引を書き直すことがあり、利用者の索引へのリンクに替えられていると、それを書き換える
   const read = ["--no-optional-locks", "status", "--porcelain=v2"];
   const args = [...read, "-z", "--no-renames", "--untracked-files=normal"];
-  return (await git(worktree, args, env))
+  return (await git(worktree, args, env, { encoding: "latin1" }))
     .split("\0")
     .filter(Boolean)
     .map((line) => {
       // 1 XY submodule mH mI mW hH hI パス。追跡していないもの (?) や、ぶつかったもの (u) は、形が違う
-      const [, xy = "", submodule = "", index, file, object = "", name = ""] =
+      const [, xy = "", submodule = "", index, file, object = "", raw = ""] =
         /^1 (..) (\S+) \S+ (\S+) (\S+) \S+ (\S+) (.*)$/s.exec(line) ?? [];
-      return { xy, submodule, sameMode: index === file, link: file === "120000", object, name };
+      const name = Buffer.from(raw, "latin1").toString();
+      return { xy, submodule, sameMode: index === file, link: file === "120000", object, name, raw };
     });
 }
 
 /** submodule の中に、コミットしていない変更があるか */
 async function hasWork(submodule: string): Promise<boolean> {
-  for (const { xy, submodule: nested, sameMode, link, object, name } of await changedEntries(submodule)) {
+  for (const { xy, submodule: nested, sameMode, link, object, name, raw } of await changedEntries(
+    submodule,
+  )) {
     if (nested.startsWith("S") && xy === ".M") {
       if (nested[1] === "C" || (await hasWork(path.join(submodule, name)))) return true;
       continue;
     }
     // リンクは変換されないので、Git が変更とみなせば変更
     if (xy !== ".M" || !sameMode || link) return true;
-    // 索引の中身を、いま取り出したらできるものと比べる
-    const args = ["cat-file", "--filters", `--path=${name}`, object];
-    const [fresh, now] = await Promise.all([
-      gitOutput(submodule, args, undefined, { encoding: "latin1" }),
-      readFile(path.join(submodule, name), "latin1"),
-    ]).catch(() => [undefined, undefined]);
-    if (now === undefined || fresh?.stdout !== now) return true;
+    // 索引の中身を、いま取り出したらできるものと比べる。パスは、UTF-8 でなくてもよいように、引数ではなく標準入力で渡す
+    try {
+      const now = await readFile(
+        Buffer.from(`${Buffer.from(submodule).toString("latin1")}/${raw}`, "latin1"),
+        "latin1",
+      );
+      const { stdout } = await gitOutput(submodule, ["cat-file", "--batch", "--filters"], undefined, {
+        input: `${object} ${raw}\n`,
+        encoding: "latin1",
+        // 今のファイルより大きければ、違うと分かる。足すのは、中身の前の 1 行と後ろの改行の分
+        maxBuffer: Math.min(now.length + 200, constants.MAX_STRING_LENGTH),
+      });
+      if (stdout.slice(stdout.indexOf("\n") + 1, -1) !== now) return true;
+    } catch {
+      return true;
+    }
   }
   return false;
 }
