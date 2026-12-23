@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -354,10 +354,59 @@ export interface CommitOptions {
   check?: () => Promise<unknown>;
 }
 
+/** Git が競合の始まりと終わりに書く行 (長さは、設定や入れ子の merge で延びる。後ろに、どちらの版かが付く) */
+const CONFLICT_MARKER = /^(?:<{7,}|>{7,}) .*$/gm;
+
+function markerLines(text: string): Map<string, number> {
+  const lines = new Map<string, number>();
+  for (const [line] of text.replaceAll("\r\n", "\n").matchAll(CONFLICT_MARKER)) {
+    lines.set(line, (lines.get(line) ?? 0) + 1);
+  }
+  return lines;
+}
+
+/** これ以上の大きさのファイルは、Git がバイナリとして扱い、競合の印を書かない (core.bigFileThreshold の既定) */
+const BIG_FILE = 512 * 1024 * 1024;
+
+/**
+ * 競合したままと記録されているパス (git add していないもの) のうち、ファイルに競合の印が残っているもの。
+ * git add を忘れただけなら、印は残っていない。競合する前のどれかの版に同じ行が同じ数だけあれば、
+ * もとからファイルの中身だった行 (Git の説明やテストのデータなど) なので、印とはみなさない
+ */
+async function unresolvedPaths(
+  worktree: string,
+  run: (...args: string[]) => Promise<string>,
+): Promise<string[]> {
+  const versions = new Map<string, string[]>();
+  for (const line of (await run("ls-files", "-u", "-z")).split("\0")) {
+    const [, mode, object, name] = /^(\d+) ([0-9a-f]+) \d\t(.*)$/s.exec(line) ?? [];
+    if (object === undefined || name === undefined) continue;
+    const objects = versions.get(name) ?? [];
+    // submodule の版はコミットで、中身を読めない
+    if (mode !== "160000") objects.push(object);
+    versions.set(name, objects);
+  }
+  const unresolved: string[] = [];
+  for (const [name, objects] of versions) {
+    const file = path.join(worktree, name);
+    const st = await lstat(file).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT" || e.code === "ENOTDIR") return undefined;
+      throw e;
+    });
+    if (!st?.isFile() || st.size >= BIG_FILE) continue;
+    const left = markerLines(await readFile(file, "utf8"));
+    if (!left.size) continue;
+    const before = await Promise.all(objects.map(async (o) => markerLines(await run("cat-file", "blob", o))));
+    if ([...left].some(([line, n]) => before.every((b) => n > (b.get(line) ?? 0)))) unresolved.push(name);
+  }
+  return unresolved;
+}
+
 /**
  * 未コミットの変更をすべてコミットする。コミットしたら true。merge の途中なら、変更がなくてもコミットして終える。
  * git commit は、その時点の HEAD の指すブランチを動かす。確かめたあとでほかのプロセスが HEAD を移すと、
- * 別のブランチにコミットしてしまうので、コミットを先に作り、決めた ref だけを、parent と比べて動かす
+ * 別のブランチにコミットしてしまうので、コミットを先に作り、決めた ref だけを、parent と比べて動かす。
+ * 競合の印が残ったファイルがあれば、索引も変えずに失敗する (git add -A は、それも解決済みにしてしまう)
  */
 export async function commitAll(
   worktree: string,
@@ -372,6 +421,13 @@ export async function commitAll(
   if (!(await status()) && !merging.length) return false;
   const parent = opts.parent ?? (await run("rev-parse", "--verify", "HEAD^{commit}"));
   const ref = opts.ref ?? (await run("symbolic-ref", "-q", "HEAD").catch(() => "HEAD"));
+  const [unresolved, ...others] = await unresolvedPaths(worktree, run);
+  if (unresolved !== undefined) {
+    const more = others.length ? ` など ${others.length + 1} 件` : "";
+    throw new Error(
+      `解決していない競合の印 (<<<<<<< など) が残っているファイル (${unresolved}${more}) があるため、コミットしていません。変更は worktree ${worktree} に残っています`,
+    );
+  }
   await run("add", "-A");
   const [tree, before, sign] = await Promise.all([
     run("write-tree"),

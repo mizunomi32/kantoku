@@ -571,6 +571,7 @@ export async function runTasks(config: RunConfig, opts: RunOptions): Promise<Run
     // 履歴を残すリポジトリと作業するリポジトリが分かれてしまう
     target = { ...config, repo };
   }
+  let record: RunRecord;
   try {
     const prepared = await prepareRun(target, {
       taskFile: opts.taskFile,
@@ -578,10 +579,18 @@ export async function runTasks(config: RunConfig, opts: RunOptions): Promise<Run
       ...(opts.runId ? { runId: opts.runId } : {}),
       ...(baseCommit ? { baseCommit } : {}),
     });
-    return await executeRun(prepared, { ...opts, store });
-  } finally {
-    if (!opts.store) store.close();
+    record = await executeRun(prepared, { ...opts, store });
+  } catch (e) {
+    try {
+      if (!opts.store) store.close();
+    } catch (closeError) {
+      // DB が壊れているときなどは、閉じるのにも失敗する。先に起きた失敗を隠さない
+      throw combineFailures([e, closeError]);
+    }
+    throw e;
   }
+  if (!opts.store) store.close();
+  return record;
 }
 
 /** タスクの処理の中で、記録の読み書きに失敗した例外。タスクの error にせず、実行を止めて呼び出し側に返す */

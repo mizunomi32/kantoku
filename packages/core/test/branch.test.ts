@@ -568,6 +568,81 @@ test("変更のない merge の途中なら、コミットして終える", asyn
   expect(await git(repo, ["merge-base", "side", BRANCH])).toBe(await rev("side"));
 });
 
+describe("merge がぶつかったまま終わったとき", () => {
+  const doc = "説明:\n<<<<<<< HEAD\nこちら\n=======\nあちら\n>>>>>>> side\n";
+  /** f を main と side で別々に変えておき、エージェントに side を merge させてぶつける */
+  const merge = async (after: string, versions = ["base\n", "main\n", "side\n"]) => {
+    const [base, main, side] = versions as [string, string, string];
+    const put = async (text: string) => {
+      await writeFile(path.join(repo, "f"), text);
+      await git(repo, ["add", "f"]);
+      await git(repo, ["commit", "-q", "-m", "f"]);
+    };
+    await put(base);
+    await git(repo, ["checkout", "-q", "-b", "side"]);
+    await put(side);
+    await git(repo, ["checkout", "-q", "main"]);
+    await put(main);
+    return run(`! git merge -q side >&2; ${after}`);
+  };
+  const unmerged = () => git(worktree(), ["ls-files", "-u"]);
+
+  test.each([
+    ["そのまま", "true"],
+    ["印の一部だけを消した", "sed -i '/^<<<<<<</d; /^=======/d' f"],
+    ["改行を CRLF に替えた", "sed -i 's/$/\\r/' f"],
+  ])("競合の印が残っていれば、解決済みにせず、コミットしない (%s)", async (_, after) => {
+    const t = await merge(after);
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("解決していない競合の印 (<<<<<<< など) が残っているファイル (f)");
+    expect(t.error).toContain(worktree());
+    expect(await rev(BRANCH)).toBe(await rev("main"));
+    // 索引も、競合したままにしておく (add -A は、解決済みにしてしまう)
+    expect(await unmerged()).not.toBe("");
+  });
+
+  test("解決していれば、git add していなくてもコミットして終える", async () => {
+    expect(await merge("echo both > f")).toMatchObject({ status: "passed" });
+    expect(await git(repo, ["show", `${BRANCH}:f`])).toBe("both");
+    expect(await git(repo, ["merge-base", "side", BRANCH])).toBe(await rev("side"));
+  });
+
+  test("ファイルを消して解決してもよい", async () => {
+    expect(await merge("rm f")).toMatchObject({ status: "passed" });
+    expect(await files(BRANCH)).toEqual([]);
+  });
+
+  test("印と同じ形の行が、もとからファイルの中身なら断らない", async () => {
+    const versions = [`base\n${doc}`, `main\n${doc}`, `side\n${doc}`];
+    const resolve = "sed -i '1,5{/^[<=>]\\{7\\}/d}' f";
+    expect(await merge(resolve, versions)).toMatchObject({ status: "passed" });
+    expect(await git(repo, ["show", `${BRANCH}:f`])).toBe(`main\nside\n${doc}`.trimEnd());
+  });
+
+  test("印とまったく同じ行がもとからあっても、増えていれば残った印とみなす", async () => {
+    const t = await merge("true", [`base\n${doc}`, `main\n${doc}`, `side\n${doc}`]);
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("解決していない競合の印");
+  });
+
+  test("ぶつかっていないファイルの印は、中身として扱う", async () => {
+    const t = await merge(`echo both > f; printf %s ${q(doc)} > doc.md`);
+    expect(t.status).toBe("passed");
+    expect(await files(BRANCH)).toEqual(["doc.md", "f"]);
+  });
+});
+
+test("submodule の中だけを変えたら、コミットできない理由を書いてエラーにする", async () => {
+  const sub = await initRepo();
+  await git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub"]);
+  await git(repo, ["commit", "-qm", "add sub"]);
+  const t = await run(
+    "git -c protocol.file.allow=always submodule --quiet update --init; echo changed > sub/README.md",
+  );
+  expect(t.status).toBe("error");
+  expect(t.error).toContain("変更をコミットに入れられません (submodule の中だけの変更など)");
+});
+
 describe("確かめている間に、ほかのプロセスが動かしたとき", () => {
   /** ブランチを進めてよいか確かめた直後 (先頭を読んだあと、進める前) に、fn を割り込ませる */
   const interrupt = (fn: () => Promise<unknown>) => {

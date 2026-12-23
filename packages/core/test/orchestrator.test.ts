@@ -100,6 +100,20 @@ test("newRunId は日時と乱数からなる", () => {
 });
 
 describe("runTasks", () => {
+  test("DB を閉じるのにも失敗したら、元の失敗を隠さずに両方を伝える", async () => {
+    vi.spyOn(Store.prototype, "createRun").mockImplementationOnce(() => {
+      throw new Error("登録できません");
+    });
+    const close = Store.prototype.close;
+    vi.spyOn(Store.prototype, "close").mockImplementationOnce(function (this: Store) {
+      close.call(this);
+      throw new Error("閉じられません");
+    });
+    await expect(runTasks(config([task("a", "true")]), { taskFile: "k.yaml" })).rejects.toThrow(
+      "登録できません / 閉じられません",
+    );
+  });
+
   test("タスクごとの worktree で作業し、変更をブランチにコミットする", async () => {
     const { record, events } = await run(
       config([
