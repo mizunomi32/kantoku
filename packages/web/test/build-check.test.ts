@@ -1,5 +1,9 @@
+import { fileURLToPath } from "node:url";
+import { resolveConfig } from "vite";
 import { expect, test } from "vitest";
-import { findBuildProblems } from "../build-check.ts";
+import { type BuiltFile, findBuildProblems as find } from "../build-check.ts";
+
+const findBuildProblems = (files: BuiltFile[], packagesDir = "/r/packages") => find(files, packagesDir);
 
 const js = { fileName: "assets/index-1LjZUH0b.js", modules: ["/r/packages/web/src/main.tsx"], imports: [] };
 const html = (source: string) => ({ fileName: "index.html", source });
@@ -12,7 +16,7 @@ test("決まりに合っていれば、何も返さない", () => {
 test.each([
   "/r/packages/api/src/index.ts",
   "/r/packages/core/dist/index.js",
-  "C:\\r\\packages\\cli\\src\\sanitize.ts",
+  "/r/packages/new-server/src/index.ts",
   "__vite-browser-external:node:crypto",
   "node:fs",
 ])("画面に入れられないモジュール (%s) を見つける", (id) => {
@@ -36,4 +40,24 @@ test.each([
 test("index.html がないことと、名前にハッシュのないファイルを見つける", () => {
   expect(findBuildProblems([js])).toEqual(["index.html がありません"]);
   expect(findBuildProblems([js, good, { fileName: "favicon.svg" }])).toHaveLength(1);
+});
+
+test("checkout の場所に packages/api などが含まれていても、このリポジトリのパッケージだけを見る", () => {
+  const dir = "/home/me/packages/api/kantoku/packages";
+  const ok = [
+    `${dir}/web/src/main.tsx`,
+    `${dir}/shared/src/sse.ts`,
+    "/home/me/packages/api/kantoku/node_modules/a.js",
+  ];
+  expect(findBuildProblems([{ ...js, modules: ok }, good], dir)).toEqual([]);
+  expect(findBuildProblems([{ ...js, modules: [`${dir}/api/src/app.ts`] }, good], dir)).toHaveLength(1);
+});
+
+test("画面のビルドで、この確認を使う", async () => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const config = await resolveConfig(
+    { root, configFile: `${root}vite.config.ts`, logLevel: "silent" },
+    "build",
+  );
+  expect(config.plugins.map((p) => p.name)).toContain("kantoku:build-check");
 });

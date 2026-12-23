@@ -1,4 +1,5 @@
-import type { Plugin } from "vite";
+import path from "node:path";
+import { normalizePath, type Plugin } from "vite";
 
 /** ビルドした 1 つのファイル。JS なら、まとめたモジュールと、残っている import も持つ */
 export interface BuiltFile {
@@ -9,17 +10,27 @@ export interface BuiltFile {
   source?: string;
 }
 
-/** 画面に入れてはいけないモジュール: サーバー側のパッケージと、Node のモジュール (Vite は代わりの空のモジュールにする) */
-const FORBIDDEN_MODULE = /[\\/]packages[\\/](?:api|core|daemon|cli)[\\/]|__vite-browser-external|^node:/;
+/** Node のモジュール。Vite は代わりの空のモジュールにする */
+const NODE_MODULE = /__vite-browser-external|^node:/;
+/** 画面に入れてよい、このリポジトリのパッケージ */
+const BROWSER_PACKAGES = ["web", "shared"];
+
+/** 画面に入れてはいけないモジュールか: Node のモジュールと、サーバー側のパッケージ */
+function isForbidden(id: string, packagesDir: string): boolean {
+  if (NODE_MODULE.test(id)) return true;
+  const file = normalizePath(id);
+  const dir = `${normalizePath(packagesDir)}/`;
+  return file.startsWith(dir) && !BROWSER_PACKAGES.includes(file.slice(dir.length).split("/")[0] ?? "");
+}
 const HASHED_ASSET = /^assets\/.+-[\w-]{8,}\.\w+$/;
 
 /**
- * ビルドした画面が、配信の決まりに合っているかを確かめ、合わない点を返す。
+ * ビルドした画面が、配信の決まりに合っているかを確かめ、合わない点を返す。packagesDir は、このリポジトリの packages の場所。
  * - Node のコードが入っていない (@kantoku/api から型以外を import すると入る)
  * - インラインのスクリプトとスタイルがない (daemon が付ける CSP で動かなくなる)
  * - index.html 以外は、名前にハッシュの入った assets/ の下にある (長くキャッシュさせるため)
  */
-export function findBuildProblems(files: readonly BuiltFile[]): string[] {
+export function findBuildProblems(files: readonly BuiltFile[], packagesDir: string): string[] {
   const problems: string[] = [];
   const names = new Set(files.map((f) => f.fileName));
   for (const file of files) {
@@ -27,7 +38,8 @@ export function findBuildProblems(files: readonly BuiltFile[]): string[] {
       problems.push(`${file.fileName}: 名前にハッシュの入った assets/ の下のファイルではありません`);
     }
     for (const id of file.modules ?? []) {
-      if (FORBIDDEN_MODULE.test(id)) problems.push(`${file.fileName}: 画面に入れられないモジュール: ${id}`);
+      if (isForbidden(id, packagesDir))
+        problems.push(`${file.fileName}: 画面に入れられないモジュール: ${id}`);
     }
     for (const id of file.imports ?? []) {
       if (!names.has(id)) problems.push(`${file.fileName}: まとめられていない import: ${id}`);
@@ -47,10 +59,14 @@ export function findBuildProblems(files: readonly BuiltFile[]): string[] {
 
 /** ビルドの最後に findBuildProblems で確かめ、合わない点があれば失敗させる */
 export function buildCheck(): Plugin {
+  let packagesDir = "";
   return {
     name: "kantoku:build-check",
     apply: "build",
     enforce: "post",
+    configResolved(config) {
+      packagesDir = path.dirname(config.root);
+    },
     generateBundle: {
       order: "post",
       handler(_options, bundle) {
@@ -67,6 +83,7 @@ export function buildCheck(): Plugin {
                   ...(output.fileName === "index.html" ? { source: String(output.source) } : {}),
                 },
           ),
+          packagesDir,
         );
         if (problems.length) this.error(`ビルドした画面に問題があります\n${problems.join("\n")}`);
       },
