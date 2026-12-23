@@ -25,6 +25,11 @@ export default defineConfig(({ command }) => ({
   ...(command === "serve"
     ? {
         server: {
+          // 既定ではワークスペース全体を認証なしで返すので、このリポジトリで daemon を動かしていると、
+          // .kantoku/daemon.json のトークンまで読まれる。画面に要るものだけにする
+          fs: { allow: [".", "../shared", "../../node_modules"] },
+          // ほかのポートのページには読ませない
+          cors: false,
           proxy: {
             "/api": {
               target: daemonUrl(),
