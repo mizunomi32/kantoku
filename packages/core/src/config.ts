@@ -21,6 +21,9 @@ const TaskId = z
   .refine((id) => !id.endsWith("."), "ID の末尾に . は使えません")
   .refine((id) => !id.endsWith(".lock"), "ID の末尾に .lock は使えません");
 
+/** タスクの ID として使える形か。実行の ID も、この形に収まる。どちらもパスとブランチの名前の 1 つの部分になる */
+export const isTaskId = (id: string): boolean => TaskId.safeParse(id).success;
+
 export const AgentKind = z.enum(["claude", "codex", "command"]);
 export type AgentKind = z.infer<typeof AgentKind>;
 

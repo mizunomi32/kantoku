@@ -700,6 +700,26 @@ describe("Store", () => {
     expect(store.getRun("old-running")?.recoveredAt).toBe(endedAt);
   });
 
+  test("版 6 の DB を開くと unstopped を足し、前からある試行は「残っていない」と同じに読む", async () => {
+    const file = path.join(await tempDir("store"), "kantoku.db");
+    const raw = new DatabaseSync(file);
+    for (const sql of MIGRATIONS.slice(0, 6)) raw.exec(sql);
+    raw.exec("PRAGMA user_version = 6");
+    raw.exec(`
+      INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at)
+      VALUES ('old', '/repo', 'main', 'abc', 'k.yaml', 1, 'completed', '2026-12-20T09:00:00.000Z');
+      INSERT INTO tasks (run_id, id, position, agent, status, branch, worktree)
+      VALUES ('old', 'a', 0, 'command', 'error', 'b', '/w');
+      INSERT INTO attempts (run_id, task_id, attempt, started_at, pid) VALUES ('old', 'a', 1, 'x', 111);
+    `);
+    raw.close();
+    const store = open(file);
+    const attempt = () => store.getRun("old")?.tasks[0]?.attempts[0];
+    expect(attempt()).toEqual({ attempt: 1, startedAt: "x", pid: 111, agentExitCode: null });
+    store.updateAttempt("old", "a", 1, { unstopped: "止められません" });
+    expect(attempt()?.unstopped).toBe("止められません");
+  });
+
   test("古い DB を複数のプロセスが同時に開いても、移行は 1 度だけ行う", async () => {
     const dir = await tempDir("store");
     const file = path.join(dir, "kantoku.db");
