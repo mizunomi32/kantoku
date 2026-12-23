@@ -25,6 +25,7 @@ export class ConnectionLimit {
       socket.once("close", () => this.sockets.delete(socket));
       if (this.sockets.size > this.max) this.evict();
     });
+    server.on("request", (incoming) => this.add(incoming.socket, 0));
   }
 
   /** env は @hono/node-server が要求ごとに渡すもの。この応答が終わるまで、接続を切らない */

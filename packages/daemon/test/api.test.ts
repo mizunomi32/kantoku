@@ -500,6 +500,19 @@ describe("daemon の API", () => {
       });
     });
 
+    test("先に開いた接続でも、使っていれば、使っていないものから切る", async () => {
+      await restart({ maxConnections: 2 });
+      const used = await connection();
+      const idle = await connection();
+      const health = `GET /api/health HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${daemon.info.readToken}\r\n\r\n`;
+      const answered = new Promise((resolve) => used.socket.once("data", resolve));
+      used.socket.write(health);
+      expect(String(await answered)).toContain(" 200 ");
+      await connection();
+      await vi.waitFor(() => expect(idle.closed || used.closed).toBe(true), { timeout: 10_000 });
+      expect(used.closed).toBe(false);
+    });
+
     test("ふつうの応答を受け取らない相手は、決めた時間で切る", async () => {
       const route = (await finishedLog(LARGE)).replace("?follow=1", "");
       await restart({ connectionTimeoutMs: 500 });
