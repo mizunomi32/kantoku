@@ -182,6 +182,24 @@ test("前を読んで上限を超えたら、後ろを捨てたことが分か�
   expect(log.reads.filter((offset) => offset > CHUNK_BYTES * 100)).toHaveLength(1);
 }, 60_000);
 
+test("何も届かないうちに前を読んでも、境目の文字が壊れない", async () => {
+  // 末尾から 1 回分のところは、「日」の 2 バイト目になる。前が 1 回分より長いときと短いとき
+  for (const before of [CHUNK_BYTES * 2, 10]) {
+    const all = `${"a".repeat(before)}日本語${"b".repeat(CHUNK_BYTES - 8)}`;
+    const log = stubLog(all);
+    log.gate.stream = true;
+    const feed = start();
+    await until(() => expect(phase(feed)).toMatchObject({ stream: { kind: "open" } }));
+    await feed.loadEarlier();
+    log.gate.stream = false;
+    log.last.sync();
+    await until(() => expect(text(feed)).toMatch(/b$/));
+    while (feed.getSnapshot().earlierBytes > 0) await feed.loadEarlier();
+    await until(() => expect(text(feed) === all).toBe(true));
+    expect(phase(feed)).toMatchObject({ kind: "following" });
+  }
+});
+
 test("前の部分を読めなければ、失敗を伝えて、もう一度読める", async () => {
   const log = stubLog(lines(CHUNK_BYTES * 2));
   const feed = start();
