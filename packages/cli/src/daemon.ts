@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
+import { lookup } from "node:dns/promises";
 import { constants } from "node:fs";
-import { mkdir, open, readFile } from "node:fs/promises";
+import { type FileHandle, mkdir, open, readFile } from "node:fs/promises";
+import { isIP } from "node:net";
+import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -35,6 +38,10 @@ export interface DaemonHooks {
   stopTimeoutMs?: number;
   /** stop で、pid のプロセスがこの daemon かどうかを確かめられないときに、確かめ直す時間 */
   verifyTimeoutMs?: number;
+  /** 応答しなかった子プロセスに SIGTERM を送ってから SIGKILL を送るまでの猶予 */
+  killGraceMs?: number;
+  /** ホスト名をアドレスに解決する（既定: dns.lookup のすべての結果） */
+  resolveHost?: (host: string) => Promise<string[]>;
   /** プロセスの確認 (シグナル 0) とシグナルの送信に使う（既定: process.kill） */
   kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
   /** バックグラウンドのプロセスを起動した直後に呼ぶ */
@@ -50,7 +57,11 @@ export interface DaemonStartOptions {
 
 /** `kantoku daemon status --json` の出力 */
 export type DaemonStatus =
-  | { running: false }
+  | {
+      running: false;
+      /** daemon.json がこのマシンではないホストを指しているときの、その host:port。確かめていないので、動いているかは分からない */
+      otherHost?: string;
+    }
   | {
       running: true;
       /** /api/health が応答したか */
@@ -89,24 +100,71 @@ export function daemonUrl(info: Pick<DaemonInfo, "host" | "port">): string {
   return `http://${host.includes(":") ? `[${host}]` : host}:${info.port}`;
 }
 
-async function apiGet(info: DaemonInfo, pathname: string, timeoutMs: number): Promise<unknown> {
-  const res = await fetch(`${daemonUrl(info)}${pathname}`, {
-    headers: { authorization: `Bearer ${info.token}` },
-    signal: AbortSignal.timeout(timeoutMs),
+/** つなぐ相手。url は、このマシンのものだと確かめたアドレス */
+interface Target {
+  info: DaemonInfo;
+  url: string;
+}
+
+async function apiGet(target: Target, pathname: string, timeoutMs: number, signal?: AbortSignal) {
+  const res = await fetch(`${target.url}${pathname}`, {
+    headers: { authorization: `Bearer ${target.info.token}` },
+    signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
   });
   if (!res.ok) throw new Error(`${pathname} が ${res.status} を返しました`);
-  return res.json();
+  return res.json() as Promise<unknown>;
 }
 
 /** /api/health が、その daemon.json を書いたプロセスから返ってくるか */
-async function healthy(info: DaemonInfo, timeoutMs = HEALTH_TIMEOUT_MS): Promise<boolean> {
+async function healthy(
+  target: Target,
+  timeoutMs = HEALTH_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<boolean> {
   try {
-    const body = (await apiGet(info, "/api/health", timeoutMs)) as { ok?: unknown; pid?: unknown };
-    return body?.ok === true && body.pid === info.pid;
+    const body = (await apiGet(target, "/api/health", timeoutMs, signal)) as { ok?: unknown; pid?: unknown };
+    return body?.ok === true && body.pid === target.info.pid;
   } catch {
     return false;
   }
 }
+
+const hostPort = (info: Pick<DaemonInfo, "host" | "port">) =>
+  `${info.host.includes(":") ? `[${info.host}]` : info.host}:${info.port}`;
+
+/** このマシンのアドレスか (ループバックか、ネットワークインターフェースに付いているもの) */
+function localAddress(address: string): boolean {
+  const a = address.toLowerCase().replace(/%.*$/, "");
+  if (a === "::1" || /^127\.\d+\.\d+\.\d+$/.test(a)) return true;
+  return Object.values(networkInterfaces()).some((list) => list?.some((i) => i.address.toLowerCase() === a));
+}
+
+/**
+ * daemon.json の host がこのマシンを指していれば、つなぐ先のホストを返す。そうでなければ undefined。
+ * pid とシグナルはこのマシンの中でしか意味を持たないので、ほかのマシンを指す daemon.json
+ * (リポジトリに入っていたファイルや、共有のファイルシステムの上のリポジトリ) にはつながず、シグナルも送らない
+ */
+async function localHost(host: string, io: DaemonIo): Promise<string | undefined> {
+  const h = host.toLowerCase();
+  if (h === "localhost") return h;
+  // すべてのアドレスで待ち受けているときは、ループバックにつなぐ
+  const connectable = (a: string) => (a === "0.0.0.0" ? "127.0.0.1" : a === "::" ? "::1" : a);
+  const local = (a: string) => a === "0.0.0.0" || a === "::" || localAddress(a);
+  if (isIP(h.replace(/%.*$/, ""))) return local(h) ? connectable(h) : undefined;
+  // 名前は解決して、すべてのアドレスがこのマシンのものであることを確かめる。つなぐ先は確かめたアドレスにする
+  let addresses: string[];
+  try {
+    addresses = await (
+      io.daemon?.resolveHost ?? (async (n) => (await lookup(n, { all: true })).map((r) => r.address))
+    )(host);
+  } catch {
+    return undefined;
+  }
+  const first = addresses[0];
+  return first !== undefined && addresses.every(local) ? connectable(first) : undefined;
+}
+
+const urlOf = (host: string, port: number) => `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
 
 /** この CLI を、いまと同じ動かし方（ソースのまま、またはビルドしたもの）で起動するコマンド */
 function selfCommand(): string[] {
@@ -166,9 +224,11 @@ type Located =
   | { kind: "none" }
   /** pid があり得ない値だったので、ファイルを片付けた */
   | { kind: "invalid"; pid: number }
+  /** このマシンではないホストを指している。何も確かめず、ファイルも残す */
+  | { kind: "remote"; info: DaemonInfo }
   /** プロセスがもうなかったので、ファイルを片付けた */
   | { kind: "stale"; pid: number }
-  | { kind: "alive"; info: DaemonInfo };
+  | { kind: "alive"; info: DaemonInfo; target: Target };
 
 /** daemon.json を読み、pid のプロセスがあるかを確かめる。動いていないと分かったファイルは片付ける */
 async function locate(repo: string, io: DaemonIo): Promise<Located> {
@@ -178,11 +238,61 @@ async function locate(repo: string, io: DaemonIo): Promise<Located> {
     await removeDaemonFile(repo, info.pid);
     return { kind: "invalid", pid: info.pid };
   }
+  const host = await localHost(info.host, io);
+  if (host === undefined) return { kind: "remote", info };
   if (!alive(killOf(io), info.pid)) {
     await removeDaemonFile(repo, info.pid);
     return { kind: "stale", pid: info.pid };
   }
-  return { kind: "alive", info };
+  return { kind: "alive", info, target: { info, url: urlOf(host, info.port) } };
+}
+
+const remoteNote = (info: DaemonInfo) =>
+  `.kantoku/daemon.json は、このマシンではないホスト (${hostPort(info)}) の daemon を指しています。pid はこのマシンのものではないので、接続もシグナルの送信もしません。\n` +
+  "  その daemon がもう動いていなければ、.kantoku/daemon.json を消してからやり直してください\n";
+
+/** ログを追記用に開く。通常のファイルでなければ開かない */
+async function openLog(file: string): Promise<{ handle: FileHandle; size: number } | { error: string }> {
+  let handle: FileHandle;
+  try {
+    // シンボリックリンクはたどらない (リンクの先のファイルに書き足したり、権限を変えたりしないように)。
+    // 読み手のいない FIFO で止まらないよう、待たずに開く
+    handle = await open(
+      file,
+      constants.O_WRONLY |
+        constants.O_APPEND |
+        constants.O_CREAT |
+        constants.O_NOFOLLOW |
+        constants.O_NONBLOCK,
+      0o600,
+    );
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    const reason =
+      code === "ELOOP"
+        ? "シンボリックリンクです"
+        : code === "EISDIR"
+          ? "ディレクトリです"
+          : code === "ENXIO"
+            ? "通常のファイルではありません"
+            : code === "EACCES" || code === "EPERM"
+              ? "書き込む権限がありません"
+              : ((e as Error)?.message ?? String(e));
+    return { error: reason };
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      await handle.close();
+      return { error: "通常のファイルではありません" };
+    }
+    // 前からあるファイルも、本人だけが読めるようにする
+    await handle.chmod(0o600);
+    return { handle, size: stat.size };
+  } catch (e) {
+    await handle.close().catch(() => {});
+    return { error: (e as Error)?.message ?? String(e) };
+  }
 }
 
 const invalidNote = (pid: number) =>
@@ -201,6 +311,13 @@ export async function daemonStart(repo: string, opts: DaemonStartOptions, io: Da
 async function startForeground(repo: string, opts: DaemonStartOptions, io: DaemonIo): Promise<number> {
   // 止める合図は daemon が自分で受ける (1 度目で実行を止めて終わり、2 度目でエージェントを強制終了する)
   io.releaseSignals?.();
+  // startDaemon は daemon.json の pid をそのまま確かめるので、あり得ない pid のファイルは先に片付ける
+  const found = await locate(repo, io);
+  if (found.kind === "invalid") io.stderr(logLine(invalidNote(found.pid).trimEnd()));
+  if (found.kind === "remote") {
+    io.stderr(logLine(`エラー: ${remoteNote(found.info).trimEnd()}`));
+    return 1;
+  }
   let daemon: Awaited<ReturnType<typeof startDaemon>>;
   try {
     daemon = await startDaemon({
@@ -258,6 +375,10 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   };
   const found = await locate(repo, io);
   if (found.kind === "alive") return alreadyRunning(found.info);
+  if (found.kind === "remote") {
+    io.stderr(`エラー: ${remoteNote(found.info)}`);
+    return 1;
+  }
   if (found.kind === "invalid") io.stderr(invalidNote(found.pid));
 
   const timeoutMs = io.daemon?.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
@@ -279,29 +400,17 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   await ensureExcluded(repo, ".kantoku/");
   const logFile = daemonLogPath(repo);
   const rel = path.join(".kantoku", DAEMON_LOG);
-  let log: Awaited<ReturnType<typeof open>>;
-  try {
-    // シンボリックリンクはたどらない (リンクの先のファイルに書き足したり、権限を変えたりしないように)
-    log = await open(
-      logFile,
-      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
-      0o600,
-    );
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ELOOP") throw e;
-    io.stderr(
-      `エラー: ${rel} がシンボリックリンクなので、ログを書けません。リンクを消してからやり直してください\n`,
-    );
+  const opened = await openLog(logFile);
+  if ("error" in opened) {
+    io.stderr(`エラー: ログ (${rel}) を開けません: ${opened.error}\n`);
     return 1;
   }
-  let logStart = 0;
+  const log = opened.handle;
+  const logStart = opened.size;
   let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   let spawnError: Error | undefined;
   let child: ReturnType<typeof spawn>;
   try {
-    // 前からあるファイルも、本人だけが読めるようにする
-    await log.chmod(0o600);
-    logStart = (await log.stat()).size;
     // 端末を閉じても動き続けるよう、別のセッションで動かす。出力はログのファイルに足していく
     child = spawn(file, args, { cwd: repo, detached: true, stdio: ["ignore", log.fd, log.fd] });
   } finally {
@@ -317,7 +426,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
       resolve();
     });
   });
-  child.unref();
+  // 起動を見届けるまでは、子プロセスの終了を待てるようにしておく (unref するのは起動に成功したとき)
   const pid = child.pid;
   if (pid !== undefined) io.daemon?.onSpawn?.(pid);
 
@@ -325,7 +434,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   const killChild = async () => {
     if (exit || spawnError) return;
     child.kill("SIGTERM");
-    const timer = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
+    const timer = setTimeout(() => child.kill("SIGKILL"), io.daemon?.killGraceMs ?? KILL_GRACE_MS);
     await exited;
     clearTimeout(timer);
   };
@@ -349,12 +458,19 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
     if (io.signal?.aborted) {
       await killChild();
       io.stderr("中断したので、起動しかけた daemon を止めました\n");
-      return 1;
+      return 130;
     }
     const info = await readDaemonFile(repo);
     const left = deadline - Date.now();
     // 起動したプロセスが書いた daemon.json だけを見る (前の daemon が残したものと取り違えない)
-    if (info && info.pid === pid && (await healthy(info, Math.max(100, Math.min(HEALTH_TIMEOUT_MS, left))))) {
+    const target = info && info.pid === pid ? { info, url: daemonUrl(info) } : undefined;
+    if (
+      info &&
+      target &&
+      (await healthy(target, Math.max(100, Math.min(HEALTH_TIMEOUT_MS, left)), io.signal))
+    ) {
+      // 端末を閉じても、この CLI が終わっても動き続けるようにする
+      child.unref();
       // 起動時の警告 (ループバック以外での待ち受け、前の daemon が残した実行の片付けなど) はログにしか出ないので見せる
       // ログにはほかのプロセスの行も入るので、起動した daemon の pid が付いた行だけを選ぶ
       const notes = (await logLinesOf(logFile, logStart, pid, "only")).filter((l) => !l.includes(STARTED));
@@ -388,32 +504,46 @@ export async function daemonStop(repo: string, io: DaemonIo): Promise<number> {
     io.stdout(`daemon は動いていません（pid ${pid} が残した daemon.json を片付けました）\n`);
     return 0;
   };
+  if (found.kind === "remote") {
+    io.stderr(`エラー: ${remoteNote(found.info)}`);
+    return 1;
+  }
   if (found.kind === "stale") return gone(found.pid);
-  const { info } = found;
+  const { info, target } = found;
   if (info.pid === process.pid) {
     io.stderr(`エラー: daemon.json の pid (${info.pid}) はこのプロセス自身なので、シグナルを送りません\n`);
     return 1;
   }
 
   // pid だけでは、daemon が落ちたあとにその pid を使っている別のプロセスと区別できない。
-  // トークン付きの /api/health がその pid を答えたときだけ、この daemon とみなしてシグナルを送る。
+  // このマシンのアドレスで、トークン付きの /api/health がその pid を答えたときだけ、シグナルを送る。
   // 止まりかけ (HTTP を閉じたあと) や起動しかけの daemon は答えないので、終わるか答えるまで少し待つ
   const verifyDeadline = Date.now() + (io.daemon?.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS);
-  while (!(await healthy(info))) {
+  const interrupted = () => {
+    io.stderr(`中断しました。daemon (pid ${info.pid}) にはシグナルを送っていません\n`);
+    return 130;
+  };
+  for (;;) {
+    if (io.signal?.aborted) return interrupted();
+    // 1 回の確認にかける時間は、残りの時間まで
+    const budget = Math.max(1, Math.min(HEALTH_TIMEOUT_MS, verifyDeadline - Date.now()));
+    if (await healthy(target, budget, io.signal)) break;
+    if (io.signal?.aborted) return interrupted();
     if (!alive(kill, info.pid)) {
       await removeDaemonFile(repo, info.pid);
       return gone(info.pid);
     }
-    if (io.signal?.aborted || Date.now() >= verifyDeadline) {
+    const left = verifyDeadline - Date.now();
+    if (left <= 0) {
       io.stderr(
-        `エラー: pid ${info.pid} のプロセスはありますが、kantoku の daemon として応答しない (${daemonUrl(info)}) ので、止めませんでした。\n` +
+        `エラー: pid ${info.pid} のプロセスはありますが、kantoku の daemon として応答しない (${target.url}) ので、止めませんでした。\n` +
           "  daemon が落ちたあとに、同じ pid を別のプロセスが使っているのかもしれません。\n" +
           `  ps -p ${info.pid} でプロセスを確かめ、daemon でなければ .kantoku/daemon.json を消してください。\n` +
           `  応答しなくなった daemon なら、kill ${info.pid} で止めてください\n`,
       );
       return 1;
     }
-    await sleep(POLL_MS);
+    await sleep(Math.min(POLL_MS, left));
   }
 
   try {
@@ -432,7 +562,7 @@ export async function daemonStop(repo: string, io: DaemonIo): Promise<number> {
   while (alive(kill, info.pid)) {
     if (io.signal?.aborted) {
       io.stderr(`中断しました。daemon (pid ${info.pid}) はまだ止まっていないかもしれません\n`);
-      return 1;
+      return 130;
     }
     if (Date.now() >= deadline) {
       io.stderr(
@@ -454,21 +584,26 @@ export async function getDaemonStatus(repo: string, io?: DaemonIo): Promise<Daem
   const quiet: DaemonIo = { stdout: () => {}, stderr: () => {} };
   const found = await locate(repo, io ?? quiet);
   if (found.kind === "invalid") io?.stderr(invalidNote(found.pid));
+  if (found.kind === "remote") return { running: false, otherHost: hostPort(found.info) };
   if (found.kind !== "alive") return { running: false };
-  const { info } = found;
+  const { info, target } = found;
   const base = {
     running: true as const,
     pid: info.pid,
-    url: daemonUrl(info),
+    url: target.url,
     host: info.host,
     port: info.port,
     startedAt: info.startedAt,
     version: info.version,
   };
-  if (!(await healthy(info))) return { ...base, responding: false, activeRuns: [] };
+  if (!(await healthy(target, HEALTH_TIMEOUT_MS, io?.signal))) {
+    return { ...base, responding: false, activeRuns: [] };
+  }
   try {
     // 一覧は新しい順。実行中のものは新しい側にあるので、API の上限まで取れば足りる
-    const body = (await apiGet(info, "/api/runs?limit=200", HEALTH_TIMEOUT_MS)) as { runs?: RunSummary[] };
+    const body = (await apiGet(target, "/api/runs?limit=200", HEALTH_TIMEOUT_MS, io?.signal)) as {
+      runs?: RunSummary[];
+    };
     const runs = Array.isArray(body?.runs) ? body.runs : [];
     return { ...base, responding: true, activeRuns: runs.filter((r) => r.status === "running") };
   } catch {
@@ -485,7 +620,8 @@ export async function daemonStatus(repo: string, json: boolean, io: DaemonIo): P
     return code;
   }
   if (!status.running) {
-    io.stdout("daemon は動いていません\n");
+    const info = status.otherHost === undefined ? undefined : await readDaemonFile(repo);
+    io.stdout(info ? remoteNote(info) : "daemon は動いていません\n");
     return code;
   }
   if (!status.responding) {

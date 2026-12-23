@@ -1,7 +1,9 @@
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { access, appendFile, chmod, mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, appendFile, chmod, mkdir, open, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
+import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -16,12 +18,18 @@ let repo: string;
 /** テストが起動したプロセス。失敗しても afterEach で必ず止める */
 const pids = new Set<number>();
 const servers: Server[] = [];
+/** テストが作った FIFO。書き手として開こうとして止まった処理を、afterEach で読み手になって解く */
+const fifos: string[] = [];
 
 beforeEach(async () => {
   repo = await initRepo();
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  for (const fifo of fifos.splice(0)) {
+    const reader = await open(fifo, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => undefined);
+    await reader?.close();
+  }
   for (const pid of pids) {
     try {
       process.kill(pid, "SIGKILL");
@@ -330,7 +338,7 @@ describe("daemon start / status / stop", () => {
       },
       controller.signal,
     );
-    expect(res.code).toBe(1);
+    expect(res.code).toBe(130);
     expect(res.stderr).toContain("中断したので");
     if (spawned === undefined) throw new Error("プロセスを起動していません");
     expect(processAlive(spawned)).toBe(false);
@@ -601,6 +609,26 @@ describe("daemon.json の pid が daemon のものでないとき", () => {
       expect(res.stderr).toBe(`${note}\n`);
       expect((await readDaemonFile(repo))?.pid).toBeGreaterThan(1);
     });
+
+    test("start --foreground も確かめずに片付けてから、その場で起動する", async () => {
+      const { kill, untouched } = hooks();
+      const controller = new AbortController();
+      let done = false;
+      const running = daemonCli(["start", "--foreground"], { kill }, controller.signal).finally(() => {
+        done = true;
+      });
+      try {
+        await until(async () => done || (await readDaemonFile(repo))?.pid === process.pid);
+        expect((await readDaemonFile(repo))?.pid).toBe(process.pid);
+      } finally {
+        controller.abort();
+      }
+      const res = await running;
+      untouched();
+      expect(res.code).toBe(0);
+      expect(res.stderr).toContain(note);
+      expect(res.stderr).not.toContain("もう動いています");
+    });
   });
 });
 
@@ -678,12 +706,70 @@ describe("daemon.log", () => {
       },
     });
     expect(res.code).toBe(1);
-    expect(res.stderr).toContain(".kantoku/daemon.log がシンボリックリンクなので");
+    expect(res.stderr).toBe("エラー: ログ (.kantoku/daemon.log) を開けません: シンボリックリンクです\n");
     expect(spawned).toBe(false);
     expect(await readFile(target, "utf8")).toBe("触ってはいけない\n");
     expect((await stat(target)).mode & 0o777).toBe(0o644);
     expect(await exists(daemonFilePath(repo))).toBe(false);
   });
+
+  test("ログがディレクトリなら、エラーにする", async () => {
+    await mkdir(daemonLogPath(repo), { recursive: true });
+    let spawned = false;
+    const res = await daemonCli(["start"], {
+      onSpawn: (pid) => {
+        spawned = true;
+        pids.add(pid);
+      },
+    });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe("エラー: ログ (.kantoku/daemon.log) を開けません: ディレクトリです\n");
+    expect(spawned).toBe(false);
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+
+  const hasMkfifo = spawnSync("sh", ["-c", "command -v mkfifo"]).status === 0;
+  test.skipIf(!hasMkfifo)(
+    "ログが FIFO なら、止まらずにエラーにする",
+    async () => {
+      await mkdir(path.dirname(daemonLogPath(repo)), { recursive: true });
+      expect(spawnSync("mkfifo", [daemonLogPath(repo)]).status).toBe(0);
+      fifos.push(daemonLogPath(repo));
+      let spawned = false;
+      const res = await daemonCli(["start"], {
+        onSpawn: (pid) => {
+          spawned = true;
+          pids.add(pid);
+        },
+      });
+      expect(res.code).toBe(1);
+      expect(res.stderr).toBe(
+        "エラー: ログ (.kantoku/daemon.log) を開けません: 通常のファイルではありません\n",
+      );
+      expect(spawned).toBe(false);
+      expect(await exists(daemonFilePath(repo))).toBe(false);
+
+      // 読み手がいて開けてしまう FIFO も、通常のファイルではないので断る
+      const reader = await open(daemonLogPath(repo), constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        const again = await daemonCli(["start"], {
+          onSpawn: (pid) => {
+            spawned = true;
+            pids.add(pid);
+          },
+        });
+        expect(again.code).toBe(1);
+        expect(again.stderr).toBe(
+          "エラー: ログ (.kantoku/daemon.log) を開けません: 通常のファイルではありません\n",
+        );
+        expect(spawned).toBe(false);
+      } finally {
+        await reader.close();
+      }
+    },
+    10_000,
+  );
 
   test("前からあるログも、本人だけが読めるようにする", async () => {
     await mkdir(path.dirname(daemonLogPath(repo)), { recursive: true });
@@ -711,6 +797,252 @@ describe("解決できないホスト名", () => {
     expect(res.stderr).toContain("daemon が起動の途中で終わりました（終了コード 1）");
     expect(res.stderr).toContain("エラー: 待ち受けを始められませんでした:");
     expect(res.stderr).not.toMatch(/^\s+at /m);
+  });
+});
+
+describe("ほかのマシンを指す daemon.json", () => {
+  // 203.0.113.0/24 は文書用のアドレスで、このマシンには付いていない
+  const REMOTE = "203.0.113.9";
+
+  /** このマシンの pid は生きているが、host がほかのマシンを指す daemon.json を置く */
+  async function remoteFile(host = REMOTE, pid?: number) {
+    const child =
+      pid === undefined ? await spawnReady("console.log('ready'); setInterval(() => {}, 1000)") : undefined;
+    const info = { ...fakeInfo(pid ?? (child as Child).pid, 4321), host };
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await writeFile(daemonFilePath(repo), JSON.stringify(info));
+    const fetched = vi.spyOn(globalThis, "fetch");
+    const { kill, calls } = recordingKill();
+    /** 接続も、プロセスの確認も、シグナルの送信もしていないこと。ファイルも残っていること */
+    const untouched = async () => {
+      expect(fetched).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+      expect(await readDaemonFile(repo)).toEqual(info);
+    };
+    return { info, kill, untouched };
+  }
+
+  test("status は接続せず、ほかのホストを指していると伝える", async () => {
+    const { kill, untouched } = await remoteFile();
+    const res = await daemonCli(["status"], { kill });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toContain(`このマシンではないホスト (${REMOTE}:4321) の daemon を指しています`);
+    expect(res.stdout).toContain(".kantoku/daemon.json を消してから");
+    const json = await daemonCli(["status", "--json"], { kill });
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout)).toEqual({ running: false, otherHost: `${REMOTE}:4321` });
+    await untouched();
+  });
+
+  test("stop は接続もシグナルの送信もしない", async () => {
+    const { kill, untouched } = await remoteFile();
+    const res = await daemonCli(["stop"], { kill, verifyTimeoutMs: 300, stopTimeoutMs: 300 });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain(`このマシンではないホスト (${REMOTE}:4321)`);
+    await untouched();
+  });
+
+  test("start は、ファイルを置き換えずに断る", async () => {
+    const { kill, untouched } = await remoteFile();
+    let spawned = false;
+    const hooks = {
+      kill,
+      onSpawn: (pid: number) => {
+        spawned = true;
+        pids.add(pid);
+      },
+    };
+    const res = await daemonCli(["start"], hooks);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain(`このマシンではないホスト (${REMOTE}:4321)`);
+    expect(res.stderr).toContain(".kantoku/daemon.json を消してから");
+    expect(spawned).toBe(false);
+    const foreground = await daemonCli(["start", "--foreground"], hooks);
+    expect(foreground.code).toBe(1);
+    expect(foreground.stderr).toContain(`このマシンではないホスト (${REMOTE}:4321)`);
+    await untouched();
+  });
+
+  test("pid のプロセスがこのマシンになくても、ファイルは片付けない", async () => {
+    const { kill, untouched } = await remoteFile(REMOTE, deadPid());
+    expect((await daemonCli(["status"], { kill })).code).toBe(1);
+    expect((await daemonCli(["stop"], { kill })).code).toBe(1);
+    await untouched();
+  });
+
+  test("解決できないホスト名にはつながない", async () => {
+    const { kill, untouched } = await remoteFile("nonexistent.invalid");
+    const res = await daemonCli(["status"], { kill });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toContain("このマシンではないホスト (nonexistent.invalid:4321)");
+    expect((await daemonCli(["stop"], { kill })).code).toBe(1);
+    await untouched();
+  });
+
+  test("ホスト名は、解決したアドレスのどれか 1 つでもこのマシンのものでなければ断る", async () => {
+    const { kill, untouched } = await remoteFile("daemon.example");
+    const resolved: string[] = [];
+    const resolveHost = async (host: string) => {
+      resolved.push(host);
+      return ["127.0.0.1", REMOTE];
+    };
+    expect((await daemonCli(["status"], { kill, resolveHost })).code).toBe(1);
+    expect((await daemonCli(["stop"], { kill, resolveHost })).code).toBe(1);
+    expect(resolved).toEqual(["daemon.example", "daemon.example"]);
+    await untouched();
+  });
+
+  test("このマシンに解決されるホスト名なら、確かめたアドレスにつないで止める", async () => {
+    const { child, info } = await fakeDaemon(1);
+    await writeFile(daemonFilePath(repo), JSON.stringify({ ...info, host: "daemon.example" }));
+    const fetched = vi.spyOn(globalThis, "fetch");
+    const resolveHost = async () => ["127.0.0.1"];
+    const shown = await daemonCli(["status", "--json"], { resolveHost });
+    expect(shown.code).toBe(0);
+    expect(JSON.parse(shown.stdout)).toMatchObject({
+      responding: true,
+      url: `http://127.0.0.1:${info.port}`,
+    });
+    expect((await daemonCli(["stop"], { resolveHost })).code).toBe(0);
+    expect(processAlive(child.pid)).toBe(false);
+    // 名前では接続していない (確かめたあとで解決の結果が変わっても、ほかのホストにはつながない)
+    for (const [url] of fetched.mock.calls) expect(String(url)).toMatch(/^http:\/\/127\.0\.0\.1:/);
+  });
+
+  const external = Object.values(networkInterfaces())
+    .flat()
+    .find((i) => i && !i.internal && i.family === "IPv4")?.address;
+  test.skipIf(!external)("ループバック以外でも、このマシンに付いているアドレスなら操作できる", async () => {
+    const started = await daemonCli(["start", "--host", external as string]);
+    expect(started.code).toBe(0);
+    expect(await status()).toMatchObject({ running: true, responding: true, host: external });
+    expect((await daemonCli(["stop"])).code).toBe(0);
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+});
+
+describe("stop の確認にかける時間と中断", () => {
+  /** 接続は受けるが、何も答えないサーバーを持つプロセス */
+  async function silentDaemon() {
+    const child = await spawnReady(`
+      const server = require("node:net").createServer(() => {});
+      server.listen(0, "127.0.0.1", () => console.log(server.address().port));
+    `);
+    await writeDaemonFile(repo, fakeInfo(child.pid, Number(child.firstLine)));
+    return child;
+  }
+
+  test("答えを待つ時間も含めて、決めた時間のうちに諦める", async () => {
+    const child = await silentDaemon();
+    const { kill, sent } = recordingKill();
+    const startedAt = Date.now();
+    const res = await daemonCli(["stop"], { verifyTimeoutMs: 400, kill });
+    const elapsed = Date.now() - startedAt;
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("kantoku の daemon として応答しない");
+    // 1 回の確認は最長 2 秒かかり得るが、残りの時間までで打ち切る
+    expect(elapsed).toBeLessThan(1500);
+    expect(sent()).toEqual([]);
+    expect(processAlive(child.pid)).toBe(true);
+  });
+
+  test("確かめている間に中断されたら、判定を出さずに終了コード 130 で終わる", async () => {
+    const child = await silentDaemon();
+    const { kill, sent } = recordingKill();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 200);
+    const startedAt = Date.now();
+    try {
+      const res = await daemonCli(["stop"], { verifyTimeoutMs: 20_000, kill }, controller.signal);
+      const elapsed = Date.now() - startedAt;
+      expect(res.code).toBe(130);
+      expect(res.stderr).toBe(`中断しました。daemon (pid ${child.pid}) にはシグナルを送っていません\n`);
+      // 途中の要求も打ち切る (待っていれば 2 秒かかる)
+      expect(elapsed).toBeLessThan(1500);
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(sent()).toEqual([]);
+    expect(processAlive(child.pid)).toBe(true);
+  });
+
+  test("止まるのを待っている間に中断されたら、終了コード 130 で終わる", async () => {
+    const { child } = await fakeDaemon(2);
+    const controller = new AbortController();
+    const { kill, sent } = recordingKill();
+    const signalled = (pid: number, signal: NodeJS.Signals | 0) => {
+      kill(pid, signal);
+      if (signal === "SIGTERM") controller.abort();
+    };
+    const res = await daemonCli(["stop"], { kill: signalled }, controller.signal);
+    expect(res.code).toBe(130);
+    expect(res.stderr).toContain("まだ止まっていないかもしれません");
+    expect(sent()).toEqual([[child.pid, "SIGTERM"]]);
+  });
+});
+
+describe("起動しなかった子プロセスの後始末", () => {
+  // イベントループが空になって CLI が黙って終わらないことは、別のプロセスで動かさないと確かめられない
+  async function runCli(abort: boolean) {
+    const dir = await tempDir("cli-script");
+    const script = path.join(dir, "run.mjs");
+    const cliFile = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    await writeFile(
+      script,
+      `
+      import { main } from ${JSON.stringify(cliFile)};
+      const controller = new AbortController();
+      const code = await main(["daemon", "start", "--repo", ${JSON.stringify(repo)}], {
+        cwd: ${JSON.stringify(repo)},
+        stdout: (s) => process.stdout.write(s),
+        stderr: (s) => process.stderr.write(s),
+        signal: controller.signal,
+        daemon: {
+          // SIGTERM では終わらないプロセス
+          command: [process.execPath, "-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"],
+          startTimeoutMs: ${abort ? 60_000 : 1500},
+          killGraceMs: 300,
+          onSpawn: (pid) => {
+            console.log("SPAWNED " + pid);
+            if (${abort}) setTimeout(() => controller.abort(), 1500);
+          },
+        },
+      });
+      console.log("CODE " + code);
+      process.exitCode = code;
+      `,
+    );
+    const child = execFile(process.execPath, ["--conditions=source", script]);
+    if (child.pid !== undefined) pids.add(child.pid);
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (d: string) => {
+      stdout += d;
+      const spawned = /SPAWNED (\d+)/.exec(stdout)?.[1];
+      if (spawned) pids.add(Number(spawned));
+    });
+    child.stderr?.on("data", (d: string) => (stderr += d));
+    const [code] = await once(child, "exit");
+    const spawned = Number(/SPAWNED (\d+)/.exec(stdout)?.[1]);
+    return { code, stdout, stderr, spawned };
+  }
+
+  test("SIGTERM で終わらない子プロセスは SIGKILL で止め、エラーを出して終了コード 1 で終わる", async () => {
+    const res = await runCli(false);
+    expect(res.stderr).toContain("daemon が 1.5 秒以内に応答しませんでした");
+    expect(res.stderr).toContain(`起動したプロセス (pid ${res.spawned}) は止めました`);
+    expect(res.stdout).toContain("CODE 1");
+    expect(res.code).toBe(1);
+    expect(processAlive(res.spawned)).toBe(false);
+  });
+
+  test("中断されたときも、子プロセスを止めてから終了コード 130 で終わる", async () => {
+    const res = await runCli(true);
+    expect(res.stderr).toContain("中断したので、起動しかけた daemon を止めました");
+    expect(res.stdout).toContain("CODE 130");
+    expect(res.code).toBe(130);
+    expect(processAlive(res.spawned)).toBe(false);
   });
 });
 
