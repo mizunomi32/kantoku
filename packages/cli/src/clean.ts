@@ -220,7 +220,9 @@ export async function cleanRun(opts: CleanOptions): Promise<number> {
 
 async function cleanTasks(opts: CleanOptions): Promise<number> {
   const { repo, record, force, out, err } = opts;
-  const relOf = (t: TaskRecord) => path.relative(repo, t.worktree);
+  /** 表示用の、worktree の場所 */
+  const relOf = (t: TaskRecord) => sanitizeLine(path.relative(repo, t.worktree));
+  const shownId = sanitizeLine(record.id);
   // 作りかけの登録を待つ回数は、タスクごとに数え直さない
   const budget = retryBudget();
   const registrations = await readRegistrations(repo, budget);
@@ -280,7 +282,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   if (record.status === "running") {
     const executor = seen.state === "alive" || seen.why === "unverified";
     if (!force) {
-      err(`実行 ${record.id} は実行中として記録されているので、片付けません\n`);
+      err(`実行 ${shownId} は実行中として記録されているので、片付けません\n`);
       if (executor) err(`  実行を動かしているプロセス: pid ${record.pid}\n`);
       if (seen.why === "hidden") {
         err(
@@ -297,7 +299,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
       }
       err(
         "  動いているなら kantoku cancel で止めてください（--local で動かしているなら、その端末で Ctrl-C）。\n" +
-          `  動かしていたプロセスが落ちたのなら、残っているプロセスを止め、kantoku close ${record.id} で記録を閉じてから、やり直してください。\n` +
+          `  動かしていたプロセスが落ちたのなら、残っているプロセスを止め、kantoku close ${shownId} で記録を閉じてから、やり直してください。\n` +
           "  閉じずに片付けるなら、残したい変更をコミットしてから --force を付けてください。\n" +
           `  ${FORCE_NOTE}\n`,
       );
@@ -556,7 +558,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   const removeBranch = async (t: TaskRecord): Promise<void> => {
     // どの版の kantoku も、この名前だけを付けている
     if (!ownBranch(t)) {
-      keep(`kantoku が付ける名前ではないので、ブランチを残します: ${t.branch}`);
+      keep(`kantoku が付ける名前ではないので、ブランチを残します: ${sanitizeLine(t.branch)}`);
       return;
     }
     if (!(await branchExists(repo, t.branch))) return;
@@ -569,8 +571,8 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
       const user = (await listWorktrees(repo, budget)).find((w) => w.branch === `refs/heads/${t.branch}`);
       keep(
         user
-          ? `ほかの worktree が使っているので、ブランチを残します: ${t.branch}（${user.path}）`
-          : `ブランチを削除できません: ${t.branch}（${messageOf(e)}）`,
+          ? `ほかの worktree が使っているので、ブランチを残します: ${t.branch}（${sanitizeLine(user.path)}）`
+          : `ブランチを削除できません: ${sanitizeLine(t.branch)}（${messageOf(e)}）`,
       );
       return;
     }
@@ -615,7 +617,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
       await removeBranch(t);
     } catch (e) {
       if (e instanceof HalfMadeRegistrationError) throw e;
-      keep(`ブランチを削除できません: ${t.branch}（${messageOf(e)}）`);
+      keep(`ブランチを削除できません: ${sanitizeLine(t.branch)}（${messageOf(e)}）`);
     }
     // 消したか、消せずに残った
     doomed.delete(t.branch);

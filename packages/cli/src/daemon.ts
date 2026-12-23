@@ -248,23 +248,8 @@ async function healthy(
   return typeof answer === "object" ? answer.url : undefined;
 }
 
-/** 制御文字と、文字の並びの向きを変える文字か。端末にそのまま出すと、表示を書き換えたり、文字の順を入れ替えて見せたりできる */
-const hidden = (c: number) =>
-  c < 0x20 ||
-  (c >= 0x7f && c <= 0x9f) ||
-  c === 0x061c ||
-  c === 0x200e ||
-  c === 0x200f ||
-  (c >= 0x202a && c <= 0x202e) ||
-  (c >= 0x2066 && c <= 0x2069);
-
-/** daemon.json や引数から来た文字列を、メッセージに出せる形にする (制御文字などは \u{..} の形で見えるようにする) */
-export function visible(text: string): string {
-  return Array.from(text, (ch) => {
-    const code = ch.codePointAt(0) ?? 0;
-    return hidden(code) ? `\\u{${code.toString(16)}}` : ch;
-  }).join("");
-}
+/** daemon.json や引数から来た文字列を、メッセージの 1 行に出せる形にする */
+const visible = sanitizeLine;
 
 /** daemon.json を読めなかった (権限がない、ディレクトリになっている、など) */
 class DaemonFileError extends Error {

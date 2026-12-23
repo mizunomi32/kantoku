@@ -556,7 +556,7 @@ describe("run で、daemon があるのに使えないとき", () => {
     [
       "別のリポジトリを担当する daemon",
       { repo: "/other\u001b[2J", idempotencyKey: true },
-      /\/other\\u\{1b\}\[2J を担当/,
+      /\/other\\x1b\[2J を担当/,
     ],
     ["送り直しに対応していない前の版の daemon", {}, /前の版なので、投入しません/],
   ])("%s", async (_name, answer, message) => {

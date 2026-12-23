@@ -26,10 +26,14 @@ export const RUN_STATUS_LABEL: Record<RunRecord["status"], string> = {
   interrupted: "中断",
 };
 
-/** 全角文字を幅 2 として数える (表の桁をそろえるため) */
+/** 前の文字に重なるか、見えない文字 (濁点を分けて書いた日本語の U+3099、アクセント、ゼロ幅の空白など) */
+const ZERO_WIDTH = /^[\p{Mn}\p{Me}\u200b-\u200d\u2060\ufeff]$/u;
+
+/** 全角文字を幅 2、前の文字に重なる文字を幅 0 として数える (表の桁をそろえるため) */
 export function displayWidth(s: string): number {
   let w = 0;
   for (const ch of s) {
+    if (ZERO_WIDTH.test(ch)) continue;
     const cp = ch.codePointAt(0) ?? 0;
     const wide =
       (cp >= 0x1100 && cp <= 0x115f) ||
@@ -51,9 +55,12 @@ export function displayWidth(s: string): number {
   return w;
 }
 
-/** 表にする。セルは 1 行に収めるので、制御文字と改行は見える形に置き換える */
+/**
+ * 表にする。セルは 1 行に収めるので、制御文字と改行は見える形に置き換える。
+ * タブは、端末が次のタブ位置まで進めて桁がずれるので、空白 1 つにする
+ */
 export function formatTable(input: string[][]): string {
-  const rows = input.map((r) => r.map(sanitizeLine));
+  const rows = input.map((r) => r.map((cell) => sanitizeLine(cell).replaceAll("\t", " ")));
   const cols = Math.max(...rows.map((r) => r.length));
   const widths = Array.from({ length: cols }, (_, c) =>
     Math.max(...rows.map((r) => displayWidth(r[c] ?? ""))),
@@ -193,7 +200,8 @@ export function formatRun(run: RunRecord, opts: FormatRunOptions = {}): string {
     }
     lines.push("", `片付け: kantoku clean ${sanitizeLine(run.id)}`);
   }
-  return lines.join("\n");
+  // 1 行に収めるものは上で通してある。記録の壊れた値 (数のはずの項目に入った文字列など) も出さないよう、全体も通す
+  return sanitize(lines.join("\n"));
 }
 
 export function formatRunList(runs: RunSummary[]): string {

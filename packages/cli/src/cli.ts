@@ -18,7 +18,7 @@ import {
 import { formatEvent, formatRun, formatRunList, formatTable, runExitCode } from "./format.ts";
 import type { Io } from "./io.ts";
 import { receivingDir, repoPlaces, rootAllowed, rootRefusal } from "./root.ts";
-import { sanitize } from "./sanitize.ts";
+import { sanitize, sanitizeLine } from "./sanitize.ts";
 
 export type { Io, Timing } from "./io.ts";
 
@@ -151,7 +151,9 @@ async function openStore(repo: string): Promise<Store | undefined> {
   return (await exists(file)) ? new Store(file) : undefined;
 }
 
-export async function main(argv: string[], io: Io): Promise<number> {
+export async function main(argv: string[], given: Io): Promise<number> {
+  // 標準エラー出力に出すのは人が読む文だけなので、コマンドごとの置き換えに漏れがあっても端末を操作されないよう、必ず通す
+  const io: Io = { ...given, stderr: (text) => given.stderr(sanitize(text)) };
   try {
     return await dispatch(argv, io);
   } catch (e) {
@@ -201,10 +203,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     },
   });
   const [command, arg, ...rest] = positionals;
-  // 記録・git・タスクファイルから来る文字列を含むので、制御文字を見える形にしてから出す。
-  // 画面を描き直す status --watch と、ファイルの中身を出す logs には、io をそのまま渡す
+  // 記録・git・タスクファイル・daemon から来る文字列を含むので、制御文字を見える形にしてから出す (stderr は main で通している)。
+  // io.stdout をそのまま使うのは、機械向けの --json、画面を描き直す status --watch、ログを自分で置き換える logs だけ
   const out = (text: string) => io.stdout(sanitize(text));
-  const err = (text: string) => io.stderr(sanitize(text));
+  const err = io.stderr;
+  const textIo: Io = { ...io, stdout: out };
   if (values.version) {
     io.stdout(`${VERSION}\n`);
     return 0;
@@ -227,7 +230,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     case "init": {
       const file = resolve(arg ?? "kantoku.yaml");
       if (await exists(file)) {
-        err(`${path.relative(io.cwd, file)} はすでにあります\n`);
+        err(`${sanitizeLine(path.relative(io.cwd, file))} はすでにあります\n`);
         return 1;
       }
       const refusal = await refuseRoot(async () => [await receivingDir(file)]);
@@ -236,7 +239,9 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         return 1;
       }
       await writeFile(file, TEMPLATE);
-      out(`${path.relative(io.cwd, file)} を作りました。タスクを書いて kantoku run で実行してください。\n`);
+      out(
+        `${sanitizeLine(path.relative(io.cwd, file))} を作りました。タスクを書いて kantoku run で実行してください。\n`,
+      );
       return 0;
     }
 
@@ -255,7 +260,9 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         for (const t of config.tasks) {
           rows.push([t.id, t.agent, t.verify ?? "-", String(t.retries), `${t.timeoutMinutes} 分`]);
         }
-        out(`リポジトリ: ${config.repo}\nベース: ${config.base}\n並列数: ${config.concurrency}\n\n`);
+        out(
+          `リポジトリ: ${sanitizeLine(config.repo)}\nベース: ${sanitizeLine(config.base)}\n並列数: ${config.concurrency}\n\n`,
+        );
         out(`${formatTable(rows)}\n`);
         return 0;
       }
@@ -273,7 +280,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           detach: values.detach === true,
           // 動いている daemon に任せるだけなら、この CLI は何も作らないので、root でも断らない
           // (daemon が root で動いていれば root のファイルができるが、それは daemon start で許したもの)
-          io: refusal ? { ...io, keepStale: true } : io,
+          io: refusal ? { ...textIo, keepStale: true } : textIo,
           localRefused: refusal !== undefined,
         });
         if (code !== undefined) return code;
@@ -323,7 +330,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       const store = await openStore(repo);
       try {
         const { cancelRun } = await import("./cancel.ts");
-        return await cancelRun({ repo, store, ...(arg !== undefined ? { runId: arg } : {}), io });
+        return await cancelRun({ repo, store, ...(arg !== undefined ? { runId: arg } : {}), io: textIo });
       } finally {
         store?.close();
       }
@@ -335,7 +342,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       const store = await openStore(repo);
       try {
         const { closeRun } = await import("./close.ts");
-        return await closeRun({ repo, store, runId: arg, force: values.force === true, io });
+        return await closeRun({ repo, store, runId: arg, force: values.force === true, io: textIo });
       } finally {
         store?.close();
       }
@@ -359,7 +366,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         const runId = arg ?? store?.latestRunId();
         const record = runId ? store?.getRun(runId) : undefined;
         if (!record || !store) {
-          err(arg ? `実行 ${arg} は見つかりません\n` : "実行の履歴がありません\n");
+          err(arg ? `実行 ${sanitizeLine(arg)} は見つかりません\n` : "実行の履歴がありません\n");
           return 1;
         }
         if (values.watch) {
@@ -432,7 +439,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       try {
         const record = store?.getRun(arg);
         if (!record) {
-          err(`実行 ${arg} は見つかりません\n`);
+          err(`実行 ${sanitizeLine(arg)} は見つかりません\n`);
           return 1;
         }
         const { cleanRun } = await import("./clean.ts");
@@ -466,8 +473,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       };
       io.signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        if (arg === "stop") return await daemonStop(await targetRepo(), io);
-        if (arg === "status") return await daemonStatus(await targetRepo(), values.json === true, io);
+        if (arg === "stop") return await daemonStop(await targetRepo(), textIo);
+        if (arg === "status") {
+          const json = values.json === true;
+          return await daemonStatus(await targetRepo(), json, json ? io : textIo);
+        }
         const port = portNumber(values.port);
         const maxAgents = positiveInt(values["max-agents"], "--max-agents");
         if (values.host === "") throw new UsageError("--host を指定してください");
@@ -489,7 +499,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
             ...(maxAgents !== undefined ? { maxAgents } : {}),
             ...(allowRoot ? { allowRoot } : {}),
           },
-          io,
+          textIo,
         );
       } finally {
         io.signal?.removeEventListener("abort", onAbort);

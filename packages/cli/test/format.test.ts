@@ -308,8 +308,12 @@ describe("第 3 回のレビューで直したこと", () => {
   });
 
   test("すぐ外側の文字は幅 1 のまま", () => {
-    for (const code of [0xfe0f, 0xfe1a, 0xfe2f, 0xfe6c, 0xa95f, 0xa97d, 0x16fdf, 0x18d09, 0x1afef, 0x1b2fc]) {
+    for (const code of [0xfe1a, 0xfe6c, 0xa95f, 0xa97d, 0x16fdf, 0x18d09, 0x1afef, 0x1b2fc]) {
       expect(displayWidth(String.fromCodePoint(code))).toBe(1);
+    }
+    // 前の文字に重なるもの
+    for (const code of [0xfe0f, 0xfe2f, 0x3099, 0x0301, 0x200b]) {
+      expect(displayWidth(String.fromCodePoint(code))).toBe(0);
     }
   });
 });
