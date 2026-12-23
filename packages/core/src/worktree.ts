@@ -1,7 +1,7 @@
 import type { Dirent } from "node:fs";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { branchHasMark, GitError, git, type RetryBudget, readingWorktrees } from "./git.ts";
+import { branchHasMark, GitError, git, type RetryBudget, readingWorktrees, removeWorktree } from "./git.ts";
 import { worktreePath } from "./orchestrator.ts";
 
 /** `git worktree list` の 1 件 */
@@ -383,6 +383,51 @@ export async function madeByKantoku(
     if (state.admin === undefined) return false;
     const head = await git(regs.repo, [`--git-dir=${state.admin}`, "symbolic-ref", "--quiet", "HEAD"]);
     return head === `refs/heads/${branch}`;
+  } catch {
+    return false;
+  }
+}
+
+/** 作ったばかりのブランチと worktree。commit は、ブランチを作ったコミット */
+export interface NewWorktree {
+  repo: string;
+  worktree: string;
+  branch: string;
+  mark: string;
+  commit: string;
+}
+
+/**
+ * 作ったばかりのブランチを消す。残したら false。
+ * post-checkout フックがコミットしていることがあるので、作ったときのコミットを指しているときだけ消す (確認と削除は Git が 1 度に行う)。
+ * worktree が残っているか、ほかの worktree が使っていれば、HEAD を切り離してコミットした作業があるかもしれないので残す
+ */
+export async function discardNewBranch(w: NewWorktree): Promise<boolean> {
+  const { repo, worktree, branch, mark, commit } = w;
+  try {
+    // 印のないブランチは、衝突した既存のもの。kantoku の残したものはない
+    if (!(await branchHasMark(repo, branch, mark))) return true;
+    const ref = `refs/heads/${branch}`;
+    const at = await locate(worktree);
+    const { main, linked } = await readRegistrations(repo);
+    if (at === undefined || [...main, ...linked].some((r) => r.at === at || !r.certain)) return false;
+    if ((await listWorktrees(repo)).some((r) => r.branch === ref)) return false;
+    // 登録も .git もないディレクトリは、Git が worktree を作る前からあった、ほかの人のもの
+    if (await pathPresent(path.join(worktree, ".git"))) return false;
+    await git(repo, ["update-ref", "-d", ref, commit]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 作ったばかりの worktree を消す。フックがコミットしたか、変更を残していれば、消さずに false */
+export async function discardNewWorktree(w: NewWorktree): Promise<boolean> {
+  try {
+    const head = await git(w.worktree, ["rev-parse", "HEAD"]);
+    if (head !== w.commit) return false;
+    await removeWorktree(w.repo, w.worktree);
+    return true;
   } catch {
     return false;
   }

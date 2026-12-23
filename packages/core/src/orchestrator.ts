@@ -5,13 +5,10 @@ import { type AgentAdapter, adapters as defaultAdapters } from "./agents.ts";
 import type { AgentKind, RunConfig, TaskSpec } from "./config.ts";
 import {
   addWorktree,
-  branchHasMark,
   commitAll,
   type DiffStat,
-  deleteBranch,
   diffStat,
   ensureExcluded,
-  removeWorktree,
   repoRoot,
   resolveCommit,
 } from "./git.ts";
@@ -34,6 +31,7 @@ import {
   type Submission,
   type TaskStatus,
 } from "./store.ts";
+import { discardNewBranch, discardNewWorktree } from "./worktree.ts";
 
 /** イベントの中身。送るときに runId と時刻を付ける */
 export type OrchestratorEventData =
@@ -736,14 +734,14 @@ class TaskRunner {
     // 作り始めることを、先に印と一緒に記録する。created を記録する前に落ちても、clean が、同じ印の付いたブランチを見つけて
     // 片付けられる。印だけでは kantoku のものとはみなさないので、衝突した既存のものが clean の対象になることはない
     const creationMark = randomUUID();
+    const made = { repo, worktree, branch, mark: creationMark, commit: baseCommit };
     store.updateTask(runId, task.id, { creationMark });
     try {
       await addWorktree(repo, worktree, branch, baseCommit, creationMark);
     } catch (e) {
-      // 作れなかった。ブランチだけができていれば消す。消せないもの (フックの失敗などで worktree は残ったとき) は、印を残して clean に任せる
+      // 作れなかった。ブランチだけができていれば消す。フックの失敗などで worktree やコミットが残ったときは、印を残して clean に任せる
       try {
-        if (await branchHasMark(repo, branch, creationMark)) await deleteBranch(repo, branch);
-        store.updateTask(runId, task.id, { creationMark: null });
+        if (await discardNewBranch(made)) store.updateTask(runId, task.id, { creationMark: null });
       } catch {
         // 伝えるのは、作れなかった理由。印が残っても、clean が確かめ直す
       }
@@ -753,15 +751,15 @@ class TaskRunner {
     try {
       store.updateTask(runId, task.id, { created: true, creationMark: null });
     } catch (e) {
-      // 作ったことを記録できなければ、いま作ったものをここで消してから失敗を返す (残っても、印があるので clean で消せる)
+      // 作ったことを記録できなければ、いま作ったものをここで消してから失敗を返す (フックのコミットや変更があれば残す。印があるので clean で消せる)
       const left: string[] = [];
-      await removeWorktree(repo, worktree, { force: true }).catch(() => left.push(`worktree ${worktree}`));
-      await deleteBranch(repo, branch).catch(() => left.push(`ブランチ ${branch}`));
+      if (!(await discardNewWorktree(made))) left.push(`worktree ${worktree}`);
+      if (!(await discardNewBranch(made))) left.push(`ブランチ ${branch}`);
       if (left.length === 0) throw e;
       // 何が残ったかを失敗に含めて返す
       const reason = messageOf(e);
       const err = new Error(
-        `${reason} (作った ${left.join(" と ")} を消せませんでした。kantoku clean ${runId} --delete-branches で片付けられます)`,
+        `${reason} (作った ${left.join(" と ")} が残っています。kantoku clean ${runId} --delete-branches で片付けられます)`,
         {
           cause: e,
         },

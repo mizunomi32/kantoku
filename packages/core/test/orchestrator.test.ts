@@ -1977,3 +1977,84 @@ test("作り始める印を記録できなければ、何も作らずに失敗�
     store.close();
   }
 });
+
+test("同じ名前の既存のブランチは、作り始めるコミットと同じ所を指していても消さない", async () => {
+  await git(repo, ["branch", "kantoku/run-collide/a"]);
+  const run = await runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-collide" });
+  expect(run.tasks[0]).toMatchObject({ status: "error", created: false });
+  expect(run.tasks[0]?.creationMark).toBeUndefined();
+  expect(await git(repo, ["rev-parse", "kantoku/run-collide/a"])).toBe(
+    await git(repo, ["rev-parse", "HEAD"]),
+  );
+});
+
+describe("post-checkout フックが worktree の中でコミットしたとき", () => {
+  /** worktree の中で 1 度だけ動くフック (フックの中の checkout でも、フックは呼ばれる) */
+  const hook = (body: string) => {
+    const ran = q(path.join(shared, "ran"));
+    return writeFile(
+      path.join(repo, ".git", "hooks", "post-checkout"),
+      `#!/bin/sh\ncase "$PWD" in *.kantoku/worktrees/*) ;; *) exit 0;; esac\n[ -e ${ran} ] && exit 0\ntouch ${ran}\n${body}\n`,
+      { mode: 0o755 },
+    );
+  };
+  const COMMIT = "git commit -q --allow-empty -m from-hook";
+  const subject = (rev: string) => git(repo, ["log", "-1", "--format=%s", rev]);
+
+  test("フックが失敗しても、切り離した HEAD のコミットがあれば、worktree・ブランチ・印を残す", async () => {
+    await hook(`git checkout -q --detach; ${COMMIT}; exit 1`);
+    const run = await runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-hook" });
+    expect(run.tasks[0]).toMatchObject({ status: "error", created: false, creationMark: expect.any(String) });
+    const left = worktreePath(repo, "run-hook", "a");
+    expect(await git(left, ["log", "-1", "--format=%s"])).toBe("from-hook");
+    expect(await git(repo, ["branch", "--list", "kantoku/run-hook/a"])).not.toBe("");
+  });
+
+  test("worktree のディレクトリが消えていても、登録にコミットが残っていれば、ブランチと印を残す", async () => {
+    await hook(`git checkout -q --detach; ${COMMIT}; rm -rf "$PWD"; exit 1`);
+    const run = await runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-hook" });
+    expect(run.tasks[0]).toMatchObject({ status: "error", creationMark: expect.any(String) });
+    expect(existsSync(worktreePath(repo, "run-hook", "a"))).toBe(false);
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).toContain("run-hook/a");
+    expect(await git(repo, ["branch", "--list", "kantoku/run-hook/a"])).not.toBe("");
+  });
+
+  test("フックが失敗しても、ブランチのコミットと、片付けるための印を残す", async () => {
+    await hook(`${COMMIT}; git checkout -q --detach; exit 1`);
+    const run = await runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-hook" });
+    expect(run.tasks[0]).toMatchObject({ status: "error", created: false, creationMark: expect.any(String) });
+    expect(await subject("kantoku/run-hook/a")).toBe("from-hook");
+    expect(existsSync(worktreePath(repo, "run-hook", "a"))).toBe(true);
+  });
+
+  test("フックが worktree まで消しても、ブランチのコミットを残す", async () => {
+    await hook(`${COMMIT}; wt=$PWD; cd ${q(repo)}; git worktree remove --force "$wt"; exit 1`);
+    const run = await runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-hook" });
+    expect(run.tasks[0]).toMatchObject({ status: "error", creationMark: expect.any(String) });
+    expect(existsSync(worktreePath(repo, "run-hook", "a"))).toBe(false);
+    expect(await subject("kantoku/run-hook/a")).toBe("from-hook");
+  });
+
+  test.each([
+    ["ブランチの上", COMMIT, "HEAD"],
+    ["切り離した HEAD の上", `git checkout -q --detach; ${COMMIT}`, "HEAD"],
+  ])("作ったことを記録できなくても、コミット (%s) を消さない", async (_, body, rev) => {
+    await hook(body);
+    class FailingStore extends Store {
+      override updateTask(...args: Parameters<Store["updateTask"]>): void {
+        if (args[2].created) throw new Error("disk full");
+        super.updateTask(...args);
+      }
+    }
+    const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+    try {
+      const failure = runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-hook", store });
+      await expect(failure).rejects.toThrow("kantoku clean run-hook");
+      const left = worktreePath(repo, "run-hook", "a");
+      expect(await git(left, ["log", "-1", "--format=%s", rev])).toBe("from-hook");
+      expect(store.getRun("run-hook")?.tasks[0]?.creationMark).toBeDefined();
+    } finally {
+      store.close();
+    }
+  });
+});
