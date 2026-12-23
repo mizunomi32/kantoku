@@ -717,12 +717,14 @@ describe("logs: 出力の受け手が詰まっているとき", () => {
     ["整形しないとき", "shell", []],
     ["--raw のとき", "shell", ["--raw"]],
     ["-f のとき", "claude", ["-f"]],
-  ])("受け手が受け取るまで、次を読まない（%s）", { timeout: 10_000 }, async (_name, taskId, flags) => {
+  ])("受け手が受け取るまで、次を読まない（%s）", { timeout: 90_000 }, async (_name, taskId, flags) => {
+    // 忙しいマシンでは、次の 1 MiB を読んで書くまでに 1 秒 (waitFor の既定の上限) を超えることがある
+    const wait = { interval: 5, timeout: 20_000 };
     await attempt(taskId, 1, BIG);
     finish(taskId, 1);
     const stream = slowStream();
     const proc = startCli(repo, ["logs", taskId, ...flags], { write: backpressureWriter(stream) });
-    await vi.waitFor(() => expect(stream.written).toHaveLength(1), { interval: 5 });
+    await vi.waitFor(() => expect(stream.written).toHaveLength(1), wait);
     // 詰まっているあいだは、次を読んで書くことをしない
     await new Promise((r) => setTimeout(r, 100));
     expect(stream.written).toHaveLength(1);
@@ -730,7 +732,7 @@ describe("logs: 出力の受け手が詰まっているとき", () => {
 
     for (let n = 1; n < 4; n++) {
       stream.drain();
-      await vi.waitFor(() => expect(stream.written).toHaveLength(n + 1), { interval: 5 });
+      await vi.waitFor(() => expect(stream.written).toHaveLength(n + 1), wait);
       await new Promise((r) => setTimeout(r, 20));
       expect(stream.written).toHaveLength(n + 1);
     }
@@ -1035,28 +1037,27 @@ describe("logs: 第 4 回のレビューで直したこと", () => {
   });
 
   test("ファイルを追うとき、書き込みが続いても、読み直しは決めた間隔より詰めない", {
-    timeout: 5000,
+    timeout: 60_000,
   }, async () => {
     const file = await attempt("shell", 1, "0\n");
-    const writes: number[] = [];
-    const started = Date.now();
+    let writes = 0;
+    const started = performance.now();
     const proc = startCli(repo, ["logs", "shell", "-f"], {
       // 読み直しの間隔は 100 ミリ秒 (既定の待ち時間 500 ミリ秒より短い、読み直しの最短の間隔)
-      stdout: () => writes.push(Date.now() - started),
+      stdout: () => writes++,
     });
-    await vi.waitFor(() => expect(proc.stdout).toBe("0\n"), { interval: 5 });
-    // 350 ミリ秒のあいだ、5 ミリ秒ごとに書き足す
-    let n = 0;
-    while (Date.now() - started < 350) {
-      await appendFile(file, `${++n}\n`);
+    await vi.waitFor(() => expect(proc.stdout).toBe("0\n"), { interval: 5, timeout: 20_000 });
+    // 5 ミリ秒ごとに書き足す。遅いマシンでも書き足す数が減らないよう、時間ではなく回数で終える
+    const n = 60;
+    for (let i = 1; i <= n; i++) {
+      await appendFile(file, `${i}\n`);
       await new Promise((r) => setTimeout(r, 5));
     }
     finish("shell", 1);
     const res = await proc.done;
     expect(res.code).toBe(0);
     expect(res.stdout).toBe(`0\n${Array.from({ length: n }, (_, i) => `${i + 1}\n`).join("")}`);
-    // 書き足した回数 (数十回) ではなく、間隔で決まる回数だけ読む
-    expect(n).toBeGreaterThan(20);
-    expect(writes.length).toBeLessThanOrEqual(8);
+    // 書き足した回数ではなく、かかった時間と間隔で決まる回数だけ読む (初めの 1 回と、タイマーの誤差の 1 回を足す)
+    expect(writes).toBeLessThanOrEqual((performance.now() - started) / 100 + 2);
   });
 });
