@@ -1,7 +1,14 @@
 import { watch } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "node:path";
-import { attemptLogPath, kantokuDir, type LogKind, type RunRecord } from "@kantoku/core";
+import {
+  attemptLogPath,
+  kantokuDir,
+  type LogKind,
+  type LogState,
+  type LogStatus,
+  type RunRecord,
+} from "@kantoku/core";
 
 /** 1 回に返すログの上限 */
 export const MAX_LOG_CHUNK = 1024 * 1024;
@@ -100,6 +107,30 @@ export function attemptFinished(run: RunRecord | undefined, taskId: string, atte
   if (run?.status !== "running") return true;
   const a = run.tasks.find((t) => t.id === taskId)?.attempts.find((x) => x.attempt === attempt);
   return a?.endedAt !== undefined;
+}
+
+/**
+ * API が返すログの状態。記録にある状態 (complete / incomplete / cut) に、記録がないことを表す unknown を加えたもの。
+ * unknown は「分からない」で、完全とは言えない (動いている途中の試行、途中で親が落ちた試行、前の版で動かした試行)
+ */
+export type ApiLogState = LogState | "unknown";
+
+export interface ApiLogStatus {
+  state: ApiLogState;
+  /** complete でも unknown でもないときの理由 */
+  reason?: string;
+}
+
+/** 試行の記録にあるログの状態。記録がなければ unknown */
+export function attemptLogStatus(
+  run: RunRecord | undefined,
+  taskId: string,
+  attempt: number,
+  kind: LogKind,
+): ApiLogStatus {
+  const a = run?.tasks.find((t) => t.id === taskId)?.attempts.find((x) => x.attempt === attempt);
+  const status: LogStatus | undefined = kind === "agent" ? a?.agentLog : a?.verifyLog;
+  return status ?? { state: "unknown" };
 }
 
 /**

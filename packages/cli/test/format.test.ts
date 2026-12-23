@@ -64,6 +64,35 @@ describe("formatRun", () => {
     expect(text).toContain("kantoku clean 20261220-100000-abcd");
   });
 
+  test("ログが欠けた試行を、タスクの結果とは別に示す", () => {
+    const ok = run.tasks[0] as RunRecord["tasks"][number];
+    const text = formatRun({
+      ...run,
+      tasks: [
+        {
+          ...ok,
+          attempts: [
+            {
+              attempt: 1,
+              startedAt: "x",
+              agentLog: { state: "incomplete", reason: "ENOSPC" },
+              verifyLog: { state: "complete" },
+            },
+            { attempt: 2, startedAt: "y", agentLog: { state: "complete" }, verifyLog: { state: "cut" } },
+          ],
+        },
+      ],
+    });
+    expect(text).toContain("ログ（タスクの結果には影響しません）:");
+    expect(text).toContain(
+      "  ok 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません: ENOSPC",
+    );
+    expect(text).toContain("  ok 試行 2 の検証のログは途中までです（出力を読むのを打ち切りました）");
+    expect(text).not.toContain("試行 1 の検証");
+    // 欠けたログがなければ、見出しも出さない
+    expect(formatRun(run)).not.toContain("ログ（");
+  });
+
   test("成功したタスクがなければマージの手順は出さない", () => {
     const text = formatRun({ ...run, tasks: [run.tasks[1] as RunRecord["tasks"][number]] });
     expect(text).not.toContain("git merge");
@@ -92,5 +121,30 @@ describe("formatEvent", () => {
       }),
     ).toBe("[a] 検証失敗（1 files +2 -3）: 検証コマンドが終了コード 1 で失敗しました");
     expect(formatEvent({ ...meta, type: "run.finished", status: "completed" })).toBeUndefined();
+  });
+
+  test("ログが欠けたことを、種類と理由を付けて表す", () => {
+    expect(
+      formatEvent({
+        ...meta,
+        type: "task.log",
+        taskId: "a",
+        attempt: 2,
+        kind: "verify",
+        state: "incomplete",
+        reason: "ENOSPC",
+      }),
+    ).toBe("[a] 試行 2 の検証のログは書き込みに失敗し、欠けているかもしれません: ENOSPC");
+    expect(
+      formatEvent({
+        ...meta,
+        type: "task.log",
+        taskId: "a",
+        attempt: 1,
+        kind: "agent",
+        state: "cut",
+        reason: "子が残っています",
+      }),
+    ).toBe("[a] 試行 1 のエージェントのログは途中までです（出力を読むのを打ち切りました）: 子が残っています");
   });
 });

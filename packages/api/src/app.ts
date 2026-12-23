@@ -9,6 +9,7 @@ import { streamSSE } from "hono/streaming";
 import { apiError } from "./errors.ts";
 import {
   attemptFinished,
+  attemptLogStatus,
   DEFAULT_LOG_POLL_MS,
   isSafeId,
   logPath,
@@ -360,6 +361,9 @@ export function createApp(deps: ApiDeps) {
         if (!chunk) return c.json(apiError("log_not_found", "ログはまだありません"), 404);
         c.header("X-Log-Offset", String(chunk.next));
         c.header("X-Log-Size", String(chunk.size));
+        // 状態は、ファイルを読む前に読んだ記録のもの。complete なら書き出しは終わっているので、
+        // このあとに読んだファイルの末尾がログの終わりになる (理由は試行の記録にある)
+        c.header("X-Log-State", attemptLogStatus(run, taskId, attempt, kind).state);
         return c.text(chunk.text, 200);
       }
 
@@ -375,14 +379,18 @@ export function createApp(deps: ApiDeps) {
           while (!ac.signal.aborted) {
             const started = Date.now();
             // 終わったかどうかは読む前に確かめる。終わっていれば、この読み出しで最後まで送れる
-            const finished = attemptFinished(deps.store.getRun(runId), taskId, attempt);
+            const record = deps.store.getRun(runId);
+            const finished = attemptFinished(record, taskId, attempt);
             // この周期で読むのは、最初に読んだときのファイルの末尾まで。そのあとの追記は次の周期で読む
             let cycleEnd: number | undefined;
+            // この周期の最後の読み出しで、ファイルがなかったか
+            let missing = false;
             while (!ac.signal.aborted) {
               const limit =
                 cycleEnd === undefined ? MAX_LOG_CHUNK : Math.min(MAX_LOG_CHUNK, cycleEnd - position);
               if (limit <= 0) break;
               const chunk = await readLogChunk(file, position, limit, finished);
+              missing = chunk === undefined;
               // 進まなければ読み終わり (末尾より先を指定されたときも、位置を戻さない)
               if (!chunk || chunk.next <= position) break;
               cycleEnd ??= chunk.size;
@@ -395,7 +403,16 @@ export function createApp(deps: ApiDeps) {
             }
             if (ac.signal.aborted) return;
             if (finished) {
-              await stream.writeSSE({ event: "end", data: JSON.stringify({ offset: position }) });
+              // end は試行の記録が閉じたことだけを表す。ログがそろっているかは state で、
+              // ファイルがなかったことは missing で伝える (状態は、最後に読む前に読んだ記録のもの)
+              await stream.writeSSE({
+                event: "end",
+                data: JSON.stringify({
+                  offset: position,
+                  ...attemptLogStatus(record, taskId, attempt, kind),
+                  missing,
+                }),
+              });
               return;
             }
             await waitForChange(file, pollMs, ac.signal);

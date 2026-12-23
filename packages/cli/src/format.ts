@@ -57,6 +57,12 @@ function taskCost(t: TaskRecord): number {
   return t.attempts.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
 }
 
+const LOG_KIND_LABEL = { agent: "エージェント", verify: "検証" } as const;
+const LOG_STATE_LABEL = {
+  incomplete: "書き込みに失敗し、欠けているかもしれません",
+  cut: "途中までです（出力を読むのを打ち切りました）",
+} as const;
+
 function formatDiff(t: TaskRecord): string {
   if (!t.diff || t.diff.files === 0) return "-";
   return `${t.diff.files} files +${t.diff.insertions} -${t.diff.deletions}`;
@@ -91,6 +97,21 @@ export function formatRun(run: RunRecord): string {
     lines.push("", "エラー:");
     for (const t of problems) lines.push(`  ${t.id}: ${t.error}`);
   }
+
+  // ログが欠けていても、タスクの結果は変わらない。黙って成功に見せないよう、ここで示す
+  const logs = run.tasks.flatMap((t) =>
+    t.attempts.flatMap((a) =>
+      (["agent", "verify"] as const).flatMap((kind) => {
+        const log = kind === "agent" ? a.agentLog : a.verifyLog;
+        if (!log || log.state === "complete") return [];
+        const reason = log.reason ? `: ${log.reason}` : "";
+        return [
+          `  ${t.id} 試行 ${a.attempt} の${LOG_KIND_LABEL[kind]}のログは${LOG_STATE_LABEL[log.state]}${reason}`,
+        ];
+      }),
+    ),
+  );
+  if (logs.length) lines.push("", "ログ（タスクの結果には影響しません）:", ...logs);
 
   const passed = run.tasks.find((t) => t.status === "passed");
   if (passed) {
@@ -131,6 +152,8 @@ export function formatEvent(e: OrchestratorEvent): string | undefined {
       return `[${e.taskId}] 検証中`;
     case "task.retry":
       return `[${e.taskId}] ${e.reason}。再試行します`;
+    case "task.log":
+      return `[${e.taskId}] 試行 ${e.attempt} の${LOG_KIND_LABEL[e.kind]}のログは${LOG_STATE_LABEL[e.state]}: ${e.reason}`;
     case "task.finished": {
       const diff =
         e.diff && e.diff.files > 0

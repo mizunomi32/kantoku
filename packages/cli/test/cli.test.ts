@@ -117,6 +117,10 @@ describe("run", () => {
 
     const json = JSON.parse((await cli(repo, "status", runId, "--json")).stdout);
     expect(json.tasks.map((t: { status: string }) => t.status)).toEqual(["passed", "passed"]);
+    // 試行の記録をそのまま出すので、ログの状態も入る
+    expect(
+      json.tasks.map((t: { attempts: { agentLog?: unknown }[] }) => t.attempts.map((a) => a.agentLog)),
+    ).toEqual([[{ state: "complete" }], [{ state: "complete" }]]);
 
     const list = await cli(repo, "list");
     expect(list.stdout).toMatch(new RegExp(`${runId}\\s+完了\\s+2\\s+2`));

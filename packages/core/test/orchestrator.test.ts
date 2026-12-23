@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
-import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
 import { adapters } from "../src/agents.ts";
@@ -20,8 +20,9 @@ import {
   WORKER_NOTE,
   worktreePath,
 } from "../src/orchestrator.ts";
+import type { OpenLog } from "../src/process.ts";
 import { Store } from "../src/store.ts";
-import { escapedChild, hasSetsid, initRepo, tempDir } from "./helpers.ts";
+import { escapedChild, faultyLog, hasSetsid, initRepo, tempDir } from "./helpers.ts";
 
 let repo: string;
 let shared: string;
@@ -52,7 +53,10 @@ function config(tasks: TaskSpec[], concurrency = 2): RunConfig {
   return { repo, base: "HEAD", concurrency, tasks };
 }
 
-async function run(cfg: RunConfig, extra: { signal?: AbortSignal; slots?: Slots } = {}) {
+async function run(
+  cfg: RunConfig,
+  extra: { signal?: AbortSignal; slots?: Slots; openLog?: OpenLog; store?: Store } = {},
+) {
   const events: OrchestratorEvent[] = [];
   const record = await runTasks(cfg, {
     taskFile: path.join(repo, "kantoku.yaml"),
@@ -621,12 +625,22 @@ describe("prepareRun と executeRun", () => {
   test.skipIf(!hasSetsid)("出力を最後まで読めなかった試行は、結果をそのまま信じず error にする", async () => {
     const pidFile = path.join(repo, "..", `escaped-${path.basename(repo)}.pid`);
     try {
+      const events: OrchestratorEvent[] = [];
       const record = await runTasks(config([task("a", `echo a > a.txt; ${escapedChild(pidFile)}`)]), {
         taskFile: "k.yaml",
+        onEvent: (e) => events.push(e),
       });
       const t = record.tasks[0];
       expect(t?.status).toBe("error");
       expect(t?.error).toContain("出力を最後まで読めません");
+      // ログは「読むのをやめた」(cut) で、書き込みの失敗 (incomplete) とは区別して残す
+      expect(t?.attempts[0]?.agentLog).toEqual({
+        state: "cut",
+        reason: "別のプロセスグループに移った子が出力を開いたまま残っています",
+      });
+      expect(events.filter((e) => e.type === "task.log")).toMatchObject([
+        { taskId: "a", attempt: 1, kind: "agent", state: "cut" },
+      ]);
     } finally {
       try {
         process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
@@ -1151,5 +1165,217 @@ describe("createSlots", () => {
   test("枠の数は 1 以上の整数", () => {
     expect(() => createSlots(0)).toThrow(RangeError);
     expect(() => createSlots(1.5)).toThrow(RangeError);
+  });
+});
+
+describe("ログの欠け", () => {
+  const isAgentLog = (file: string) => file.endsWith(".agent.log");
+  const isVerifyLog = (file: string) => file.endsWith(".verify.log");
+  const logEvents = (events: OrchestratorEvent[]) => events.filter((e) => e.type === "task.log");
+
+  test("ログを最後まで書けた試行には complete を記録し、イベントは出さない", async () => {
+    const { record, events } = await run(
+      config([task("a", "echo a > a.txt", { verify: "true" }), task("b", "echo b > b.txt")]),
+    );
+    expect(record.tasks.map((t) => t.status)).toEqual(["passed", "passed"]);
+    expect(record.tasks[0]?.attempts[0]).toMatchObject({
+      agentLog: { state: "complete" },
+      verifyLog: { state: "complete" },
+    });
+    // 検証を動かしていない試行には、検証のログの状態はない
+    expect(record.tasks[1]?.attempts[0]?.agentLog).toEqual({ state: "complete" });
+    expect(record.tasks[1]?.attempts[0]).not.toHaveProperty("verifyLog");
+    expect(logEvents(events)).toEqual([]);
+  });
+
+  test("実行の途中でログを書けなくなっても、タスクの結果は変えず、試行に記録してイベントで知らせる", async () => {
+    const go = path.join(shared, "go");
+    // 書き込みの失敗を記録した時点で、試行がまだ動いていることを確かめる (記録を読んでから go を作る)
+    let duringRun: unknown;
+    const store = new Store(path.join(repo, ".kantoku", "kantoku.db"));
+    try {
+      const events: OrchestratorEvent[] = [];
+      const record = await runTasks(
+        config([
+          task("a", `echo first; while [ ! -f ${q(go)} ]; do sleep 0.02; done; echo a > a.txt; echo last`, {
+            verify: "test -f a.txt",
+          }),
+        ]),
+        {
+          taskFile: "k.yaml",
+          runId: "run-1",
+          store,
+          openLog: faultyLog({ writeAfter: 0, only: isAgentLog }),
+          onEvent: (e) => {
+            events.push(e);
+            if (e.type !== "task.log") return;
+            duringRun = store.getRun("run-1")?.tasks[0]?.attempts[0];
+            writeFileSync(go, "");
+          },
+        },
+      );
+      const t = record.tasks[0];
+      expect(t?.status).toBe("passed");
+      expect(t).not.toHaveProperty("error");
+      const a = t?.attempts[0];
+      expect(a).toMatchObject({ agentExitCode: 0, verifyExitCode: 0, summary: "last" });
+      expect(a).not.toHaveProperty("error");
+      expect(a?.agentLog).toEqual({ state: "incomplete", reason: expect.stringMatching(/ENOSPC/) });
+      expect(a?.verifyLog).toEqual({ state: "complete" });
+      // 分かった時点で記録している。このとき試行はまだ終わっていない
+      expect(duringRun).toMatchObject({ agentLog: a?.agentLog });
+      expect(duringRun).not.toHaveProperty("endedAt");
+      expect(duringRun).not.toHaveProperty("summary");
+      expect(logEvents(events)).toEqual([
+        expect.objectContaining({
+          taskId: "a",
+          attempt: 1,
+          kind: "agent",
+          state: "incomplete",
+          reason: a?.agentLog?.reason,
+        }),
+      ]);
+      expect(logEvents(events)[0]).not.toHaveProperty("recordError");
+      expect(events.map((e) => e.type).indexOf("task.log")).toBeLessThan(
+        events.map((e) => e.type).indexOf("task.finished"),
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  test("ログを開けなくても、エージェントが成功していればタスクは成功のままにする", async () => {
+    const { record, events } = await run(config([task("a", "echo a > a.txt")]), {
+      openLog: faultyLog({ open: true }),
+    });
+    expect(record.tasks[0]?.status).toBe("passed");
+    expect(record.tasks[0]?.attempts[0]?.agentLog).toEqual({
+      state: "incomplete",
+      reason: expect.stringMatching(/EACCES/),
+    });
+    expect(logEvents(events)).toHaveLength(1);
+  });
+
+  test("ログの置き場を作れなくても、タスクは動かして、ログが欠けたことを記録する", async () => {
+    // 置き場になるはずのパスをファイルにしておく
+    await mkdir(path.join(repo, ".kantoku", "runs"), { recursive: true });
+    await writeFile(path.join(repo, ".kantoku", "runs", "run-1"), "");
+    const { record } = await run(config([task("a", "echo a > a.txt")]));
+    expect(record.tasks[0]?.status).toBe("passed");
+    expect(record.tasks[0]?.attempts[0]?.agentLog).toEqual({
+      state: "incomplete",
+      reason: expect.stringMatching(/ENOTDIR/),
+    });
+  });
+
+  test("検証のログを閉じるときに失敗しても、検証の結果は変えない", async () => {
+    const { record, events } = await run(
+      config([
+        task("ok", "echo a > a.txt", { verify: "true" }),
+        task("ng", "echo b > b.txt", { verify: "exit 7" }),
+      ]),
+      { openLog: faultyLog({ close: true, only: isVerifyLog }) },
+    );
+    expect(record.tasks.map((t) => t.status)).toEqual(["passed", "failed"]);
+    expect(record.tasks[1]?.error).toContain("終了コード 7");
+    for (const t of record.tasks) {
+      const a = t.attempts[0];
+      expect(a?.agentLog).toEqual({ state: "complete" });
+      expect(a?.verifyLog).toEqual({ state: "incomplete", reason: expect.stringMatching(/EIO/) });
+      expect(a).not.toHaveProperty("error");
+    }
+    expect(record.tasks.map((t) => t.attempts[0]?.verifyExitCode)).toEqual([0, 7]);
+    expect(
+      logEvents(events)
+        .map((e) => (e.type === "task.log" ? [e.taskId, e.kind] : []))
+        .sort(),
+    ).toEqual([
+      ["ng", "verify"],
+      ["ok", "verify"],
+    ]);
+  });
+
+  test("再試行では、試行ごとにログの状態を記録する", async () => {
+    // 1 回目のエージェントのログだけを失敗させる
+    const { record } = await run(
+      config([
+        task("a", "echo x >> a.txt; echo out", {
+          verify: 'test "$(wc -l < a.txt)" -ge 2',
+          retries: 1,
+        }),
+      ]),
+      { openLog: faultyLog({ writeAfter: 0, only: (f) => f.endsWith("attempt-1.agent.log") }) },
+    );
+    expect(record.tasks[0]?.status).toBe("passed");
+    expect(record.tasks[0]?.attempts.map((a) => a.agentLog?.state)).toEqual(["incomplete", "complete"]);
+    expect(record.tasks[0]?.attempts.map((a) => a.verifyLog?.state)).toEqual(["complete", "complete"]);
+  });
+
+  test("検証を起動しなかった理由をログに書けなくても、結果は時間切れのままにする", async () => {
+    const slow = {
+      ...adapters,
+      command: {
+        ...adapters.command,
+        outcome: async (...args: Parameters<typeof adapters.command.outcome>) => {
+          await new Promise((r) => setTimeout(r, 800));
+          return adapters.command.outcome(...args);
+        },
+      },
+    };
+    const events: OrchestratorEvent[] = [];
+    const record = await runTasks(
+      config([task("late", "echo x > x.txt", { verify: "true", timeoutMinutes: 0.01 })]),
+      {
+        taskFile: "kantoku.yaml",
+        runId: "run-1",
+        adapters: slow,
+        openLog: faultyLog({ open: true, only: isVerifyLog }),
+        onEvent: (e) => events.push(e),
+      },
+    );
+    expect(record.status).toBe("completed");
+    expect(record.tasks[0]).toMatchObject({ status: "failed", error: expect.stringMatching(/時間上限/) });
+    expect(record.tasks[0]?.attempts[0]).toMatchObject({
+      verifyExitCode: null,
+      agentLog: { state: "complete" },
+      verifyLog: { state: "incomplete", reason: expect.stringMatching(/EACCES/) },
+    });
+    expect(logEvents(events)).toMatchObject([{ taskId: "late", kind: "verify", state: "incomplete" }]);
+  });
+
+  test("ログが欠けたことを記録できなくても、実行は止めず、理由をイベントに入れて、試行の結果と一緒に書き直す", async () => {
+    // 分かった時点の記録 (ログの状態だけの更新) を失敗させる
+    class NoMarkerStore extends Store {
+      failed = 0;
+      override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+        if (args[3].agentLog && !("agentExitCode" in args[3])) {
+          this.failed++;
+          throw new Error("database is locked");
+        }
+        super.updateAttempt(...args);
+      }
+    }
+    const store = new NoMarkerStore(path.join(repo, ".kantoku", "kantoku.db"));
+    try {
+      const { record, events } = await run(
+        config([task("a", "echo a > a.txt; echo out", { verify: "true" })]),
+        {
+          store,
+          openLog: faultyLog({ writeAfter: 0, only: isAgentLog }),
+        },
+      );
+      expect(store.failed).toBe(1);
+      expect(record.status).toBe("completed");
+      expect(record.tasks[0]?.status).toBe("passed");
+      expect(logEvents(events)).toMatchObject([
+        { kind: "agent", state: "incomplete", recordError: "database is locked" },
+      ]);
+      expect(record.tasks[0]?.attempts[0]?.agentLog).toEqual({
+        state: "incomplete",
+        reason: expect.stringMatching(/ENOSPC/),
+      });
+    } finally {
+      store.close();
+    }
   });
 });

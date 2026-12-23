@@ -30,6 +30,22 @@ export const FINISHED_TASK_STATUSES: readonly TaskStatus[] = [
   "interrupted",
 ];
 
+/**
+ * ログがどこまでそろっているか。
+ * - complete: 書き出しを最後まで終えて閉じた。プロセスの出力はすべてログにある
+ * - incomplete: 書き込みに失敗した (開けない、書けない、閉じられない)。出力の一部がログにないかもしれない
+ * - cut: 出力を読むのを途中でやめた (出力を開いたまま残った子がいた)。読んだ分は書けているが、その先はログにない
+ */
+export type LogState = "complete" | "incomplete" | "cut";
+
+export interface LogStatus {
+  state: LogState;
+  /** complete でないときの理由 */
+  reason?: string;
+}
+
+const LOG_STATES: readonly string[] = ["complete", "incomplete", "cut"];
+
 export interface AttemptRecord {
   attempt: number;
   startedAt: string;
@@ -44,6 +60,13 @@ export interface AttemptRecord {
   error?: string;
   /** 最後に起動したプロセス (エージェントか検証) のプロセスグループの ID */
   pid?: number;
+  /**
+   * エージェントのログの状態。無ければ「分からない」(完全とは言えない)。
+   * 書き出しを終える前の試行、途中で親が落ちた試行、この項目を記録する前の版で動かした試行には無い
+   */
+  agentLog?: LogStatus;
+  /** 検証のログの状態。無ければ「分からない」(agentLog と同じ) か、検証を動かしていない */
+  verifyLog?: LogStatus;
 }
 
 export interface TaskRecord {
@@ -144,6 +167,14 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE attempts ADD COLUMN pid INTEGER;
   ALTER TABLE runs ADD COLUMN claimed_at TEXT;
   `,
+  // ログの状態。試行 (attempts) だけに列を足す。NULL は「分からない」で、前の版の行はそのまま NULL に読む
+  // (前の版は書き込みの失敗を記録していないので、complete とは言えない)
+  `
+  ALTER TABLE attempts ADD COLUMN agent_log_state TEXT;
+  ALTER TABLE attempts ADD COLUMN agent_log_reason TEXT;
+  ALTER TABLE attempts ADD COLUMN verify_log_state TEXT;
+  ALTER TABLE attempts ADD COLUMN verify_log_reason TEXT;
+  `,
 ];
 
 /** プロセスが動いているか。権限がなくて確かめられないものは、動いているとみなす */
@@ -177,6 +208,16 @@ type Row = Record<string, SQLInputValue>;
 const str = (v: SQLInputValue | undefined): string | undefined => (typeof v === "string" ? v : undefined);
 const num = (v: SQLInputValue | undefined): number | undefined =>
   typeof v === "number" ? v : typeof v === "bigint" ? Number(v) : undefined;
+
+/** 記録にあるログの状態。記録がない (NULL) か、知らない値なら undefined (分からない) */
+function logStatus(
+  state: SQLInputValue | undefined,
+  reason: SQLInputValue | undefined,
+): LogStatus | undefined {
+  const s = str(state);
+  if (s === undefined || !LOG_STATES.includes(s)) return undefined;
+  return compact({ state: s as LogState, reason: str(reason) });
+}
 
 /** undefined のプロパティを取り除く (exactOptionalPropertyTypes に合わせるため) */
 function compact<T extends object>(o: T): T {
@@ -419,7 +460,8 @@ export class Store {
     attempt: number,
     patch: Omit<Partial<AttemptRecord>, "attempt">,
   ): void {
-    const columns: Record<keyof typeof patch, string> = {
+    const { agentLog, verifyLog, ...fields } = patch;
+    const columns: Record<keyof typeof fields, string> = {
       startedAt: "started_at",
       endedAt: "ended_at",
       agentExitCode: "agent_exit_code",
@@ -433,13 +475,28 @@ export class Store {
     };
     const sets: string[] = [];
     const params: Row = { runId, taskId, attempt };
-    for (const [key, value] of Object.entries(patch) as [keyof typeof patch, unknown][]) {
+    for (const [key, value] of Object.entries(fields) as [keyof typeof fields, unknown][]) {
       if (value === undefined) continue;
       sets.push(`${columns[key]} = :${key}`);
       params[key] = typeof value === "boolean" ? Number(value) : (value as SQLInputValue);
     }
     // 検証が終了コードなしで終わった (null) ことと、検証しなかったことを区別する
     if ("verifyExitCode" in patch && patch.verifyExitCode !== undefined) sets.push("verify_ran = 1");
+    // ログの状態は、悪い方を残す。incomplete は上書きせず、complete で cut や incomplete を消さない
+    // (書き込みの失敗を先に記録したあと、終わりの記録で complete に戻ってしまわないように)。
+    // SET の右辺はどれも更新前の値を読むので、状態と理由は同じ判断で入れ替わる
+    for (const [kind, status] of [
+      ["agent", agentLog],
+      ["verify", verifyLog],
+    ] as const) {
+      if (status === undefined) continue;
+      const state = `${kind}_log_state`;
+      const keep = `(${state} = 'incomplete' OR (${state} IS NOT NULL AND :${kind}LogState = 'complete'))`;
+      sets.push(`${kind}_log_reason = CASE WHEN ${keep} THEN ${kind}_log_reason ELSE :${kind}LogReason END`);
+      sets.push(`${state} = CASE WHEN ${keep} THEN ${state} ELSE :${kind}LogState END`);
+      params[`${kind}LogState`] = status.state;
+      params[`${kind}LogReason`] = status.reason ?? null;
+    }
     if (!sets.length) return;
     this.db
       .prepare(
@@ -508,6 +565,8 @@ export class Store {
               summary: str(a.summary),
               error: str(a.error),
               pid: num(a.pid),
+              agentLog: logStatus(a.agent_log_state, a.agent_log_reason),
+              verifyLog: logStatus(a.verify_log_state, a.verify_log_reason),
             }),
           ),
       });
