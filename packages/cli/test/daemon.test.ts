@@ -40,6 +40,7 @@ import {
   DEFAULT_MAX_AGENTS,
   daemonFilePath,
   daemonLockPath,
+  ownIdentity,
   parseStartTime,
   readDaemonFile,
   type Sight,
@@ -3628,6 +3629,57 @@ describe.skipIf(process.platform !== "linux")("別のコンテナで動いてい
       expect(blocked).toEqual([]);
     });
   });
+});
+
+describe("このマシンのアドレスの一覧を読めないとき (サンドボックスなど)", () => {
+  const interfaces = () => {
+    throw new Error("uv_interface_addresses returned EPERM");
+  };
+  const UNSURE = "アドレスを調べられ";
+  const DENIED = /このマシンのアドレスではありません|このマシンではないホスト|いまはこのマシンにない/;
+
+  test("start --host は、起動せず、確かめられないことを伝える", async () => {
+    for (const flags of [[], ["--foreground"]]) {
+      const res = await daemonCli(["start", "--host", "192.168.0.1", ...flags], { interfaces });
+      expect(res).toMatchObject({ code: 1, stdout: "" });
+      expect(res.stderr).toContain(UNSURE);
+      expect(res.stderr).not.toMatch(DENIED);
+    }
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+
+  test("ループバック以外の daemon.json には、つながず、確かめられないことを伝えて残す", async () => {
+    const info = { ...fakeInfo(deadPid(), 4321), host: "192.168.0.1" };
+    await putFile(info);
+    const shown = await daemonCli(["status"], { interfaces });
+    const stopped = await daemonCli(["stop"], { interfaces });
+    const started = await daemonCli(["start"], { interfaces });
+    const run = await resolveDaemon(repo, { ...silent, daemon: { interfaces } });
+    if (run.kind !== "unusable") throw new Error(run.kind);
+    for (const text of [shown.stdout, stopped.stderr, started.stderr, run.reason]) {
+      expect(text).toContain(UNSURE);
+      expect(text).not.toMatch(DENIED);
+    }
+    expect([shown.code, stopped.code, started.code]).toEqual([1, 1, 1]);
+    expect(gets).toEqual([]);
+    expect(await readDaemonFile(repo)).toEqual(info);
+  });
+
+  test.skipIf(process.platform !== "linux")(
+    "プロセスを確かめられる daemon なら、つながないが、stop で止められる",
+    async () => {
+      const { child, info: served } = await fakeDaemon(1);
+      const { pidNs, bootId } = ownIdentity();
+      const startTime = parseStartTime(readFileSync(`/proc/${child.pid}/stat`, "utf8"));
+      await putFile({ ...served, host: "192.168.0.1", pidNs, bootId, startTime });
+      const shown = await daemonCli(["status"], { interfaces });
+      expect(shown.stdout).toContain("daemon は動いています");
+      expect(shown.stdout).toContain(UNSURE);
+      expect(shown.stdout).not.toMatch(DENIED);
+      expect((await daemonCli(["stop"], { interfaces })).code).toBe(0);
+      expect(gets).toEqual([]);
+    },
+  );
 });
 
 describe.skipIf(process.platform !== "linux")("接続できないが、プロセスは確かめられる daemon", () => {

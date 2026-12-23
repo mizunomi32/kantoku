@@ -89,7 +89,7 @@ export interface DaemonStartOptions {
 export type DaemonStatus =
   | {
       running: false;
-      /** daemon.json がこのマシンではないホストを指しているときの、その host:port。確かめていないので、動いているかは分からない */
+      /** daemon.json がこのマシンのものと確かめられないホストを指しているときの、その host:port。確かめていないので、動いているかは分からない */
       otherHost?: string;
     }
   | {
@@ -170,8 +170,9 @@ interface Target {
    * - "boot": daemon を起動したところの起動 ID が、ここと違う。別のマシンのものかもしれない
    * - "net": daemon は別のネットワークの名前空間で待ち受けている
    * - "address": 待ち受けているアドレスが、いまはこのマシンにない
+   * - "unlisted": このマシンのアドレスを調べられず、待ち受けているアドレスがこのマシンのものかを確かめられない
    */
-  noConnect?: "boot" | "net" | "address";
+  noConnect?: "boot" | "net" | "address" | "unlisted";
 }
 
 /** つなぐ先のホスト */
@@ -399,6 +400,8 @@ type HostCheck =
   | { kind: "local"; connect: Connect }
   /** このマシンのものではないアドレスを指している */
   | { kind: "other" }
+  /** このマシンのアドレスの一覧を調べられないので、どちらとも言えない。"other" と同じに扱い、伝え方だけを変える */
+  | { kind: "unlisted" }
   /** ゾーン付きのアドレス。URL にできないので対応しない */
   | { kind: "zone" }
   /** IP アドレスではない (名前)。対応しない */
@@ -432,7 +435,8 @@ function checkHost(host: string, io: DaemonIo): HostCheck {
     };
   }
   const local = address === "::1" || /^127\.\d+\.\d+\.\d+$/.test(address) || interfaces?.has(address);
-  return local ? { kind: "local", connect: { host: address } } : { kind: "other" };
+  if (local) return { kind: "local", connect: { host: address } };
+  return { kind: interfaces ? "other" : "unlisted" };
 }
 
 /**
@@ -444,7 +448,11 @@ function approach(io: DaemonIo, info: DaemonInfo): { host: HostCheck; see: Sight
   const see = sight(io, info);
   const target: Target =
     host.kind !== "local"
-      ? { info, url: urlOf(info.host, info.port), noConnect: "address" }
+      ? {
+          info,
+          url: urlOf(info.host, info.port),
+          noConnect: host.kind === "unlisted" ? "unlisted" : "address",
+        }
       : {
           ...targetOf(info, host.connect),
           ...(see.connect ? {} : { noConnect: see.otherBoot ? "boot" : "net" }),
@@ -472,7 +480,7 @@ export function readableUrl(
   if (host.kind !== "local" || !onLoopback(target)) return { refused: "address" };
   if (target.noConnect) {
     const gone = see.process === "gone" || (see.here && see.process === "other");
-    return { refused: gone ? "gone" : target.noConnect };
+    return { refused: gone ? "gone" : see.otherBoot ? "boot" : "net" };
   }
   return { url: target.url };
 }
@@ -614,7 +622,7 @@ const signalable = (see: Sight) => see.process === "same" || see.process === "un
  */
 type Unsure = "boot" | "net" | "hidden" | "init" | "init-here" | "unknown";
 
-type RemoteReason = "other" | "zone" | "name";
+type RemoteReason = "other" | "unlisted" | "zone" | "name";
 
 type Located =
   | { kind: "none" }
@@ -692,7 +700,7 @@ async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
   // 起動 ID と pid の名前空間がどちらも記録されていて同じなら、プロセスは確かめられる。接続はしない。
   // "gone" では決めない (ホストの pid の名前空間の番号はどのマシンでも同じなので、ほかのマシンのファイルでも成り立つ)
   const ours = see.here && (see.process === "same" || see.process === "other");
-  if (host.kind !== "local" && !(host.kind === "other" && ours)) {
+  if (host.kind !== "local" && !((host.kind === "other" || host.kind === "unlisted") && ours)) {
     return { kind: "remote", info, reason: host.kind };
   }
   // マシンが起動し直している。確かめるまでもなく、そのプロセスはもうない
@@ -728,6 +736,8 @@ async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
 const REMOTE_REASON: Record<RemoteReason, (info: DaemonInfo) => string> = {
   other: (info) =>
     `.kantoku/daemon.json は、このマシンではないホスト (${shownHostPort(info)}) の daemon を指しています。pid はこのマシンのものではないので`,
+  unlisted: (info) =>
+    `このマシンのネットワークインターフェースのアドレスを調べられず、.kantoku/daemon.json の host (${shownHostPort(info)}) がこのマシンのものかを確かめられないので`,
   name: (info) =>
     `.kantoku/daemon.json の host (${shownHostPort(info)}) は IP アドレスではなく、対応していないので`,
   zone: (info) =>
@@ -742,6 +752,8 @@ const NO_CONNECT: Record<NonNullable<Target["noConnect"]>, (info: DaemonInfo) =>
   boot: () => "マシンの起動 ID がここと違う",
   net: () => "別のネットワークの名前空間で待ち受けている",
   address: (info) => `待ち受けているアドレス (${shownHostPort(info)}) が、いまはこのマシンにない`,
+  unlisted: (info) =>
+    `このマシンのアドレスを調べられず、待ち受けているアドレス (${shownHostPort(info)}) がこのマシンのものかを確かめられない`,
 };
 
 const initSilentNote = (target: Target) =>
@@ -1006,7 +1018,9 @@ function checkRequestedHost(
   say(
     check.kind === "other"
       ? `エラー: --host ${visible(host)} は、このマシンのアドレスではありません（ループバック、0.0.0.0 / ::、このマシンのネットワークインターフェースのアドレスを指定してください）\n`
-      : `エラー: --host ${visible(host)} は使えません。ゾーンのない IP アドレスを指定してください\n`,
+      : check.kind === "unlisted"
+        ? `エラー: このマシンのネットワークインターフェースのアドレスを調べられないので、--host ${visible(host)} がこのマシンのアドレスかを確かめられません。サンドボックスの外で実行するか、ループバックか 0.0.0.0 / :: を指定してください\n`
+        : `エラー: --host ${visible(host)} は使えません。ゾーンのない IP アドレスを指定してください\n`,
   );
   return { code: 1 };
 }
