@@ -70,6 +70,18 @@ describe("daemon の API", () => {
     expect(run).toMatchObject({ run: { id: runId, status: "completed", taskFile: `${repo}/k.yaml` } });
   });
 
+  test("動いている実行を runId で購読でき、run.finished まで届く", async () => {
+    const res = await submit({ config: yaml("sleep 0.3") });
+    const { runId } = (await res.json()) as { runId: string };
+    // 動いている間に購読する (この daemon が動かしていない実行は 409 で断るので、動かしている実行は通ることを確かめる)
+    const sse = await events(`?runId=${runId}`);
+    expect(await sse.nextEvent()).toMatchObject({ event: "ready" });
+    expect(daemon.manager.active()).toContain(runId);
+    const seen = await untilFinished(sse, runId);
+    expect(seen.at(-1)?.data).toMatchObject({ runId, status: "completed" });
+    await sse.cancel();
+  });
+
   test("切断のあと、Last-Event-ID で続きから受け取れる", async () => {
     const first = await events();
     await first.nextEvent();

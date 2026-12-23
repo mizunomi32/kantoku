@@ -190,7 +190,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - 実行の投入: `POST /api/runs`
   - 本文は JSON の `{ config, taskFile?, concurrency? }`。`config` はタスクファイルの YAML、`taskFile` は履歴に残す表示用のパス（省略すると、担当リポジトリの下の `(api)`）、`concurrency` はタスクファイルの値の上書き（1〜32）。知らないキーは断る。本文は 1 MiB まで（超えたら 413）
   - タスクファイルの中の `repo` と `taskFile` の相対パスは、daemon の担当リポジトリを基準に解決する。daemon はファイルを読まない（クライアントが YAML の中身を送る）
-  - 記録を作った時点で 202 と `{ runId }` を返し、実行は裏で進む。応答が失われると、依頼した側は `runId` を知る手段がなく、送り直すと別の実行が登録される（安全に送り直す仕組みは #36）
+  - 記録を作った時点で 202 と `{ runId }` を返し、実行は裏で進む。応答が失われると、依頼した側は、どの実行が自分の投入かを確実には知れない（`GET /api/runs` の一覧には出るが、投入と結び付ける情報がない）。送り直すと別の実行が登録される（安全に送り直す仕組みは #36）
   - 本文の形が正しくなければ `invalid_request`。タスクファイルの検証エラーは `invalid_config` で、`ConfigError` の文言をそのまま返す。ベースのコミットなどを git が解決できないとき（`GitError`）も `invalid_config` で、git のメッセージを返す。担当と違うリポジトリは `repo_mismatch`、停止を始めた daemon は `daemon_stopping`（503）
   - 入力の検証は zod の `safeParse` を自前で呼ぶ（`@hono/zod-validator` は使わない）。エラーの形を API のほかのエラーとそろえ、メッセージを日本語にするため。本文の型は hono の validator と同じ形で付けているので、`hc` からは型付きで呼べる
 - 実行の取り消し: `POST /api/runs/:runId/cancel`

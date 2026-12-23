@@ -207,7 +207,8 @@ export function createApp(deps: ApiDeps) {
         if (!isSafeId(runId)) {
           return c.json(apiError("invalid_request", "実行 ID の形式が正しくありません"), 400);
         }
-        // 動かしているかを先に見る。逆の順だと、その間に終わった実行を「動かしていない実行中の実行」と見誤る
+        // 動かしているかを先に見る。いまはどちらも同期の呼び出しなので順は結果を変えないが、記録の読み出しが
+        // 非同期になったときに、その間に終わった実行を「動かしていない実行中の実行」と見誤らないように
         const managed = deps.runs.manages(runId);
         const run = deps.store.getRun(runId);
         if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);

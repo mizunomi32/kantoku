@@ -242,7 +242,7 @@ describe("GET /api/events", () => {
     expect(hub.subscriberCount).toBe(0);
   });
 
-  test("終わっている実行は、動かしていなくても購読できる (終わった直後の接続や、再開のため)", async () => {
+  test("終わっている実行は、動かしていなくても購読できる", async () => {
     addRun("run-1", "completed");
     const { res, sse } = await open("?runId=run-1");
     expect(res.status).toBe(200);
