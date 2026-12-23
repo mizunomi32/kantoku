@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { AgentKind, TaskSpec } from "./config.ts";
+import { type AgentKind, DEFAULT_PERMISSION_MODE, DEFAULT_SANDBOX, type TaskSpec } from "./config.ts";
 import type { ProcessResult, SpawnSpec } from "./process.ts";
 
 /** エージェントを 1 回起動するときの情報 */
@@ -60,7 +60,7 @@ export const claudeAdapter: AgentAdapter = {
       // -p と stream-json を一緒に使うときは --verbose が必要
       "--verbose",
       "--permission-mode",
-      o.permissionMode ?? "acceptEdits",
+      o.permissionMode ?? DEFAULT_PERMISSION_MODE,
     ];
     if (o.model) args.push("--model", o.model);
     if (o.allowedTools?.length) args.push("--allowed-tools", ...o.allowedTools);
@@ -100,7 +100,7 @@ export const codexAdapter: AgentAdapter = {
       "exec",
       "--json",
       "--sandbox",
-      o.sandbox ?? "workspace-write",
+      o.sandbox ?? DEFAULT_SANDBOX,
       "--cd",
       worktree,
       ...(taskDir === undefined ? [] : ["--output-last-message", lastMessageFile(taskDir, attempt)]),

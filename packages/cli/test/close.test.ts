@@ -272,9 +272,9 @@ class Crashing extends Store {
 }
 const repo = ${JSON.stringify(repo)};
 const store = new Crashing(repo + "/.kantoku/kantoku.db");
-const task = { id: "a", prompt: "p", agent: "command", retries: 0, dependsOn: [], verify: [],
-  agents: { command: { run: "true" } } };
-await runTasks({ version: 1, repo, base: "HEAD", concurrency: 1, tasks: [task] },
+const task = { id: "a", prompt: "p", agent: "command", retries: 0, timeoutMinutes: 1,
+  agentOptions: { claude: {}, codex: {}, command: { run: "true" } } };
+await runTasks({ repo, base: "HEAD", concurrency: 1, tasks: [task] },
   { taskFile: "k.yaml", runId: ${JSON.stringify(RUN)}, store });
 `,
     );

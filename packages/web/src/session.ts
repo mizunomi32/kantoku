@@ -12,6 +12,10 @@ export interface SessionState {
   readonly token?: string;
   /** 使っていたトークンが、daemon に断られた (401) */
   readonly rejected: boolean;
+  /** 入力欄から受け取ったトークンを使っている。入力欄が消えるので、フォーカスを画面に移すために使う */
+  readonly typed: boolean;
+  /** リンクで受け取った別のトークンを、使えるか確かめている */
+  readonly checking: boolean;
   /** トークンが変わるたびに増える番号。取ったデータを、前のトークンのものと混ぜないために使う */
   readonly version: number;
 }
@@ -37,7 +41,7 @@ class Session {
 
   constructor() {
     const token = parseToken(storage((s) => s.getItem(STORAGE_KEY)) ?? "");
-    this.#state = { rejected: false, version: 0, ...(token ? { token } : {}) };
+    this.#state = { rejected: false, typed: false, checking: false, version: 0, ...(token ? { token } : {}) };
   }
 
   get state(): SessionState {
@@ -52,12 +56,12 @@ class Session {
   };
 
   /** トークンを使い始める */
-  accept(token: string): void {
+  accept(token: string, typed = false): void {
     storage((s) => {
       s.setItem(STORAGE_KEY, token);
       return undefined;
     });
-    this.#set({ token, rejected: false, version: this.#state.version + 1 });
+    this.#set({ token, rejected: false, typed, checking: false, version: this.#state.version + 1 });
   }
 
   /** daemon に断られたトークンを捨てる。そのあとで別のトークンに替わっていれば (遅れて届いた 401)、何もしない */
@@ -67,7 +71,12 @@ class Session {
       s.removeItem(STORAGE_KEY);
       return undefined;
     });
-    this.#set({ rejected: true, version: this.#state.version + 1 });
+    const { checking, version } = this.#state;
+    this.#set({ rejected: true, typed: false, checking, version: version + 1 });
+  }
+
+  setChecking(checking: boolean): void {
+    if (this.#state.checking !== checking) this.#set({ ...this.#state, checking });
   }
 
   #set(state: SessionState): void {
@@ -77,39 +86,3 @@ class Session {
 }
 
 export const session = new Session();
-
-/**
- * URL の #token=... を受け取り、すぐに URL から消す。履歴の項目は、増やさずに今のものを書き換える。
- * トークンの形でないものも URL からは消すが、使わない
- */
-export function takeTokenFromUrl(): void {
-  const parts = window.location.hash.slice(1).split("&");
-  const found = parts.find((p) => p.startsWith("token="));
-  if (found === undefined) return;
-  const rest = parts.filter((p) => !p.startsWith("token=")).join("&");
-  const { pathname, search } = window.location;
-  window.history.replaceState(window.history.state, "", `${pathname}${search}${rest ? `#${rest}` : ""}`);
-  let raw = found.slice("token=".length);
-  try {
-    raw = decodeURIComponent(raw);
-  } catch {
-    // % の使い方が正しくない。下の確認で断られる
-  }
-  const token = parseToken(raw);
-  if (token) session.accept(token);
-}
-
-/**
- * 開くときと、開いたままの画面で URL だけが変わったときに、トークンを受け取る。
- * 開いているタブに `kantoku web` の URL を貼り付けても、# より後ろしか違わなければ、画面は読み直されない。
- * ルーターが URL を読む前に消せるよう、ルーターを作るより先に呼ぶ
- */
-export function watchTokenInUrl(): () => void {
-  takeTokenFromUrl();
-  window.addEventListener("popstate", takeTokenFromUrl, true);
-  window.addEventListener("hashchange", takeTokenFromUrl, true);
-  return () => {
-    window.removeEventListener("popstate", takeTokenFromUrl, true);
-    window.removeEventListener("hashchange", takeTokenFromUrl, true);
-  };
-}

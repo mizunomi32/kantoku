@@ -84,6 +84,12 @@ button:hover {
   border-color: var(--accent);
 }
 
+button[aria-disabled="true"] {
+  border-color: var(--line);
+  color: var(--muted);
+  cursor: default;
+}
+
 button.primary {
   border-color: var(--accent);
   background: var(--accent);
@@ -224,6 +230,15 @@ button.primary {
   font-weight: 650;
 }
 
+/* API から来た文字列。途切れない長い文字列でも、画面を広げない */
+.api-text {
+  overflow-wrap: anywhere;
+}
+
+.api-text-multiline {
+  white-space: pre-wrap;
+}
+
 /* 項目名と値の並び */
 .facts {
   display: grid;
@@ -238,6 +253,7 @@ button.primary {
 
 .facts dd {
   min-width: 0;
+  overflow-wrap: anywhere;
   margin: 0;
 }
 

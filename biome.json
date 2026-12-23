@@ -32,6 +32,25 @@
         "rules": {
           "correctness": {
             "noNodejsModules": "error"
+          },
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "process": "ブラウザにはありません",
+                  "Buffer": "ブラウザにはありません",
+                  "global": "ブラウザにはありません。globalThis を使ってください",
+                  "require": "ブラウザにはありません",
+                  "module": "ブラウザにはありません",
+                  "exports": "ブラウザにはありません",
+                  "__dirname": "ブラウザにはありません",
+                  "__filename": "ブラウザにはありません",
+                  "setImmediate": "ブラウザにはありません",
+                  "clearImmediate": "ブラウザにはありません"
+                }
+              }
+            }
           }
         }
       }

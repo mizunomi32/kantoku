@@ -322,6 +322,183 @@ async function writeInfo(extra: Record<string, unknown>) {
   await writeFile(daemonFilePath(repo), JSON.stringify(info));
 }
 
+describe("rerun", () => {
+  /** a は成功し、b は成功しない実行を、daemon を使わずに終えておく */
+  async function firstRun(commands: Record<string, string> = { a: "echo a > a.txt", b: "exit 3" }) {
+    await tasks(commands);
+    await cli(repo, "run", "kantoku.yaml", "--local");
+    // 再実行はタスクファイルを読まない
+    await writeFile(path.join(repo, "kantoku.yaml"), "壊れたファイル");
+    return listed()[0]?.id as string;
+  }
+  function listed() {
+    const store = openStore(repo);
+    return store.listRuns().map((r) => store.getRun(r.id));
+  }
+  const rerun = (net: ReturnType<typeof spy>, ...args: string[]) =>
+    cliWith({ fetch: net.fetch, timing: TIMING }, repo, "rerun", ...args);
+
+  test("daemon に任せて最後まで追う。--failed は、成功しなかったタスクだけを動かす", async () => {
+    const first = await firstRun();
+    const daemon = await start();
+    const net = spy();
+    const res = await rerun(net, first, "--failed");
+    const again = started(res.stderr);
+    expect(res.code).toBe(2);
+    expect(net.posts().map((p) => p.path)).toEqual([`/api/runs/${first}/rerun`]);
+    expect(res.stdout).toContain(`実行 ${first} の再実行`);
+    const run = daemon.store.getRun(again);
+    expect(run).toMatchObject({ rerunOf: first });
+    expect(run?.tasks.map((t) => t.id)).toEqual(["b"]);
+  });
+
+  test.each([
+    [["--local"], true],
+    [[], false],
+  ] as [string[], boolean][])("daemon を使わずに、CLI の中で動かす (%j)", async (args, withDaemon) => {
+    const first = await firstRun();
+    if (withDaemon) await start();
+    const net = spy();
+    const res = await rerun(net, ...args);
+    expect(res.code).toBe(2);
+    expect(net.posts()).toEqual([]);
+    const runs = listed();
+    expect(runs).toHaveLength(2);
+    // ID を省くと最新の実行
+    expect(runs.find((r) => r?.id !== first)).toMatchObject({
+      rerunOf: first,
+      tasks: [
+        { id: "a", status: "passed" },
+        { id: "b", status: "error" },
+      ],
+    });
+  });
+
+  test("登録のあとで応答が失われても、同じキーで送り直し、動かすのは 1 つだけ", async () => {
+    const first = await firstRun();
+    const daemon = await start();
+    let dropped = 0;
+    const net = spy(async (s, pass) => {
+      if (s.method === "POST" && dropped++ === 0) {
+        expect((await pass()).status).toBe(202);
+        throw lost();
+      }
+      return pass();
+    });
+    const res = await rerun(net, "--detach");
+    expect(res.code).toBe(0);
+    // 送り直すときに、できたばかりの実行を「最新」として選び直さない
+    expect(net.posts().map((p) => p.path)).toEqual(Array(2).fill(`/api/runs/${first}/rerun`));
+    expect(new Set(net.posts().map((p) => p.key)).size).toBe(1);
+    const runs = daemon.store.listRuns();
+    expect(runs).toHaveLength(2);
+    expect(runs.map((r) => r.id)).toContain(res.stdout.trim());
+  });
+
+  test("投入のあとで daemon が落ちて結果が分からなければ、CLI の中では動かさない", async () => {
+    await firstRun();
+    const daemon = await start();
+    const net = spy(async (s, pass) => {
+      if (s.method !== "POST") return pass();
+      await daemon.stop();
+      throw lost();
+    });
+    const res = await rerun(net);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("CLI の中では実行しませんでした");
+    expect(listed()).toHaveLength(1);
+  });
+
+  test("再実行に対応していない前の版の daemon なら、起動し直すよう伝えて何も動かさない", async () => {
+    await firstRun();
+    await start();
+    const net = spy(async (s, pass) =>
+      s.method === "POST" ? apiErrorResponse(404, "not_found", "POST はありません") : pass(),
+    );
+    const res = await rerun(net);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("再実行に対応していない前の版");
+    expect(res.stderr).toContain("kantoku daemon stop");
+    expect(net.posts()).toHaveLength(1);
+    expect(listed()).toHaveLength(1);
+  });
+
+  test("送り直した先が前の版の daemon なら、前に送った分が届いたかもしれないので、--local を勧めない", async () => {
+    await firstRun();
+    await start();
+    let sent = 0;
+    const net = spy(async (s, pass) => {
+      if (s.method !== "POST") return pass();
+      if (sent++ === 0) throw lost();
+      return apiErrorResponse(404, "not_found", "POST はありません");
+    });
+    const res = await rerun(net);
+    expect(res.code).toBe(1);
+    expect(net.posts()).toHaveLength(2);
+    expect(res.stderr).toContain("再実行に対応していない前の版");
+    expect(res.stderr).toContain("CLI の中では実行しませんでした");
+    expect(res.stderr).not.toContain("--local");
+    expect(listed()).toHaveLength(1);
+  });
+
+  test("実行中なら、いままでのタスクがすべて成功していても、--failed は実行中として断る", async () => {
+    const first = await firstRun({ a: "echo a > a.txt" });
+    openStore(repo).db.exec("UPDATE runs SET status = 'running'");
+    const res = await cli(repo, "rerun", first, "--failed");
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("実行中として記録されている");
+    expect(res.stderr).not.toContain("成功しなかったタスクはありません");
+    expect(listed()).toHaveLength(1);
+  });
+
+  test("成功しなかったタスクがなければ、--failed は何も動かさず、そう伝えて 0 で終わる", async () => {
+    const first = await firstRun({ a: "echo a > a.txt", b: "true" });
+    const res = await cli(repo, "rerun", "--failed");
+    expect(res).toMatchObject({ code: 0, stdout: "" });
+    expect(res.stderr).toContain(`実行 ${first} に、成功しなかったタスクはありません`);
+    expect(listed()).toHaveLength(1);
+  });
+
+  test("--dry-run は計画だけを表示する", async () => {
+    await firstRun();
+    const res = await cli(repo, "rerun", "--failed", "--dry-run");
+    expect(res.code).toBe(0);
+    expect(res.stdout).toMatch(/ベース: HEAD @ [0-9a-f]{8}\n/);
+    expect(res.stdout).toMatch(/^b +command/m);
+    expect(res.stdout).not.toMatch(/^a +command/m);
+    expect(listed()).toHaveLength(1);
+  });
+
+  test.each([
+    [["rerun", ""], "実行 ID を指定してください"],
+    [["rerun", "--run", "x"], "--run は rerun では使えません"],
+    [["rerun", "-j", "2"], "--concurrency は rerun では使えません"],
+    [["rerun", "--detach", "--local"], "一緒に使えません"],
+    [["run", "kantoku.yaml", "--failed"], "--failed は rerun だけで使えます"],
+    [["rerun", "nope"], "実行 nope は見つかりません"],
+  ])("%j は、何も動かさずに断る", async (args, message) => {
+    await firstRun();
+    const res = await cli(repo, ...args);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain(message);
+    expect(listed()).toHaveLength(1);
+  });
+
+  test("ベースがなくなっていれば、理由を伝えて何も動かさない (daemon があってもなくても)", async () => {
+    await tasks({ a: "echo a > a.txt" }, "base: gone\n");
+    await git(repo, ["branch", "gone"]);
+    await cli(repo, "run", "kantoku.yaml", "--local");
+    await git(repo, ["branch", "-D", "gone"]);
+    const alone = await cli(repo, "rerun");
+    await start();
+    for (const res of [alone, await cli(repo, "rerun")]) {
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain('ベース "gone"');
+    }
+    expect(listed()).toHaveLength(1);
+  });
+});
+
 describe("run の対象のリポジトリとパス", () => {
   test("別のディレクトリにあるタスクファイルの repo は、そのファイルから解決し、そのリポジトリの daemon に任せる", async () => {
     const daemon = await start();
