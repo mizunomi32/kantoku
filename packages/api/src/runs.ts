@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { OrchestratorEvent, RunConfig, Submission } from "@kantoku/core";
+import { MAX_CONCURRENCY, type OrchestratorEvent, type RunConfig, type Submission } from "@kantoku/core";
 import { z } from "zod";
 
 /** 実行の投入と取り消し。daemon は RunManager をそのまま渡す */
@@ -63,7 +63,7 @@ export const SubmitBody = z.strictObject({
     .refine((p) => path.isAbsolute(p), "baseDir は絶対パスにしてください")
     .optional(),
   /** タスクファイルの concurrency を上書きする */
-  concurrency: z.int().min(1).max(32).optional(),
+  concurrency: z.int().min(1).max(MAX_CONCURRENCY).optional(),
 });
 export type SubmitBody = z.infer<typeof SubmitBody>;
 

@@ -7,6 +7,7 @@ import {
   GitError,
   git,
   hasUncommittedChanges,
+  MAX_CONCURRENCY,
   parseConfig,
   processesUsingDirs,
   type RunRecord,
@@ -41,7 +42,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   kantoku daemon status            daemon が動いているか、接続先、実行中の実行を表示する
 
 オプション:
-  -j, --concurrency <n>   run: 同時に動かすエージェントの数（タスクファイルの値を上書き）
+  -j, --concurrency <n>   run: 同時に動かすエージェントの数（1〜${MAX_CONCURRENCY}。タスクファイルの値を上書き）
   --dry-run               run: 実行せずに計画だけ表示する
   -d, --detach            run: daemon に任せたら、実行 ID を表示してすぐ終わる（daemon が動いていなければエラー）
   --local                 run: daemon が動いていても、この CLI の中で実行する
@@ -118,6 +119,16 @@ function positiveInt(value: string | undefined, name: string): number | undefine
   if (value === undefined) return undefined;
   const n = Number(value);
   if (!Number.isInteger(n) || n < 1) throw new UsageError(`${name} は 1 以上の整数で指定してください`);
+  return n;
+}
+
+/** タスクファイルの concurrency と同じ範囲だけを受け付ける (daemon に任せても、CLI の中で実行しても同じ) */
+function concurrencyNumber(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_CONCURRENCY) {
+    throw new UsageError(`--concurrency (-j) は 1〜${MAX_CONCURRENCY} の整数で指定してください`);
+  }
   return n;
 }
 
@@ -218,7 +229,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
 
     case "run": {
       if (!arg) throw new UsageError("タスクファイルを指定してください: kantoku run <file>");
-      const concurrency = positiveInt(values.concurrency, "--concurrency");
+      const concurrency = concurrencyNumber(values.concurrency);
       if (values.detach && values.local) throw new UsageError("--detach と --local は一緒に使えません");
       const file = resolve(arg);
       // daemon に送る中身と、ここで検証する中身が食い違わないよう、1 度だけ読む

@@ -58,6 +58,7 @@ interface Sent {
   path: string;
   authorization: string | null;
   key: string | null;
+  lastEventId: string | null;
 }
 
 /** 本物の daemon への要求を控えながら通す。hook が応答を返すか例外を投げれば、それを結果にする */
@@ -70,6 +71,7 @@ function spy(hook?: (sent: Sent, pass: () => Promise<Response>) => Promise<Respo
       path: new URL(String(input)).pathname,
       authorization: headers.get("Authorization"),
       key: headers.get("Idempotency-Key"),
+      lastEventId: headers.get("Last-Event-ID"),
     };
     sent.push(one);
     const pass = () => directFetch(input, init);
@@ -77,6 +79,45 @@ function spy(hook?: (sent: Sent, pass: () => Promise<Response>) => Promise<Respo
   }) as typeof fetch;
   return { fetch: fetchImpl, sent, posts: () => sent.filter((s) => s.method === "POST") };
 }
+
+/** 進み具合の行 (時刻を除く)。投入したことを伝える最初の行は含めない */
+const progressLines = (stderr: string) =>
+  stderr
+    .split("\n")
+    .slice(1, -1)
+    .map((l) => l.replace(/^\d\d:\d\d:\d\d /, ""));
+
+/** SSE の応答を、cut を呼んだときに途中で切れるようにする */
+function cuttable(res: Response) {
+  if (!res.body) throw new Error("本文がありません");
+  const reader = res.body.getReader();
+  let open = true;
+  let cut = () => {};
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      cut = () => {
+        open = false;
+        c.error(lost());
+        void reader.cancel().catch(() => {});
+      };
+      const pump = async () => {
+        while (open) {
+          const { done, value } = await reader.read();
+          if (!open) return;
+          if (done) return c.close();
+          c.enqueue(value);
+        }
+      };
+      pump().catch(() => {
+        if (open) cut();
+      });
+    },
+  });
+  return { res: new Response(body, { status: 200 }), cut: () => cut() };
+}
+
+/** file ができるまで待つシェルのコマンド */
+const waitForFile = (file: string) => `while [ ! -f '${file}' ]; do sleep 0.05; done`;
 
 const lost = () => new Error("socket hang up");
 const started = (text: string) => /実行 (\S+) を投入しました/.exec(text)?.[1] ?? "";
@@ -90,10 +131,7 @@ describe("run（daemon に任せる）", () => {
     const runId = started(res.stderr);
     expect(res.code).toBe(0);
     // 最初のイベントから、1 行ずつ、重なりなく出る
-    const lines = res.stderr
-      .split("\n")
-      .slice(1, -1)
-      .map((l) => l.replace(/^\d\d:\d\d:\d\d /, ""));
+    const lines = progressLines(res.stderr);
     expect(lines).toEqual([
       `実行 ${runId}: 2 件のタスクを最大 1 並列で実行します`,
       "[a] 試行 1 を開始（command）",
@@ -112,7 +150,13 @@ describe("run（daemon に任せる）", () => {
     // すべてを許すトークンは、投入の要求にだけ付ける。どちらも表示しない
     const { token, readToken } = daemon.info;
     expect(net.posts()).toEqual([
-      { method: "POST", path: "/api/runs", authorization: `Bearer ${token}`, key: expect.any(String) },
+      {
+        method: "POST",
+        path: "/api/runs",
+        authorization: `Bearer ${token}`,
+        key: expect.any(String),
+        lastEventId: null,
+      },
     ]);
     for (const s of net.sent.filter((x) => x.method !== "POST")) {
       expect(s.authorization).toBe(`Bearer ${readToken}`);
@@ -165,6 +209,45 @@ describe("run（daemon に任せる）", () => {
     expect(res.code).toBe(0);
     expect(res.stderr).not.toContain("投入");
     expect(openStoreRuns()).toHaveLength(1);
+  });
+
+  test.each([
+    ["daemon", []],
+    ["CLI", ["--local"]],
+    ["計画だけ", ["--dry-run"]],
+  ])("-j は、どこで実行しても 1〜32 だけを受け付け、使い方の誤りとして伝える (%s)", async (_name, extra) => {
+    const daemon = await start();
+    await tasks({ a: "echo a > a.txt" });
+    for (const n of ["0", "33"]) {
+      const res = await cli(repo, "run", "kantoku.yaml", "-j", n, ...extra);
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain("--concurrency (-j) は 1〜32 の整数で指定してください");
+    }
+    expect(daemon.store.listRuns()).toEqual([]);
+    expect((await cli(repo, "run", "kantoku.yaml", "-j", "32", ...extra)).code).toBe(0);
+  });
+
+  test("大きすぎるタスクファイルは、送らずに --local を案内する。daemon がなければ、これまでどおり実行する", async () => {
+    const daemon = await start();
+    await tasks({ a: "echo a > a.txt" }, `# ${"x".repeat(1024 * 1024)}\n`);
+    const net = spy();
+    const res = await cliWith({ fetch: net.fetch, timing: TIMING }, repo, "run", "kantoku.yaml");
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("大きすぎる");
+    expect(res.stderr).toContain("--local");
+    expect(net.posts()).toEqual([]);
+    await daemon.stop();
+    expect((await cli(repo, "run", "kantoku.yaml")).code).toBe(0);
+  });
+
+  test("daemon が断った理由の制御文字は、見える形にして出す", async () => {
+    await start();
+    await tasks({ a: "echo a" }, 'base: "no\\e[2Jsuch"\n');
+    const res = await cli(repo, "run", "kantoku.yaml");
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("daemon が投入を受け付けませんでした");
+    expect(res.stderr).toContain("no\\x1b[2Jsuch");
+    expect(hasControl(res.stderr)).toBe(false);
   });
 
   test("--detach と --local は一緒に使えない", async () => {
@@ -322,6 +405,60 @@ describe("run の投入の結果が分からないとき", () => {
     expect(runs).toMatchObject([{ id: started(res.stderr), status: "interrupted" }]);
   });
 
+  /** 登録されたあと、応答を返さずに daemon を止める。after はそのあとに行う */
+  const dieAfterSubmit = (daemon: Daemon, after: () => unknown) => {
+    let first = true;
+    return spy(async (s, pass) => {
+      if (s.method !== "POST" || !first) return pass();
+      first = false;
+      await pass();
+      await daemon.stop();
+      await after();
+      throw lost();
+    });
+  };
+
+  test.each<[string, () => unknown, string]>([
+    ["中断されている", () => {}, "すでに中断されています"],
+    [
+      "動かしていたプロセスがもういない",
+      () => {
+        const store = openStore(repo);
+        store.db.prepare("UPDATE runs SET status = 'running', ended_at = NULL, pid = ?").run(deadPid());
+      },
+      "はもう動いていません",
+    ],
+    ["再起動した daemon が前の実行 ID を返した", () => start(), "すでに中断されています"],
+  ])("--detach で投入した実行が、もう動かないなら、成功にしない (%s)", async (_name, after, message) => {
+    const daemon = await start();
+    await tasks({ a: "exec sleep 30" });
+    const net = dieAfterSubmit(daemon, after);
+    const res = await cliWith({ fetch: net.fetch, timing: TIMING }, repo, "run", "kantoku.yaml", "--detach");
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe(`${openStoreRuns()[0]?.id}\n`);
+    expect(res.stderr).toContain(message);
+    expect(res.stderr).not.toContain("daemon に投入しました");
+  });
+
+  test.each([
+    ["動いている", "exec sleep 30", "running"],
+    ["終わっている", "echo a > a.txt", "completed"],
+  ])("--detach で送り直して受け取った実行が%sなら、成功にする", async (_name, command, status) => {
+    const daemon = await start();
+    await tasks({ a: command });
+    let first = true;
+    const net = spy(async (s, pass) => {
+      const res = await pass();
+      if (s.method !== "POST" || !first) return res;
+      first = false;
+      await vi.waitFor(() => expect(daemon.store.listRuns()[0]?.status).toBe(status), { timeout: 10_000 });
+      throw lost();
+    });
+    const res = await cliWith({ fetch: net.fetch, timing: TIMING }, repo, "run", "kantoku.yaml", "--detach");
+    expect(res).toMatchObject({ code: 0, stdout: `${daemon.store.listRuns()[0]?.id}\n` });
+    expect(net.posts()).toHaveLength(2);
+  });
+
   test("探してから送るまでに daemon がいなくなり、何も届いていなければ、CLI の中で実行する", async () => {
     const daemon = await start();
     await tasks({ a: "echo a > a.txt" });
@@ -470,40 +607,138 @@ async function submitTo(daemon: Daemon, run: string) {
 }
 
 describe("追いかけている途中の接続", () => {
-  test("接続が切れても、続きのイベントから受け取り、行を落とさず、重ねない", async () => {
+  test("接続が切れている間の再試行も、続きのイベントから受け取り、行を落とさず、重ねない", async () => {
+    const daemon = await start();
+    const dir = await tempDir("gate");
+    const [first, second] = [path.join(dir, "1"), path.join(dir, "2")];
+    const run = `if [ -f n.txt ]; then ${waitForFile(second)}; else ${waitForFile(first)}; fi; echo x >> n.txt`;
+    await writeFile(
+      path.join(repo, "kantoku.yaml"),
+      `agents:\n  command:\n    run: ${JSON.stringify(run)}\ntasks:\n  - id: a\n    prompt: やって\n    agent: command\n    retries: 1\n    verify: test "$(wc -l < n.txt)" -ge 2\n`,
+    );
+    let connections = 0;
+    let cut = () => {};
+    const net = spy(async (s, pass) => {
+      if (s.path !== "/api/events") return pass();
+      // 1 本目は投入の前に位置を取るもの。2 本目を切り、繋ぎ直す前に 2 回目の試行まで進める
+      connections++;
+      if (connections === 3) {
+        await writeFile(first, "");
+        await vi.waitFor(
+          () =>
+            expect(daemon.store.getRun(daemon.store.latestRunId() ?? "")?.tasks[0]?.attempts).toHaveLength(2),
+          { timeout: 10_000 },
+        );
+      }
+      const stream = cuttable(await pass());
+      cut = stream.cut;
+      return stream.res;
+    });
+    const proc = startCli(repo, ["run", "kantoku.yaml"], {
+      fetch: net.fetch,
+      timing: { ...TIMING, requestTimeoutMs: 15_000 },
+    });
+    await vi.waitFor(() => expect(proc.stderr).toContain("試行 1 を開始"), { timeout: 10_000 });
+    cut();
+    try {
+      await vi.waitFor(() => expect(proc.stderr).toContain("試行 2 を開始"), { timeout: 10_000 });
+    } finally {
+      await writeFile(second, "");
+    }
+    const res = await proc.done;
+    expect(res.code).toBe(0);
+    expect(progressLines(res.stderr)).toEqual([
+      `実行 ${started(res.stderr)}: 1 件のタスクを最大 3 並列で実行します`,
+      "[a] 試行 1 を開始（command）",
+      "[a] 検証中",
+      "[a] 検証コマンドが終了コード 1 で失敗しました。再試行します",
+      "[a] 試行 2 を開始（command）",
+      "[a] 検証中",
+      "[a] 成功（1 files +2 -0）",
+    ]);
+    const ids = net.sent.filter((s) => s.path === "/api/events").map((s) => s.lastEventId);
+    expect(ids).toEqual([null, `${daemon.hub.epoch}-0`, `${daemon.hub.epoch}-2`]);
+  });
+
+  test("イベントの来ない間に何度切れても、そのたびに繋がれば、daemon のイベントで追い続ける", async () => {
     await start();
-    await tasks({ a: "sleep 0.6; echo a > a.txt" });
-    let cut = 0;
-    // 1 本目の追跡の接続だけ、途中で切る
-    const net = spy((s, pass) => {
-      if (s.path !== "/api/events") return undefined;
-      return pass().then((res) => {
-        if (++cut !== 2 || !res.body) return res;
-        const reader = res.body.getReader();
-        const timer = AbortSignal.timeout(250);
-        const body = new ReadableStream<Uint8Array>({
-          start(c) {
-            timer.addEventListener("abort", () => {
-              c.error(lost());
-              void reader.cancel().catch(() => {});
-            });
-            const pump = (): Promise<void> =>
-              reader.read().then(({ done, value }) => {
-                if (done || timer.aborted) return;
-                c.enqueue(value);
-                return pump();
-              });
-            pump().catch(() => {});
-          },
-        });
-        return new Response(body, { status: 200 });
-      });
+    const gate = path.join(await tempDir("gate"), "go");
+    await tasks({ a: `${waitForFile(gate)}; echo a > a.txt` });
+    const cuts: (() => void)[] = [];
+    const net = spy(async (s, pass) => {
+      if (s.path !== "/api/events") return pass();
+      const stream = cuttable(await pass());
+      cuts.push(stream.cut);
+      return stream.res;
+    });
+    const proc = startCli(repo, ["run", "kantoku.yaml"], { fetch: net.fetch, timing: TIMING });
+    try {
+      await vi.waitFor(() => expect(proc.stderr).toContain("試行 1 を開始"), { timeout: 10_000 });
+      for (let n = 2; n <= 5; n++) {
+        await vi.waitFor(() => expect(cuts).toHaveLength(n), { timeout: 5000 });
+        // 繋ぎ直して、相手が応答することを確かめ終えるまで待つ
+        if (n > 2) {
+          await vi.waitFor(
+            () => expect(net.sent.filter((s) => /^\/api\/runs\/./.test(s.path))).toHaveLength(n - 2),
+            { timeout: 5000 },
+          );
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        cuts.at(-1)?.();
+      }
+      await vi.waitFor(() => expect(cuts).toHaveLength(6), { timeout: 5000 });
+    } finally {
+      await writeFile(gate, "");
+    }
+    const res = await proc.done;
+    expect(res.code).toBe(0);
+    expect(res.stderr).not.toContain("記録を読み直して");
+    expect(progressLines(res.stderr).slice(1)).toEqual([
+      "[a] 試行 1 を開始（command）",
+      "[a] 成功（1 files +1 -0）",
+    ]);
+  });
+
+  test("繋がってはすぐ切れる相手では、実行が終わったあと、記録を読んで終わる", async () => {
+    await start();
+    await tasks({ a: "echo a > a.txt" });
+    let connections = 0;
+    const net = spy(async (s, pass) => {
+      if (s.path !== "/api/events") return pass();
+      if (++connections === 1) return pass();
+      await (await pass()).body?.cancel();
+      return new Response(null, { status: 200 });
     });
     const res = await cliWith({ fetch: net.fetch, timing: TIMING }, repo, "run", "kantoku.yaml");
     expect(res.code).toBe(0);
-    expect(cut).toBeGreaterThanOrEqual(3);
-    expect(res.stderr.match(/\[a\] 試行 1 を開始/g)).toHaveLength(1);
-    expect(res.stderr.match(/\[a\] 成功/g)).toHaveLength(1);
+    expect(progressLines(res.stderr).at(-1)).toBe("[a] 成功（1 files +1 -0）");
+  });
+
+  test("記録の読み直しに切り替わっても、進み具合を、動いている間から最後の行まで出す", async () => {
+    const daemon = await start();
+    const gate = path.join(await tempDir("gate"), "go");
+    await tasks({ a: "echo a > a.txt", b: `${waitForFile(gate)}; echo b > b.txt` }, "concurrency: 1\n");
+    let connections = 0;
+    const net = spy((s) =>
+      s.path === "/api/events" && ++connections > 1 ? Promise.reject(lost()) : undefined,
+    );
+    const proc = startCli(repo, ["run", "kantoku.yaml"], { fetch: net.fetch, timing: TIMING });
+    try {
+      await vi.waitFor(() => expect(proc.stderr).toContain("[b] 試行 1 を開始"), { timeout: 10_000 });
+      expect(daemon.manager.active()).toHaveLength(1);
+    } finally {
+      await writeFile(gate, "");
+    }
+    const res = await proc.done;
+    expect(res.code).toBe(0);
+    expect(progressLines(res.stderr)).toEqual([
+      "daemon との接続が切れたので、記録を読み直して表示します",
+      `実行 ${started(res.stderr)}: 2 件のタスクを最大 1 並列で実行します`,
+      "[a] 試行 1 を開始（command）",
+      "[a] 成功（1 files +1 -0）",
+      "[b] 試行 1 を開始（command）",
+      "[b] 成功（1 files +1 -0）",
+    ]);
   });
 
   test("run.finished のあとで状態を取れなくても、繋ぎ直して取り直し、終わりを見落とさない", async () => {
@@ -579,6 +814,7 @@ describe("cancel", () => {
         path: `/api/runs/${latest.runId}/cancel`,
         authorization: `Bearer ${daemon.info.token}`,
         key: null,
+        lastEventId: null,
       },
     ]);
     expect(

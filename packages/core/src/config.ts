@@ -5,6 +5,8 @@ import { z } from "zod";
 
 /** 時間上限の最大 (1 週間)。Node.js のタイマーは約 24.8 日までしか待てない */
 export const MAX_TIMEOUT_MINUTES = 7 * 24 * 60;
+/** 1 つの実行で同時に動かすエージェントの数の最大。タスクファイル、API、CLI の --concurrency で同じ */
+export const MAX_CONCURRENCY = 32;
 const TimeoutMinutes = z
   .number()
   .positive()
@@ -67,7 +69,7 @@ const TaskEntry = z.strictObject({
 export const TaskFileSchema = z.strictObject({
   repo: z.string().default("."),
   base: z.string().default("HEAD"),
-  concurrency: z.int().min(1).max(32).default(3),
+  concurrency: z.int().min(1).max(MAX_CONCURRENCY).default(3),
   defaults: z
     .strictObject({
       agent: AgentKind.default("claude"),

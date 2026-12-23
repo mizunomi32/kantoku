@@ -18,7 +18,7 @@ import { formatEvent, formatRun, runExitCode } from "./format.ts";
 import { EXIT_INTERRUPTED, type Io, sleep } from "./io.ts";
 import { sanitize, sanitizeLine } from "./sanitize.ts";
 import type { Painter } from "./screen.ts";
-import { isObject, TASK_STATUSES, track } from "./watch.ts";
+import { abandonedMessage, isObject, runAbandoned, TASK_STATUSES, track } from "./watch.ts";
 
 /** 投入の応答を待つ時間。登録では git を何度か動かすので、ほかの要求より長くする */
 export const DEFAULT_SUBMIT_TIMEOUT_MS = 15_000;
@@ -40,8 +40,18 @@ export interface DaemonRunOptions {
 type Submitted =
   /** daemon は動いておらず、何も送っていない。CLI の中で実行してよい */
   | { kind: "none"; note?: string }
-  /** 登録されている。client がなければ、記録を読んで追う */
-  | { kind: "registered"; runId: string; client?: ControlClient; since?: string; interrupted: boolean }
+  /**
+   * 登録されている。client がなければ、記録を読んで追う。
+   * recovered は、前の投入で登録されていた実行だと、あとから分かったもの (もう動かなくなっていることがある)
+   */
+  | {
+      kind: "registered";
+      runId: string;
+      client?: ControlClient;
+      since?: string;
+      interrupted: boolean;
+      recovered: boolean;
+    }
   /** 登録されていないか、分からない。message を出して終わる */
   | { kind: "failed"; code: number; message: string };
 
@@ -92,7 +102,7 @@ function findRegistered(repo: string, key: string): { runId?: string; error?: st
  */
 async function submit(opts: DaemonRunOptions): Promise<Submitted> {
   const { repo, io } = opts;
-  const { isSafeId } = await import("@kantoku/api");
+  const { isSafeId, MAX_SUBMIT_BYTES } = await import("@kantoku/api");
   const key = randomUUID();
   const body = {
     config: opts.text,
@@ -131,6 +141,15 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
           `  kantoku daemon stop と kantoku daemon start で起動し直してください\n${LOCAL_HINT}`,
       };
     } else {
+      // 大きすぎる本文は、送っている途中で接続を切られ、応答を受け取れなかったように見えることがある。送る前に確かめる
+      const bytes = Buffer.byteLength(JSON.stringify(body));
+      if (bytes > MAX_SUBMIT_BYTES) {
+        return {
+          kind: "failed",
+          code: 1,
+          message: `エラー: タスクファイルが大きすぎるので、daemon に投入できません（送る本文が ${bytes} バイト。上限は ${MAX_SUBMIT_BYTES} バイト）\n${LOCAL_HINT}`,
+        };
+      }
       client = access.client;
       if (!opts.detach && since === undefined) since = await lastEventId(client, io);
       if (io.signal?.aborted) break;
@@ -149,6 +168,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
               client,
               ...(since !== undefined ? { since } : {}),
               interrupted: false,
+              recovered: res.headers.get("Idempotency-Replayed") === "true",
             };
           }
           maybeSent = true;
@@ -209,6 +229,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
       ...(client ? { client } : {}),
       ...(since !== undefined ? { since } : {}),
       interrupted,
+      recovered: true,
     };
   }
   return {
@@ -315,6 +336,24 @@ export function createProgress(print: (e: OrchestratorEvent) => void) {
   };
 }
 
+/** 登録されていた実行が、もう動かないなら、その理由。動いているか、最後まで終わっていれば undefined */
+function deadReason(repo: string, runId: string): string | undefined {
+  let store: Store | undefined;
+  try {
+    store = Store.forRepo(repo);
+    let run = store.getRun(runId);
+    // 確かめる間に正しく終わっていることがあるので、読み直してから決める
+    if (run && runAbandoned(run)) run = store.getRun(runId);
+    if (!run) return `実行 ${runId} の記録が見つかりません`;
+    if (run.status === "interrupted") return `投入した実行 ${runId} は、すでに中断されています`;
+    return runAbandoned(run) ? abandonedMessage(run) : undefined;
+  } catch (e) {
+    return `実行 ${runId} は登録されましたが、いまの状態を確かめられませんでした: ${sanitizeLine(e instanceof Error ? e.message : String(e))}`;
+  } finally {
+    store?.close();
+  }
+}
+
 const followHints = (runId: string) =>
   `  続きを見る: kantoku status --watch ${runId}\n  止める: kantoku cancel ${runId}\n`;
 
@@ -343,6 +382,12 @@ export async function runThroughDaemon(opts: DaemonRunOptions): Promise<number |
   };
   if (opts.detach) {
     // 標準出力には実行 ID だけを出す (スクリプトから受け取れるように)
+    const dead = submitted.recovered ? deadReason(repo, runId) : undefined;
+    if (dead !== undefined) {
+      err(`エラー: ${dead}\n  記録を見る: kantoku status ${runId}\n`);
+      io.stdout(`${runId}\n`);
+      return submitted.interrupted ? EXIT_INTERRUPTED : 1;
+    }
     err(`daemon に投入しました\n${followHints(runId)}`);
     io.stdout(`${runId}\n`);
     return submitted.interrupted ? EXIT_INTERRUPTED : 0;
@@ -384,6 +429,8 @@ export async function runThroughDaemon(opts: DaemonRunOptions): Promise<number |
     );
     switch (outcome.kind) {
       case "finished":
+        // イベントを受け取れずに記録で終わりを知ったときの、まだ出していない行を補う
+        progress.catchUp(outcome.run);
         io.stdout(sanitize(`\n${formatRun(outcome.run)}\n`));
         return runExitCode(outcome.run);
       case "aborted":

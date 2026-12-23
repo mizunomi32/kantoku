@@ -94,7 +94,8 @@ function formatInterval(ms: number): string {
  * daemon のイベント (SSE) を受けるたびに状態を取り直す。
  * 新しい接続では ready を待ってから状態を取る (購読が始まってから取るので、以後のイベントと合わせて取りこぼさない)。
  * 接続が切れたら Last-Event-ID を付けて繋ぎ直し、続けて失敗したら DB を読み直す方式に切り替える。
- * 「繋がった」と数えるのは、状態を取って描けたとき。接続できても状態を取れなければ、失敗に数える
+ * 「繋がった」と数えるのは、状態を取って描けたとき (onEvent があれば、描かずに、実行中の状態を取れたとき)。
+ * 接続できても状態を取れなければ、失敗に数える
  */
 async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<Outcome> {
   const { runId, signal, painter, io } = ctx;
@@ -173,6 +174,11 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
           const finished = await refresh(!afterEnd);
           stale = always;
           if (finished) return { kind: "finished", run: finished };
+        } else if (failures > 0 && !afterEnd) {
+          // onEvent があるときの繋ぎ直し。daemon が応答することだけを確かめ、描かない (先に描くと、
+          // これから届く再試行などの行が、もう過ぎたものとして省かれる)。
+          // もう終わっていれば、失敗の数を戻さない (残りのイベントが届かないまま切れ続けても、記録を読んで終われるように)
+          if ((await fetchRun(request)).status === "running") failures = 0;
         }
         for await (const message of readSse(res, idleTimeoutMs)) {
           if (message.id !== undefined) lastEventId = message.id;
