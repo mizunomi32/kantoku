@@ -185,8 +185,8 @@ describe("formatEvent", () => {
       recordError: "database or disk is full\r\x1b[31m",
     });
     expect(line).toBe(
-      "[a] 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません（試行の結果には影響しません）: ENOSPC\\u{0007}" +
-        "。このことを記録できないため、プロセスを止めます: database or disk is full\\u{000d}\\u{001b}[31m",
+      "[a] 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません: ENOSPC\\u{0007}" +
+        "。このことを記録できないため、この試行をエラーにします（動いているプロセスは止めます）: database or disk is full\\u{000d}\\u{001b}[31m",
     );
   });
 

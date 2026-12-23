@@ -58,9 +58,10 @@ function taskCost(t: TaskRecord): number {
 }
 
 const LOG_KIND_LABEL = { agent: "エージェント", verify: "検証" } as const;
+const LOG_INCOMPLETE = "書き込みに失敗し、欠けているかもしれません";
 /** ログの状態と、それが試行の結果にどう関わるか */
 const LOG_STATE_LABEL = {
-  incomplete: "書き込みに失敗し、欠けているかもしれません（試行の結果には影響しません）",
+  incomplete: `${LOG_INCOMPLETE}（試行の結果には影響しません）`,
   cut: "途中までです（出力を読むのを打ち切ったため、この試行はエラーにしています）",
 } as const;
 
@@ -173,11 +174,16 @@ export function formatEvent(e: OrchestratorEvent): string | undefined {
       return `[${e.taskId}] 検証中`;
     case "task.retry":
       return `[${e.taskId}] ${e.reason}。再試行します`;
-    case "task.log":
+    case "task.log": {
+      // 記録できなかったときは試行がエラーになるので、「結果には影響しません」とは書かない
+      const label = e.recordError && e.state === "incomplete" ? LOG_INCOMPLETE : LOG_STATE_LABEL[e.state];
       return (
-        `[${e.taskId}] 試行 ${e.attempt} の${LOG_KIND_LABEL[e.kind]}のログは${LOG_STATE_LABEL[e.state]}: ${visible(e.reason)}` +
-        (e.recordError ? `。このことを記録できないため、プロセスを止めます: ${visible(e.recordError)}` : "")
+        `[${e.taskId}] 試行 ${e.attempt} の${LOG_KIND_LABEL[e.kind]}のログは${label}: ${visible(e.reason)}` +
+        (e.recordError
+          ? `。このことを記録できないため、この試行をエラーにします（動いているプロセスは止めます）: ${visible(e.recordError)}`
+          : "")
       );
+    }
     case "task.finished": {
       const diff =
         e.diff && e.diff.files > 0
