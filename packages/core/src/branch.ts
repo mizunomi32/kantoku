@@ -8,6 +8,7 @@ import {
   git,
   KANTOKU_CONFIG,
   resolveCommit,
+  UnresolvedConflictError,
   worktreeEnv,
 } from "./git.ts";
 import {
@@ -27,6 +28,8 @@ export interface SavedWork {
   diff?: DiffStat;
   /** コミットか集計に失敗したか、作業がタスクのブランチに入っていないときの理由 */
   problem?: string;
+  /** 競合の印が残っていてコミットしなかったときの、その説明 (problem にも入っている)。競合は worktree にそのまま残っている */
+  conflict?: string;
 }
 
 /** 作業がタスクのブランチに入っていない。work は、いま分かっている、作業のあるコミット */
@@ -123,10 +126,12 @@ export class TaskBranch {
     let commit: string | undefined;
     let diff = opts.previous;
     const problems: string[] = [];
+    let conflict: string | undefined;
     try {
       commit = await this.commit(message, opts.must);
     } catch (e) {
       const misplaced = e instanceof MisplacedWorkError;
+      if (e instanceof UnresolvedConflictError) conflict = e.message;
       problems.push(misplaced ? e.message : `変更のコミットに失敗しました: ${messageOf(e)}`);
       const work = misplaced ? e.work : undefined;
       const tip = await this.tip().catch(() => undefined);
@@ -152,7 +157,10 @@ export class TaskBranch {
           const where = onBranch ? `タスクのブランチ ${this.branch}` : "リポジトリ";
           problems.push(`コミット ${short(commit)} までの作業は、${where} に残っています`);
         }
-        if ((unusable || commit === undefined) && (await pathPresent(this.worktree).catch(() => true))) {
+        if (
+          (unusable || commit === undefined || conflict) &&
+          (await pathPresent(this.worktree).catch(() => true))
+        ) {
           problems.push(`コミットしていない変更があれば、worktree ${this.worktree} に残っています`);
         }
       } else if (work === null) {
@@ -176,6 +184,7 @@ export class TaskBranch {
       commit,
       ...(diff ? { diff } : {}),
       ...(problems.length ? { problem: problems.join("。") } : {}),
+      ...(conflict ? { conflict } : {}),
     };
   }
 

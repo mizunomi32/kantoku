@@ -568,6 +568,242 @@ test("変更のない merge の途中なら、コミットして終える", asyn
   expect(await git(repo, ["merge-base", "side", BRANCH])).toBe(await rev("side"));
 });
 
+describe("merge がぶつかったまま終わったとき", () => {
+  const doc = "説明:\n<<<<<<< HEAD\nこちら\n=======\nあちら\n>>>>>>> side\n";
+  /** f を main と side で別々に変えておき、エージェントに side を merge させてぶつける */
+  const merge = async (
+    after: string,
+    versions: (string | Buffer)[] = ["base\n", "main\n", "side\n"],
+    {
+      name = "f",
+      before = "",
+      by = "git merge -q side",
+      ...extra
+    }: Partial<TaskSpec> & { name?: string | Buffer; before?: string; by?: string } = {},
+  ) => {
+    const [base, main, side] = versions as [string, string, string];
+    const file = Buffer.concat([Buffer.from(`${repo}/`), Buffer.from(name)]);
+    const put = async (text: string | Buffer) => {
+      await writeFile(file, text);
+      await git(repo, ["add", "-A"]);
+      await git(repo, ["commit", "-q", "-m", "f"]);
+    };
+    await put(base);
+    await git(repo, ["checkout", "-q", "-b", "side"]);
+    await put(side);
+    await git(repo, ["checkout", "-q", "main"]);
+    await put(main);
+    // 競合はそのまま残っているので、merge するのは最初の試行だけ
+    const once = `if [ ! -e ${q(path.join(shared, "merged"))} ]; then touch ${q(path.join(shared, "merged"))}; ${before} ! ${by} >&2; fi`;
+    return run(`${once}; ${after}`, extra);
+  };
+  const unmerged = () => git(worktree(), ["ls-files", "-u"]);
+
+  test.each([
+    ["そのまま", "true"],
+    ["印の一部だけを消した", "sed -i '/^<<<<<<</d; /^=======/d' f"],
+    ["改行を CRLF に替えた", "sed -i 's/$/\\r/' f"],
+  ])("競合の印が残っていれば、解決済みにせず、コミットしない (%s)", async (_, after) => {
+    const t = await merge(after);
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("解決していない競合の印 (<<<<<<< など) が残っているファイル (f)");
+    // worktree の場所は 1 度だけ伝え、必要な行だったときの直し方も伝える
+    expect(t.error?.split(worktree())).toHaveLength(2);
+    expect(t.error).toContain("git add で解決済みに");
+    expect(await rev(BRANCH)).toBe(await rev("main"));
+    // 索引も、競合したままにしておく (add -A は、解決済みにしてしまう)
+    expect(await unmerged()).not.toBe("");
+  });
+
+  test("解決していれば、git add していなくてもコミットして終える", async () => {
+    expect(await merge("echo both > f")).toMatchObject({ status: "passed" });
+    expect(await git(repo, ["show", `${BRANCH}:f`])).toBe("both");
+    expect(await git(repo, ["merge-base", "side", BRANCH])).toBe(await rev("side"));
+  });
+
+  test.each([
+    "git merge -q --squash side",
+    "git cherry-pick -n side",
+    "git diff main~1 side | git apply --3way",
+  ])("相手の版を指す参照が残らない操作 (%s) でも、相手の版にもとからある行は印とみなさない", async (by) => {
+    const theirs = "side\n<<<<<<< doc\n";
+    const t = await merge("printf 'both\\n<<<<<<< doc\\n' > f", ["base\n", "main\n", theirs], { by });
+    expect(t).toMatchObject({ status: "passed" });
+    expect(await git(repo, ["show", `${BRANCH}:f`])).toBe("both\n<<<<<<< doc");
+  });
+
+  test("git が警告やトレースを stderr に書いても、解決していればコミットする", async () => {
+    vi.stubEnv("GIT_TRACE", "1");
+    try {
+      expect(await merge("echo both > f")).toMatchObject({ status: "passed" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  describe("sparse-checkout の範囲の外でぶつかったとき", () => {
+    const before = "git sparse-checkout set --no-cone /only/;";
+
+    test("残った競合は、競合として伝える", async () => {
+      const t = await merge("true", undefined, { before });
+      expect(t.status).toBe("error");
+      expect(t.error).toContain("解決していない競合の印");
+    });
+
+    test("解決していれば、範囲の外に書いたファイルごとコミットし、置いていないファイルは消さない", async () => {
+      const t = await merge("echo both > f; echo new > g", undefined, { before });
+      expect(t).toMatchObject({ status: "passed" });
+      expect(existsSync(path.join(worktree(), "README.md"))).toBe(false);
+      expect(await git(repo, ["ls-tree", "--name-only", BRANCH])).toBe("README.md\nf\ng");
+    });
+  });
+
+  test("エージェントが失敗していたら、競合が残っていてもやり直させず、両方の理由を試行に残す", async () => {
+    const t = await merge("exit 3", undefined, { retries: 1 });
+    expect(t.status).toBe("error");
+    expect(t.attempts).toHaveLength(1);
+    for (const error of [t.error, t.attempts[0]?.error]) {
+      expect(error).toContain("エージェントが終了コード 3 で終了しました");
+      expect(error).toContain("解決していない競合の印");
+    }
+  });
+
+  test("ファイルを消して解決してもよい", async () => {
+    expect(await merge("rm f")).toMatchObject({ status: "passed" });
+    expect(await files(BRANCH)).toEqual([]);
+  });
+
+  test("印と同じ形の行が、もとからファイルの中身なら断らない", async () => {
+    const versions = [`base\n${doc}`, `main\n${doc}`, `side\n${doc}`];
+    const resolve = "sed -i '1,5{/^[<=>]\\{7\\}/d}' f";
+    expect(await merge(resolve, versions)).toMatchObject({ status: "passed" });
+    expect(await git(repo, ["show", `${BRANCH}:f`])).toBe(`main\nside\n${doc}`.trimEnd());
+  });
+
+  test("印とまったく同じ行がもとからあっても、増えていれば残った印とみなす", async () => {
+    const t = await merge("true", [`base\n${doc}`, `main\n${doc}`, `side\n${doc}`]);
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("解決していない競合の印");
+  });
+
+  test.each([
+    ["検証がある", { verify: "grep -qx both f" }],
+    ["検証がない", {}],
+  ])("再試行が残っていれば、競合をそのままにして、そのことを伝えてやり直させる (%s)", async (_, extra) => {
+    const prompt = path.join(shared, "prompt");
+    const saw = path.join(shared, "saw");
+    // 2 回目は、残った競合を見てから解決する
+    const resolve = `if [ -e ${q(prompt)} ]; then git ls-files -u > ${q(saw)}; grep -c '^<<<<<<<' f >> ${q(saw)}; echo both > f; fi; printf %s "$KANTOKU_PROMPT" > ${q(prompt)}`;
+    const t = await merge(resolve, undefined, { retries: 1, ...extra });
+    expect(t.status).toBe("passed");
+    expect(t.attempts).toHaveLength(2);
+    expect(t.attempts[0]?.error).toContain("解決していない競合の印");
+    expect(t.attempts[0]?.endedAt).toBeTruthy();
+    expect(await readFile(saw, "utf8")).toMatch(/ 1\tf\n.* 2\tf\n.* 3\tf\n1\n$/);
+    expect(await readFile(prompt, "utf8")).toContain("競合を解決してください");
+    expect(await git(repo, ["merge-base", "side", BRANCH])).toBe(await rev("side"));
+  });
+
+  test("再試行しても競合が残っていれば、検証せずに error で終える", async () => {
+    const verified = path.join(shared, "verified");
+    const t = await merge("true", undefined, { retries: 1, verify: `touch ${q(verified)}` });
+    expect(t).toMatchObject({ status: "error" });
+    expect(t.error).toContain("解決していない競合の印");
+    expect(t.attempts).toHaveLength(2);
+    expect(existsSync(verified)).toBe(false);
+  });
+
+  test("名前の変更どうしがぶつかり、印が索引の版にも入っていても、コミットしない", async () => {
+    const lines = Array.from({ length: 20 }, (_, i) => `${i}\n`);
+    const put = async (name: string) => {
+      await writeFile(path.join(repo, name), lines.with(10, `${name}\n`).join(""));
+      if (name !== "f") await git(repo, ["rm", "-q", "f"]);
+      await git(repo, ["add", "-A"]);
+      await git(repo, ["commit", "-q", "-m", name]);
+    };
+    await put("f");
+    await git(repo, ["checkout", "-q", "-b", "side"]);
+    await put("theirs");
+    await git(repo, ["checkout", "-q", "main"]);
+    await put("ours");
+    const t = await run("! git merge -q side >&2");
+    // 索引の「競合する前の版」に、印の入った merge の結果が入っている
+    expect(await git(worktree(), ["show", ":2:ours"])).toContain("<<<<<<< ");
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("解決していない競合の印");
+    expect(await rev(BRANCH)).toBe(await rev("main"));
+  });
+
+  describe.each([
+    ["置いてある", ""],
+    ["sparse-checkout の範囲の外で、置かれていない", "git sparse-checkout set --no-cone /only/;"],
+  ])("UTF-16 で置くファイル (.gitattributes は%s)", (_name, before) => {
+    const utf16 = (text: string) => Buffer.from(text, "utf16le");
+    const versions = [utf16("base\n"), utf16("main\n"), utf16("side\n")];
+    beforeEach(() => writeFile(path.join(repo, ".gitattributes"), "f working-tree-encoding=UTF-16LE\n"));
+
+    test("残った印にも気づく", async () => {
+      const t = await merge("true", versions, { before });
+      expect(t.status).toBe("error");
+      expect(t.error).toContain("解決していない競合の印");
+      expect(await git(repo, ["ls-files", "--", ".gitattributes"])).toBe(".gitattributes");
+    });
+
+    test("解決していればコミットし、.gitattributes は消さない", async () => {
+      const t = await merge("printf 'both\\n' | iconv -f UTF-8 -t UTF-16LE > f", versions, { before });
+      expect(t.status).toBe("passed");
+      expect(await git(repo, ["show", `${BRANCH}:f`])).toBe("both");
+      expect(await git(repo, ["ls-tree", "--name-only", BRANCH])).toBe(".gitattributes\nREADME.md\nf");
+    });
+  });
+
+  test.skipIf(process.platform !== "linux")("名前が UTF-8 でないファイルに残った印にも気づく", async () => {
+    const t = await merge("true", undefined, { name: Buffer.from([0x61, 0xe9]) });
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("解決していない競合の印");
+  });
+
+  test("置くときに中身を変えるフィルターがあっても、もとからの行は印とみなさない", async () => {
+    // worktree では印と同じ形の行が、リポジトリでは「x doc」になる
+    await git(repo, ["config", "filter.doc.clean", "sed 's/^<<<<<<< doc/x doc/'"]);
+    await git(repo, ["config", "filter.doc.smudge", "sed 's/^x doc/<<<<<<< doc/'"]);
+    await writeFile(path.join(repo, ".gitattributes"), "f filter=doc\n");
+    const versions = ["base", "main", "side"].map((v) => `${v}\n<<<<<<< doc\n`);
+    const t = await merge("printf 'both\\n<<<<<<< doc\\n' > f", versions);
+    expect(t.status).toBe("passed");
+    expect(await git(repo, ["show", `${BRANCH}:f`])).toBe("both\nx doc");
+  });
+
+  test("64 MiB を超えるファイルに残った印も、競合として伝える", async () => {
+    const big = Buffer.alloc(65 * 1024 * 1024, `${"0".repeat(1023)}\n`);
+    const version = (first: string) => Buffer.concat([Buffer.from(first), big]);
+    // Git は大きなファイルの中身を merge しないことがあるので、印は自分で書く
+    const t = await merge(
+      "{ printf '<<<<<<< HEAD\\n'; cat f; } > g; mv g f",
+      ["base\n", "main\n", "side\n"].map(version),
+    );
+    expect(t.status).toBe("error");
+    expect(t.error).toContain("解決していない競合の印");
+  }, 60_000);
+
+  test("ぶつかっていないファイルの印は、中身として扱う", async () => {
+    const t = await merge(`echo both > f; printf %s ${q(doc)} > doc.md`);
+    expect(t.status).toBe("passed");
+    expect(await files(BRANCH)).toEqual(["doc.md", "f"]);
+  });
+});
+
+test("submodule の中だけを変えたら、コミットできない理由を書いてエラーにする", async () => {
+  const sub = await initRepo();
+  await git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub"]);
+  await git(repo, ["commit", "-qm", "add sub"]);
+  const t = await run(
+    "git -c protocol.file.allow=always submodule --quiet update --init; echo changed > sub/README.md",
+  );
+  expect(t.status).toBe("error");
+  expect(t.error).toContain("変更をコミットに入れられません (submodule の中だけの変更など)");
+});
+
 describe("確かめている間に、ほかのプロセスが動かしたとき", () => {
   /** ブランチを進めてよいか確かめた直後 (先頭を読んだあと、進める前) に、fn を割り込ませる */
   const interrupt = (fn: () => Promise<unknown>) => {

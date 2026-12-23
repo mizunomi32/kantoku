@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -43,9 +44,15 @@ function gitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+/** git の標準入力に渡す文字列と、入出力の文字コード (なければ UTF-8) */
+interface GitIo {
+  input?: string;
+  encoding?: BufferEncoding;
+}
+
 /** git を実行して stdout を返す。シェルは通さない。リポジトリは cwd から決める。env は、足す環境変数 */
-export async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
-  return (await gitOutput(cwd, args, env)).stdout.trimEnd();
+export async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, io?: GitIo): Promise<string> {
+  return (await gitOutput(cwd, args, env, io)).stdout.trimEnd();
 }
 
 /**
@@ -65,13 +72,21 @@ async function gitOutput(
   cwd: string,
   args: string[],
   env?: NodeJS.ProcessEnv,
+  { input, encoding = "utf8" }: GitIo = {},
 ): Promise<{ stdout: string; stderr: string }> {
   try {
-    return await execFileAsync("git", args, {
+    const running = execFileAsync("git", args, {
       cwd,
       env: { ...gitEnv(), ...env },
       maxBuffer: 64 * 1024 * 1024,
+      encoding,
     });
+    if (input !== undefined) {
+      // 読み終える前に git が終わったら、その失敗のほうを伝える
+      running.child.stdin?.on("error", () => {});
+      running.child.stdin?.end(input, encoding);
+    }
+    return await running;
   } catch (e) {
     const err = e as { stderr?: string; message: string; code?: unknown };
     const detail = (err.stderr || err.message).trim();
@@ -354,10 +369,130 @@ export interface CommitOptions {
   check?: () => Promise<unknown>;
 }
 
+/** 競合の印が残ったファイルがあるので、コミットしなかった。索引とファイルは、そのまま */
+export class UnresolvedConflictError extends Error {
+  override name = "UnresolvedConflictError";
+  constructor(paths: string[]) {
+    const more = paths.length > 1 ? ` など ${paths.length} 件` : "";
+    super(
+      `解決していない競合の印 (<<<<<<< など) が残っているファイル (${paths[0]}${more}) があるため、コミットしていません (印に見える行が必要な中身なら、git add で解決済みにしてください)`,
+    );
+  }
+}
+
+/** Git が競合の始まりと終わりに書く行 (長さは、設定や入れ子の merge で延びる。後ろに、どちらの版かが付く) */
+const CONFLICT_MARKER = "^(<{7,}|>{7,}) ";
+
+type RunGit = (args: string[], env?: NodeJS.ProcessEnv, io?: GitIo) => Promise<string>;
+
+/** blob ごとの、競合の印の形をした行と、その数。Git に探させるので、大きなファイルも読み込まない */
+async function markerLines(run: RunGit, blobs: Iterable<string>): Promise<Map<string, Map<string, number>>> {
+  const found = new Map<string, Map<string, number>>();
+  const objects = [...new Set(blobs)];
+  const plain = ["--no-color", "--no-line-number", "--no-column"];
+  while (objects.length) {
+    // 文字コードによらず、バイトで比べる
+    const args = ["grep", "-a", "-E", ...plain, "-e", CONFLICT_MARKER, ...objects.splice(0, 500)];
+    const out = await run(args, { LC_ALL: "C" }).catch((e) => {
+      // 1 は、1 つも見つからなかったとき。読めないなどの失敗は 128 以上になる
+      if (e instanceof GitError && e.exitCode === 1) return "";
+      throw e;
+    });
+    for (const line of out.split("\n")) {
+      const [, object, text] = /^([0-9a-f]+):(.*?)\r?$/s.exec(line) ?? [];
+      if (object === undefined || text === undefined) continue;
+      const lines = found.get(object) ?? new Map<string, number>();
+      lines.set(text, (lines.get(text) ?? 0) + 1);
+      found.set(object, lines);
+    }
+  }
+  return found;
+}
+
+/** 索引のファイル (submodule とリンクは除く。その競合には、印は書かれない)。パスは、UTF-8 でなくても失わないよう latin1 で読む */
+async function indexFiles(run: RunGit, args: string[], env?: NodeJS.ProcessEnv) {
+  const out = await run(["ls-files", "-z", ...args], env, { encoding: "latin1" });
+  return out.split("\0").flatMap((entry) => {
+    const [, object = "", stage, name = ""] = /^100\d{3} ([0-9a-f]+) (\d)\t(.*)$/s.exec(entry) ?? [];
+    return stage === undefined ? [] : [{ entry, object, stage, name }];
+  });
+}
+
+/**
+ * 競合したままと記録されているパス (git add していないもの) のうち、ファイルに競合の印が残っているもの。
+ * git add を忘れただけなら、印は残っていない。ぶつかったどちらかの版に同じ行が同じ数だけあれば、
+ * もとからファイルの中身だった行 (Git の説明やテストのデータなど) なので、印とはみなさない。
+ * ファイルは、競合したパスだけの索引に git add して、リポジトリに入る形で比べる
+ * (フィルターや文字コード、改行の変換の影響を受けず、もとの索引も変えない)。
+ * worktree に置かれていない .gitattributes は、Git が索引から読むので、それも入れておく
+ */
+async function unresolvedPaths(gitDir: string, run: RunGit): Promise<string[]> {
+  const unmerged = await indexFiles(run, ["-u"]);
+  if (!unmerged.length) return [];
+  const only = { GIT_INDEX_FILE: path.join(gitDir, `kantoku-index-${randomUUID()}`) };
+  let files: Awaited<ReturnType<typeof indexFiles>>;
+  try {
+    const attributes = (await indexFiles(run, ["-s", "--", ":(glob)**/.gitattributes"])).filter(
+      (e) => e.stage === "0",
+    );
+    const list = (lines: string[]): GitIo => ({
+      input: lines.map((line) => `${line}\0`).join(""),
+      encoding: "latin1",
+    });
+    await run(
+      ["update-index", "-z", "--index-info"],
+      only,
+      list([...attributes, ...unmerged].map((e) => e.entry)),
+    );
+    // 置かれていないものを、下の add で、消されたことにしない
+    await run(
+      ["update-index", "-z", "--skip-worktree", "--stdin"],
+      only,
+      list(attributes.map((e) => e.name)),
+    );
+    await addAll((args) => run(args, only), "-u");
+    const conflicted = new Set(unmerged.map((e) => e.name));
+    files = (await indexFiles(run, ["-s"], only)).filter((e) => conflicted.has(e.name));
+  } finally {
+    await rm(only.GIT_INDEX_FILE, { force: true });
+  }
+  // 比べるのは、ぶつかった 2 つの版 (2 と 3)。もとの版 (1) には、枝分かれが交差した履歴で、入れ子の印が入ることがある。
+  // もとの版のないパス (名前の変更や追加がぶつかったもの) では、2 と 3 にも印の入った merge の結果が入るので、何とも比べない
+  const versions = Map.groupBy(unmerged, (e) => e.name);
+  const sides = (name: string) => {
+    const stages = versions.get(name) ?? [];
+    return stages.some((e) => e.stage === "1") ? stages.filter((e) => e.stage !== "1") : [];
+  };
+  const lines = await markerLines(
+    run,
+    [...files, ...files.flatMap((e) => sides(e.name))].map((e) => e.object),
+  );
+  return files
+    .filter(({ object, name }) =>
+      [...(lines.get(object) ?? [])].some(([line, n]) =>
+        sides(name).every((side) => n > (lines.get(side.object)?.get(line) ?? 0)),
+      ),
+    )
+    .map((e) => Buffer.from(e.name, "latin1").toString());
+}
+
+/**
+ * 変更をすべて索引に入れる。sparse-checkout の範囲の外に書かれたファイルや、範囲の外の競合も入れる
+ * (--sparse がないと失敗する。範囲の外で worktree に置いていないファイルを、消したことにはしない)
+ */
+async function addAll(run: (args: string[]) => Promise<string>, which: "-A" | "-u"): Promise<void> {
+  await run(["add", which, "--sparse"]).catch((e) => {
+    // Git 2.34 より前には --sparse がない (使い方の誤りになる)
+    if (!(e instanceof GitError && e.exitCode === 129)) throw e;
+    return run(["add", which]);
+  });
+}
+
 /**
  * 未コミットの変更をすべてコミットする。コミットしたら true。merge の途中なら、変更がなくてもコミットして終える。
  * git commit は、その時点の HEAD の指すブランチを動かす。確かめたあとでほかのプロセスが HEAD を移すと、
- * 別のブランチにコミットしてしまうので、コミットを先に作り、決めた ref だけを、parent と比べて動かす
+ * 別のブランチにコミットしてしまうので、コミットを先に作り、決めた ref だけを、parent と比べて動かす。
+ * 競合の印が残ったファイルがあれば、索引も変えずに UnresolvedConflictError で失敗する (git add -A は、それも解決済みにしてしまう)
  */
 export async function commitAll(
   worktree: string,
@@ -372,7 +507,11 @@ export async function commitAll(
   if (!(await status()) && !merging.length) return false;
   const parent = opts.parent ?? (await run("rev-parse", "--verify", "HEAD^{commit}"));
   const ref = opts.ref ?? (await run("symbolic-ref", "-q", "HEAD").catch(() => "HEAD"));
-  await run("add", "-A");
+  const unresolved = await unresolvedPaths(gitDir, (args, env, io) =>
+    git(worktree, [...KANTOKU_CONFIG, ...args], { ...worktreeEnv(worktree, gitDir), ...env }, io),
+  );
+  if (unresolved.length) throw new UnresolvedConflictError(unresolved);
+  await addAll((args) => run(...args), "-A");
   const [tree, before, sign] = await Promise.all([
     run("write-tree"),
     run("rev-parse", "--verify", `${parent}^{tree}`),

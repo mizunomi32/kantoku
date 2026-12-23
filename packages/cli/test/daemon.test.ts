@@ -1298,6 +1298,43 @@ print(r.returncode, r.stderr.decode())
   });
 });
 
+describe("ファイル記述子をほとんど使い切った daemon", () => {
+  const few = { descriptors: () => ({ open: 60, limit: 64 }) };
+
+  test("応答していても、起動し直すことを勧める。余裕があれば何も言わない", async () => {
+    const d = await startDaemon({ repo, log: () => {} });
+    try {
+      const shown = await daemonCli(["status"], few);
+      expect(shown.code).toBe(0);
+      expect(shown.stdout).toContain("daemon は動いています");
+      expect(shown.stdout).toContain("ファイル記述子をほとんど使い切っています（上限 64 のうち 60）");
+      const json = JSON.parse((await daemonCli(["status", "--json"], few)).stdout);
+      expect(json).toMatchObject({
+        running: true,
+        responding: true,
+        lowDescriptors: { open: 60, limit: 64 },
+      });
+
+      const plenty = { descriptors: () => ({ open: 30, limit: 64 }) };
+      expect((await daemonCli(["status"], plenty)).stdout).not.toContain("記述子");
+      expect(JSON.parse((await daemonCli(["status", "--json"], plenty)).stdout)).not.toHaveProperty(
+        "lowDescriptors",
+      );
+    } finally {
+      await d.stop();
+    }
+  });
+
+  test("応答しなければ、その daemon のプロセスと確かめられたときだけ伝える", async () => {
+    await writeDaemonFile(repo, fakeInfo(process.pid, await closedPort()));
+    expect((await daemonCli(["status"], few)).stdout).not.toContain("記述子");
+    if (process.platform !== "linux") return;
+    await rm(daemonFilePath(repo));
+    await writeDaemonFile(repo, { ...fakeInfo(process.pid, await closedPort()), ...ownIdentity() });
+    expect((await daemonCli(["status"], few)).stdout).toContain("ファイル記述子をほとんど使い切っています");
+  });
+});
+
 describe("応答しない daemon のログの案内", () => {
   test("ログのファイルがあるときだけ、絶対パスで案内する", async () => {
     await writeDaemonFile(repo, fakeInfo(process.pid, await closedPort()));

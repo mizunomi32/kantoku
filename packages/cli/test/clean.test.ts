@@ -450,7 +450,11 @@ describe("プロセスが残っているかもしれない実行", () => {
           pid,
           runId,
         );
-        expect(await clean()).toMatchObject({ code: 0, stderr: "" });
+        // 本物の /proc を読むので、プロセスの出入りが激しい間は、確かめられずに残すことがある (安全側。groupState)。
+        // 残したものは、やり直せば片付く。決め方そのものは、core のテストで /proc を差し替えて確かめる
+        await vi.waitFor(async () => expect(await clean()).toMatchObject({ code: 0, stderr: "" }), {
+          timeout: 20_000,
+        });
       } finally {
         parent.kill("SIGKILL");
         await once(parent, "exit");

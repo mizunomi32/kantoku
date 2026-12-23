@@ -6,6 +6,7 @@ import { createApp, type StreamLimits } from "@kantoku/api";
 import {
   type AgentAdapter,
   type AgentKind,
+  descriptorUse,
   ensureExcluded,
   killAllProcesses,
   ownExecutorMark,
@@ -110,6 +111,25 @@ function closeServer(server: Server, graceMs = 0): Promise<void> {
   });
 }
 
+/**
+ * daemon そのものと、エージェント 1 つに見込む、ファイル記述子の数。
+ * 測ると、それぞれ 25 と 5 ほど。起動の途中の分、git の同時の呼び出し、API の接続のために余裕を取る
+ */
+const DAEMON_DESCRIPTORS = 64;
+const AGENT_DESCRIPTORS = 16;
+
+/** 記述子の上限が、同時に動かすエージェントの数に対して低すぎれば、そのことの警告 */
+function descriptorWarning(maxAgents: number): string | undefined {
+  const use = descriptorUse();
+  const wanted = DAEMON_DESCRIPTORS + AGENT_DESCRIPTORS * maxAgents;
+  if (!use || use.limit >= wanted) return undefined;
+  return (
+    `警告: 開けるファイル記述子の上限 (${use.limit}) が、エージェントを同時に ${maxAgents} まで動かすには低すぎます (${wanted} 以上を勧めます)。` +
+    "足りなくなると、タスクがエラーになり、daemon を起動し直すまで新しい実行を受けられなくなることもあります。" +
+    "ulimit -n (systemd なら LimitNOFILE) で上げてください"
+  );
+}
+
 /** daemon を起動する。HTTP の API を開き、.kantoku/daemon.json に接続情報を書く */
 export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   const log = opts.log ?? ((m: string) => console.error(m));
@@ -146,6 +166,9 @@ async function startOwned(
         "通信は暗号化しないので、トークンと応答は経路上で読まれ得ます。SSH のトンネルなど、保護された経路を使ってください",
     );
   }
+
+  const lowLimit = descriptorWarning(maxAgents);
+  if (lowLimit) log(lowLimit);
 
   const store = Store.forRepo(repo);
   let server: Server | undefined;

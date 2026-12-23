@@ -64,6 +64,17 @@ afterEach(async () => {
 });
 
 describe("startDaemon", () => {
+  test.skipIf(process.platform !== "linux")(
+    "ファイル記述子の上限が、同時に動かすエージェントの数に対して低すぎれば、起動のときに警告する",
+    async () => {
+      await (await start({ maxAgents: 1 })).stop();
+      expect(logs.join()).not.toContain("記述子");
+      await start({ maxAgents: 1_000_000_000 });
+      expect(logs.join()).toContain("警告: 開けるファイル記述子の上限");
+      expect(logs.join()).toContain("(16000000064 以上を勧めます)");
+    },
+  );
+
   test("127.0.0.1 の空いているポートで API を開き、接続情報を 0600 で書く", async () => {
     const d = await start();
     const info = await readDaemonFile(repo);

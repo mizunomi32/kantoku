@@ -85,7 +85,7 @@ concurrency: 3   # 同時に動かすエージェントの数
 defaults:
   agent: claude          # claude / codex / command
   timeoutMinutes: 30     # 1 回の試行の時間上限
-  retries: 1             # 検証に失敗したときの再試行回数
+  retries: 1             # 検証に失敗したときや、競合が残ったときの再試行回数
   # verify: npm test     # 作業後に worktree で実行する検証コマンド（終了コード 0 で合格）
 
 agents:
