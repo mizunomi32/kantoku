@@ -1,5 +1,5 @@
 import { ChildProcess, spawnSync } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
@@ -278,18 +278,59 @@ describe("runTasks", () => {
       taskFile: "k.yaml",
       runId: "run-1",
       onEvent: (e) => {
-        // 検証を起動する直前に作業ディレクトリを消し、起動を失敗させる (cwd がないと spawn が ENOENT になる)
         if (e.type !== "task.verifying") return;
-        rmSync(worktreePath(repo, "run-1", "a"), { recursive: true });
+        // 検証を起動する間だけ作業ディレクトリをよけ、起動を失敗させる (cwd がないと spawn が ENOENT になる)。
+        // 起動は通知と同じ同期の処理の中で行われるので、マイクロタスクで戻せば、あとの git は動く
+        const worktree = worktreePath(repo, "run-1", "a");
+        renameSync(worktree, `${worktree}.away`);
+        queueMicrotask(() => renameSync(`${worktree}.away`, worktree));
       },
     });
     const t = record.tasks[0];
-    expect(t?.status).toBe("error");
+    expect(t).toMatchObject({ status: "error", diff: { files: 1 } });
+    expect(t?.error).toMatch(/^検証コマンドを起動できません: spawn .*ENOENT$/);
+    expect(t?.attempts).toHaveLength(1);
+    expect(t?.attempts[0]?.error).toBe(t?.error);
+  });
+
+  test("検証を起動できず、変更のコミットにも失敗したら、両方の理由を書き、前に数えた差分を残す", async () => {
+    const record = await runTasks(config([task("a", "echo a > a.txt", { verify: "true", retries: 1 })]), {
+      taskFile: "k.yaml",
+      runId: "run-1",
+      onEvent: (e) => {
+        // 作業ディレクトリを消したままにすると、起動だけでなく git も失敗する
+        if (e.type === "task.verifying") rmSync(worktreePath(repo, "run-1", "a"), { recursive: true });
+      },
+    });
+    const t = record.tasks[0];
+    expect(t).toMatchObject({ status: "error", diff: { files: 1 } });
+    expect(t?.error).toMatch(
+      /^検証コマンドを起動できません: spawn .*ENOENT。変更のコミットか差分の集計に失敗しました: git status .*ENOENT/,
+    );
     expect(t?.attempts).toHaveLength(1);
     expect(t?.attempts[0]?.error).toMatch(/^検証コマンドを起動できません: spawn .*ENOENT$/);
   });
 
-  test("止められないまま時間切れになったエージェントは error にし、理由とログの状態を残す", async () => {
+  test("引数が長すぎて起動できないときも、エージェントと検証のどちらを起動できなかったかを書く", async () => {
+    // Linux の 1 つの引数の上限 (128 KiB) も、macOS の全体の上限 (1 MiB) も超える
+    const long = `true ${"x".repeat(2 * 1024 * 1024)}`;
+    const { record } = await run(
+      config([task("agent", long), task("verify", "echo a > a.txt", { verify: long, retries: 1 })]),
+    );
+    const [agent, verify] = record.tasks;
+    expect(agent).toMatchObject({ status: "error", error: "エージェントを起動できません: spawn E2BIG" });
+    expect(agent?.attempts[0]).toMatchObject({ error: "spawn E2BIG", agentLog: { state: "complete" } });
+    expect(verify).toMatchObject({
+      status: "error",
+      error: "検証コマンドを起動できません: spawn E2BIG",
+      diff: { files: 1 },
+    });
+    expect(verify?.attempts).toHaveLength(1);
+    expect(verify?.attempts[0]).toMatchObject({ error: verify?.error, verifyLog: { state: "complete" } });
+  });
+
+  /** エージェントにシグナルを送れない (EPERM) ようにして、時間切れになるまで動かす */
+  const runUnstoppable = async (script: string) => {
     let pid = 0;
     const real = process.kill.bind(process);
     const eperm = () => Object.assign(new Error("kill EPERM"), { code: "EPERM" });
@@ -310,27 +351,45 @@ describe("runTasks", () => {
     const store = new PidStore(path.join(await tempDir("db"), "kantoku.db"));
     try {
       const { record } = await run(
-        config([task("a", "echo a > a.txt; sleep 30", { timeoutMinutes: 0.01, verify: "true", retries: 1 })]),
+        config([task("a", `${script}; sleep 30`, { timeoutMinutes: 0.01, verify: "true", retries: 1 })]),
         { store },
       );
-      const t = record.tasks[0];
       expect(pid).toBeGreaterThan(1);
-      expect(t).toMatchObject({ status: "error", diff: { files: 1 } });
-      expect(t?.error).toBe(
-        `0.01 分以内に終わりませんでした。プロセスを止められません: プロセス (pid ${pid}) に SIGKILL を送れず (EPERM)、終わったことを確かめられません。出力を最後まで読めません: ${UNSTOPPED_CUT_REASON}`,
-      );
+      const t = record.tasks[0];
+      expect(t?.status).toBe("error");
       expect(t?.attempts).toHaveLength(1);
-      expect(t?.attempts[0]).toMatchObject({
-        timedOut: true,
-        error: t?.error,
-        agentLog: { state: "cut", reason: UNSTOPPED_CUT_REASON },
-      });
+      return {
+        t,
+        error: `0.01 分以内に終わりませんでした。プロセスを止められません: プロセス (pid ${pid}) に SIGKILL を送れず (EPERM)、終わったことを確かめられません。出力を最後まで読めません: ${UNSTOPPED_CUT_REASON}`,
+      };
     } finally {
       group.mockRestore();
       child.mockRestore();
       store.close();
       if (pid > 1) real(-pid, "SIGKILL");
     }
+  };
+
+  test("止められないまま時間切れになったエージェントは error にし、理由とログの状態を残す", async () => {
+    const { t, error } = await runUnstoppable("echo a > a.txt");
+    expect(t).toMatchObject({ error, diff: { files: 1 } });
+    expect(t?.attempts[0]).toMatchObject({
+      timedOut: true,
+      error,
+      agentLog: { state: "cut", reason: UNSTOPPED_CUT_REASON },
+    });
+  });
+
+  test("エージェントを止められず、変更のコミットにも失敗したら、止められなかった理由に続けて書く", async () => {
+    // worktree の .git を壊し、git を失敗させる
+    const { t, error } = await runUnstoppable("echo a > a.txt; echo broken > .git");
+    expect(t?.error?.startsWith(`${error}。変更のコミットか差分の集計に失敗しました: git status `)).toBe(
+      true,
+    );
+    // 差分は 1 度も数えられていない
+    expect(t?.diff).toBeUndefined();
+    expect(t?.attempts[0]?.error).toBe(error);
+    expect(t?.attempts[0]?.endedAt).toBeDefined();
   });
 
   test("同じブランチがすでにあれば、そのタスクは error にして他は続ける", async () => {

@@ -779,17 +779,17 @@ describe("runProcess", () => {
       expect(isAlive(Number(await readFile(pidFile, "utf8")))).toBe(false);
     });
 
-    test("ログを開けず、起動も例外で失敗したら、その例外だけを返す", async () => {
+    test("ログを開けず、起動も例外で失敗したら、落ちずに両方の理由を返す", async () => {
       // 引数の NUL 文字は、spawn が起動の前に例外を投げる。ログの error を誰も受けないと、kantoku ごと落ちる
       const unhandled = vi.fn();
       process.on("uncaughtException", unhandled);
       try {
-        await expect(
-          runProcess(
-            { command: "true", args: ["a\0b"], shell: false },
-            opts({ logFile: path.join(dir, "no-such-dir", "out.log") }),
-          ),
-        ).rejects.toThrow(/null bytes/);
+        const res = await runProcess(
+          { command: "true", args: ["a\0b"], shell: false },
+          opts({ logFile: path.join(dir, "no-such-dir", "out.log") }),
+        );
+        expect(res.spawnError).toMatch(/null bytes/);
+        expect(res.logError).toMatch(/ENOENT/);
         await new Promise((r) => setTimeout(r, 100));
         expect(unhandled).not.toHaveBeenCalled();
       } finally {
@@ -797,22 +797,29 @@ describe("runProcess", () => {
       }
     });
 
-    test("起動が例外で失敗したら、開いたログを閉じる", async () => {
+    test.each([
+      { why: "NUL 文字", args: ["a\0b"], message: /null bytes/ },
+      { why: "長すぎる引数", args: ["x".repeat(4 * 1024 * 1024)], message: /E2BIG/ },
+    ])("起動が例外で失敗しても ($why)、spawnError を返し、開いたログを閉じる", async ({ args, message }) => {
       const logs: LogSink[] = [];
       const open = faultyLog({});
-      await expect(
-        runProcess(
-          { command: "true", args: ["a\0b"], shell: false },
-          opts({
-            openLog: (file) => {
-              const log = open(file);
-              logs.push(log);
-              return log;
-            },
-          }),
-        ),
-      ).rejects.toThrow(/null bytes/);
-      expect(logs.map((l) => l.destroyed)).toEqual([true]);
+      const onSpawn = vi.fn();
+      const res = await runProcess(
+        { command: "true", args, shell: false },
+        opts({
+          onSpawn,
+          openLog: (file) => {
+            const log = open(file);
+            logs.push(log);
+            return log;
+          },
+        }),
+      );
+      expect(res.spawnError).toMatch(message);
+      expect(res).toMatchObject({ exitCode: null, signal: null, timedOut: false, aborted: false });
+      expect(res.logError).toBeUndefined();
+      expect(onSpawn).not.toHaveBeenCalled();
+      expect(logs.map((l) => l.closed)).toEqual([true]);
     });
 
     test("appendLog は、書き込みが進まなければ待つのをやめて理由を返す", async () => {
@@ -1015,6 +1022,52 @@ describe("シグナルを送れないプロセス", () => {
       cleanUp(deny.real, pid);
     }
   });
+
+  test.skipIf(process.platform !== "linux")(
+    "イベントループが止まっている間に自分で終わったプロセスは、待つ期限を過ぎていても、その結果を返す",
+    async () => {
+      let pid = 0;
+      let blocked = false;
+      const go = path.join(dir, "go");
+      const closeGraceMs = 300;
+      /** 期限を過ぎ、プロセスも終わるまで、イベントループを止める */
+      const block = () => {
+        const started = Date.now();
+        writeFileSync(go, "");
+        const cell = new Int32Array(new SharedArrayBuffer(4));
+        while (Date.now() - started < closeGraceMs + 100 || (isAlive(pid) && Date.now() - started < 8_000)) {
+          Atomics.wait(cell, 0, 0, 10);
+        }
+        blocked = !isAlive(pid);
+      };
+      const deny = denyKill((target, signal) => {
+        if (signal === 0 || Math.abs(target) !== pid) return false;
+        // SIGKILL を送れなかった直後 (打ち切るまで待ち始めたとき) に止める
+        if (signal === "SIGKILL" && target < 0) setImmediate(block);
+        return true;
+      });
+      try {
+        const res = await runProcess(
+          sh(`echo one; while [ ! -e '${go}' ]; do sleep 0.05; done; echo two; exit 3`),
+          opts({
+            timeoutMs: 300,
+            killGraceMs: 100,
+            closeGraceMs,
+            onSpawn: (p) => {
+              pid = p;
+            },
+          }),
+        );
+        expect(blocked).toBe(true);
+        expect(res.unstopped).toBeUndefined();
+        expect(res.outputCut).toBeUndefined();
+        expect(res).toMatchObject({ exitCode: 3, timedOut: true, tail: "one\ntwo\n" });
+      } finally {
+        deny.restore();
+        cleanUp(deny.real, pid);
+      }
+    },
+  );
 
   test.skipIf(process.platform !== "linux")(
     "先頭が止まっても、グループにシグナルを送れない子が残っていれば、止めたことにしない",

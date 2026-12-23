@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { createWriteStream, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { finished, Writable } from "node:stream";
@@ -137,7 +137,7 @@ export interface ProcessResult {
   signal: NodeJS.Signals | null;
   timedOut: boolean;
   aborted: boolean;
-  /** 起動できなかったとき (コマンドが見つからない、ファイル記述子が足りない等) のエラー。起動したあとの失敗は入れない */
+  /** 起動できなかったとき (コマンドが見つからない、引数が長すぎる、ファイル記述子が足りない等) のエラー。起動したあとの失敗は入れない */
   spawnError?: string;
   /**
    * シグナルを送れない (権限が違うなど) プロセスがいて、止めたことを確かめられないまま結果を返すときの説明。
@@ -544,9 +544,6 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       openError = reasonOf(e, "ログを開けませんでした");
       log = discardSink();
     }
-    // 起動が例外で失敗すると、下の本来の受け手を付けないまま終わる。そのときに、後から届く
-    // 開く処理の失敗で kantoku ごと落ちないよう、先に空の受け手を付けておく
-    log.on("error", () => {});
     const events: unknown[] = [];
     const headEvents: unknown[] = [];
     let tail = "";
@@ -564,6 +561,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let strayKilled = false;
     let unstopped: string | undefined;
     let abandonTimer: NodeJS.Timeout | undefined;
+    let abandonCheck: NodeJS.Immediate | undefined;
     // 先頭が終わってグループを止めたあとは、もうシグナルを送らない。
     // グループが空になると番号が再利用され、別のプロセスグループに届くおそれがある
     let groupStopped = false;
@@ -575,7 +573,13 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       // グループのほかのメンバーに送れただけのこともあるので、先頭に送れるかは別に確かめる。
       // 子が止まったために先頭も終わることがあるので、しばらく待ってから打ち切る
       const code = failed ?? signalError(child.pid);
-      if (code) abandonTimer ??= setTimeout(() => abandon(code), closeGraceMs);
+      // イベントループが止まっていて期限を過ぎたときは、先頭の終了がもう届いていても、タイマーの方が先に呼ばれる。
+      // 自分で終わったものを止められなかったことにしないよう、届いているものを 1 度処理させてから (setImmediate) 打ち切る
+      if (code) {
+        abandonTimer ??= setTimeout(() => {
+          abandonCheck = setImmediate(() => abandon(code));
+        }, closeGraceMs);
+      }
     };
     let exit: Pick<ProcessResult, "exitCode" | "signal" | "spawnError"> | undefined;
 
@@ -643,9 +647,12 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         env: { ...process.env, ...spec.env },
       });
     } catch (e) {
-      // 引数が長すぎる (E2BIG)、NUL 文字が入っているなど、プロセスを作る前の失敗
-      log.destroy();
-      throw e;
+      // 引数が長すぎる (E2BIG)、NUL 文字が入っているなど、プロセスを作る前の失敗。
+      // 起動していない子に置き換え、EMFILE などと同じく、あとから error を届ける (ログを閉じる処理なども同じになる)
+      const failed = new ChildProcess();
+      const err = new Error(reasonOf(e, "プロセスを起動できませんでした"));
+      process.nextTick(() => failed.emit("error", err));
+      child = failed;
     }
     // error は、起動の失敗のほかに、child.kill がシグナルを送れなかったときにも届く (Node の仕様)。
     // pid があれば起動はできているので、終わったものとして扱わない (送れなかったことは killGroup の戻り値で扱う)。
@@ -765,6 +772,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       if (killTimer) clearTimeout(killTimer);
       if (closeTimer) clearTimeout(closeTimer);
       if (abandonTimer) clearTimeout(abandonTimer);
+      if (abandonCheck) clearImmediate(abandonCheck);
       opts.signal?.removeEventListener("abort", onAbort);
       const rest = outDecoder.end();
       appendTail(rest + errDecoder.end());
@@ -825,6 +833,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       if (abandonTimer) clearTimeout(abandonTimer);
+      if (abandonCheck) clearImmediate(abandonCheck);
       // 先頭が後始末をせずに終わり、まだ動いている子が残っていたことを記録してから止める。
       // 回収待ちのゾンビだけなら、止める処理は残っていないので数えない
       let state = child.pid === undefined ? "none" : groupState(child.pid);
