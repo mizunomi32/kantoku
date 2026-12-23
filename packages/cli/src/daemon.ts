@@ -39,6 +39,10 @@ export interface DaemonIo {
   signal?: AbortSignal;
   /** 呼び出し側が掛けている SIGINT / SIGTERM の処理を外す。フォアグラウンドの daemon が自分で受けるため */
   releaseSignals?: () => void;
+  /** 止めずに終わると残るプロセスを動かしている間、登録しておく (Io と同じ) */
+  holdProcesses?: (kill: () => void) => () => void;
+  /** 残った daemon.json を片付けない (ロックのファイルも作らない)。何も作らずに daemon を探すとき */
+  keepStale?: boolean;
   /** 待ち時間などの調整。テストや組み込みのためのもの */
   daemon?: DaemonHooks;
 }
@@ -75,6 +79,8 @@ export interface DaemonStartOptions {
   host?: string;
   port?: number;
   maxAgents?: number;
+  /** root のまま続けることを許した (--allow-root)。バックグラウンドの daemon にも伝える */
+  allowRoot?: boolean;
 }
 
 /** `kantoku daemon status --json` の出力 */
@@ -596,7 +602,7 @@ async function locate(repo: string, io: DaemonIo): Promise<Located> {
     if (found.kind !== "none" && found.kind !== "stale" && found.kind !== "invalid") return found;
     const { busy, changed, left } = found.kind === "none" ? {} : found;
     // 自分で消せたのなら、そのときロックを持っていたのは自分で、daemon はいない
-    if (found.kind !== "none" && !busy && !changed && !left) return found;
+    if (found.kind !== "none" && !io.keepStale && !busy && !changed && !left) return found;
     if (!busy && !changed && daemonLockHeld(repo) !== true) {
       // 確かめる直前に、daemon が公開したか、止まり終えたかもしれない。none なら、もう一度だけ読む
       const appeared = found.kind === "none" && (await readInfo(repo)) !== undefined;
@@ -618,14 +624,13 @@ async function locate(repo: string, io: DaemonIo): Promise<Located> {
 async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
   const info = await readInfo(repo);
   if (!info) return { kind: "none" };
-  if (impossiblePid(info.pid)) {
-    return { kind: "invalid", pid: info.pid, ...(await removeInfo(repo, info, 0)) };
-  }
+  // ロックは待たない (locate が見直す)
+  const clear = async () => (io.keepStale ? {} : await removeInfo(repo, info, 0));
+  if (impossiblePid(info.pid)) return { kind: "invalid", pid: info.pid, ...(await clear()) };
   const stale = async (): Promise<Located> => ({
     kind: "stale",
     pid: info.pid,
-    // ロックは待たない (locate が見直す)
-    ...(await removeInfo(repo, info, 0)),
+    ...(await clear()),
   });
   const { host, see, target } = approach(io, info);
   // アドレスがこのマシンのものでなくても、このマシンで動かした daemon のことがある (VPN や DHCP のアドレスがなくなった)。
@@ -789,7 +794,7 @@ export async function resolveDaemon(repo: string, io: DaemonIo): Promise<Resolve
     case "stale":
       return { kind: "none" };
     case "invalid":
-      return { kind: "none", note: invalidNote(found.pid, found.left) };
+      return { kind: "none", ...(io.keepStale ? {} : { note: invalidNote(found.pid, found.left) }) };
     case "remote":
       return { kind: "unusable", reason: remoteNote(found.info, found.reason) };
     case "unsure":
@@ -1074,11 +1079,21 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
   });
   // 止める合図は、起動の途中から daemon が自分で受ける (1 度目で実行を止めて終わり、2 度目でエージェントを強制終了する)。
   // 呼び出し側の処理を外すのは、付け終えてから。処理のない間があると、PID 1 ではシグナルが失われ、それ以外では既定の動作で落ちる
-  const release = stopOnSignals(starting, (signal, result) => {
-    if (result.forced) finish(1, `${signal} をもう一度受けたので、エージェントを強制終了して終わります`);
-    else if (result.error) failed(result.error);
-    else finish(0, `${signal} を受けて daemon を止めました`);
-  });
+  const release = stopOnSignals(
+    starting,
+    (signal, result) => {
+      if (result.forced) finish(1, `${signal} をもう一度受けたので、エージェントを強制終了して終わります`);
+      else if (result.error) failed(result.error);
+      else finish(0, `${signal} を受けて daemon を止めました`);
+    },
+    // エージェントが終わるまで 10 秒ほどかかることがある
+    (signal) =>
+      io.stdout(
+        logLine(
+          `${signal} を受けたので、daemon を止めています。動いている実行は中断します（もう一度 Ctrl-C か SIGTERM で強制終了）`,
+        ),
+      ),
+  );
   io.releaseSignals?.();
   let onAbort = () => {};
   try {
@@ -1132,6 +1147,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
     ...(opts.host !== undefined ? ["--host", opts.host] : []),
     ...(opts.port !== undefined ? ["--port", String(opts.port)] : []),
     ...(opts.maxAgents !== undefined ? ["--max-agents", String(opts.maxAgents)] : []),
+    ...(opts.allowRoot ? ["--allow-root"] : []),
   ];
   const [file, ...args] = command;
   if (!file) throw new Error("daemon を起動するコマンドが空です");
@@ -1139,10 +1155,11 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   await mkdir(kantokuDir(repo), { recursive: true });
   await ensureExcluded(repo, ".kantoku/");
   const logFile = daemonLogPath(repo);
-  const rel = path.join(".kantoku", DAEMON_LOG);
+  // --repo を使ったときやサブディレクトリからでも見つかるよう、絶対パスで見せる
+  const shownLog = visible(logFile);
   const opened = await openLog(logFile);
   if ("error" in opened) {
-    io.stderr(`エラー: ログ (${rel}) を開けません: ${opened.error}\n`);
+    io.stderr(`エラー: ログ (${shownLog}) を開けません: ${opened.error}\n`);
     return 1;
   }
   const log = opened.handle;
@@ -1151,6 +1168,8 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   let spawnError: Error | undefined;
   let child: ReturnType<typeof spawn>;
   let exited: Promise<void>;
+  let settled = false;
+  let unregister: (() => void) | undefined;
   try {
     // 端末を閉じても動き続けるよう、別のセッションで動かす。出力はログのファイルに足していく
     child = spawn(file, args, { cwd: repo, detached: true, stdio: ["ignore", log.fd, log.fd] });
@@ -1166,6 +1185,10 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
         spawnError = e;
         resolve();
       });
+    });
+    // 2 度目の Ctrl-C では、下の killChild が終わるのを待たない。別のセッションなので、止めなければ残る
+    unregister = io.holdProcesses?.(() => {
+      if (!settled && !exit && !spawnError) spawned.kill("SIGKILL");
     });
   } finally {
     await log.close();
@@ -1185,12 +1208,11 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   const fail = async (message: string) => {
     // 同時に起動したほかの daemon の行は見せない
     const tail = (await logLinesOf(logFile, logStart, pid, "loose")).slice(-10).join("\n");
-    io.stderr(`エラー: ${message}\n${tail ? `${rel} の最後:\n${tail.replace(/^/gm, "  ")}\n` : ""}`);
+    io.stderr(`エラー: ${message}\n${tail ? `${shownLog} の最後:\n${tail.replace(/^/gm, "  ")}\n` : ""}`);
     return 1;
   };
 
   const deadline = Date.now() + timeoutMs;
-  let settled = false;
   try {
     for (;;) {
       if (spawnError) {
@@ -1236,7 +1258,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
         // ログにはほかのプロセスの行も入るので、起動した daemon の pid が付いた行だけを選ぶ
         const notes = (await logLinesOf(logFile, logStart, pid, "only")).filter((l) => !l.includes(STARTED));
         if (notes.length) io.stderr(`${notes.join("\n")}\n`);
-        io.stdout(`${STARTED}: ${url}（pid ${info.pid}）\nログ: ${rel}\n`);
+        io.stdout(`${STARTED}: ${url}（pid ${info.pid}）\nログ: ${shownLog}\n`);
         return 0;
       }
       if (Date.now() >= deadline) {
@@ -1252,6 +1274,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
     // 待っている途中で失敗したとき (daemon.json を読めない、など) も、起動したプロセスを残さない。
     // 止めるのは、この CLI が起動して、まだ終わっていない子プロセスだけ (killChild は終わったものには何もしない)
     if (!settled) await killChild();
+    unregister?.();
   }
 }
 
@@ -1423,6 +1446,13 @@ interface Inspected {
   aborted?: boolean;
 }
 
+/** ログの場所の案内。--foreground の daemon は書かないので、ファイルがあるときだけ */
+async function logHint(repo: string): Promise<string> {
+  const file = daemonLogPath(repo);
+  const found = await lstat(file).catch(() => undefined);
+  return found?.isFile() ? `  バックグラウンドで起動した daemon のログ: ${visible(file)}\n` : "";
+}
+
 async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
   const found = await locate(repo, io);
   if (found.kind === "aborted") return { status: { running: false }, aborted: true };
@@ -1477,9 +1507,7 @@ async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
   if (!url) {
     return {
       status: { ...base, responding: false, activeRuns: [] },
-      text:
-        (found.kind === "alive" ? silentNote(info, target, found.confirmed) : "") +
-        `  ログ: ${path.join(".kantoku", DAEMON_LOG)}\n`,
+      text: (found.kind === "alive" ? silentNote(info, target, found.confirmed) : "") + (await logHint(repo)),
     };
   }
   const verified = {

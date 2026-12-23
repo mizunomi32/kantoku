@@ -1,4 +1,5 @@
 import type { DaemonHooks } from "./daemon.ts";
+import type { UserView } from "./root.ts";
 
 /** 待ち時間と回数。テストで短くできるようにまとめてある (単位はミリ秒) */
 export interface Timing {
@@ -64,6 +65,16 @@ export interface Io {
   timing?: Timing;
   /** 呼び出し側が掛けている SIGINT / SIGTERM の処理を外す。フォアグラウンドの daemon が自分で受けるため */
   releaseSignals?: () => void;
+  /**
+   * 止めずに終わると残るプロセスを動かしている間、登録しておく。kill は、すぐに (同期で) 止める関数。返り値で登録を外す。
+   * 登録している間は、端末が閉じても (SIGHUP) そのまま終わらず、signal を中断する。
+   * kill は、後始末を待たずに終わる直前 (2 度目の Ctrl-C と、想定していないエラー) に呼ぶ
+   */
+  holdProcesses?: (kill: () => void) => () => void;
+  /** 残った daemon.json を片付けない (ロックのファイルも作らない)。何も作らずに daemon を探すとき */
+  keepStale?: boolean;
+  /** 実効 uid とファイルの所有者。省略すると本物を使う (テストで差し替える) */
+  user?: UserView;
   /** daemon のコマンドの待ち時間などの調整。テストや組み込みのためのもの */
   daemon?: DaemonHooks;
 }

@@ -349,15 +349,44 @@ describe("startDaemon", () => {
     expect(await readDaemonFile(repo)).toBeUndefined();
   });
 
+  test("止め始めたことを伝えられなくても、止める", async () => {
+    const d = await start();
+    const stopped = new Promise<{ forced: boolean }>((resolve) => {
+      const off = stopOnSignals(
+        d,
+        (_s, result) => {
+          off();
+          resolve(result);
+        },
+        () => {
+          throw new Error("書けない");
+        },
+      );
+    });
+    process.emit("SIGTERM", "SIGTERM");
+    expect(await stopped).toEqual({ forced: false });
+    expect(await readDaemonFile(repo)).toBeUndefined();
+  });
+
   test("止めている間にもう一度シグナルが来たら、強制的に止める", async () => {
     const d = await start();
     let release = () => {};
     d.manager.shutdown = () => new Promise<void>((r) => (release = r));
     const results: { forced: boolean }[] = [];
-    const off = stopOnSignals(d, (_s, result) => results.push(result));
+    const began: string[] = [];
+    const off = stopOnSignals(
+      d,
+      (_s, result) => results.push(result),
+      (signal) => began.push(signal),
+    );
     try {
       process.emit("SIGINT", "SIGINT");
+      expect(began).toEqual(["SIGINT"]);
+      // 端末を閉じたときの SIGHUP は、急いで止めたいという意味ではない
+      process.emit("SIGHUP", "SIGHUP");
+      expect(results).toEqual([]);
       process.emit("SIGINT", "SIGINT");
+      expect(began).toEqual(["SIGINT"]);
       expect(results).toEqual([{ forced: true }]);
     } finally {
       off();

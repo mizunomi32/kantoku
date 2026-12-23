@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import {
   ConfigError,
   GitError,
+  killAllProcesses,
   MAX_CONCURRENCY,
   parseConfig,
   type RunRecord,
@@ -16,6 +17,7 @@ import {
 } from "@kantoku/core";
 import { formatEvent, formatRun, formatRunList, formatTable, runExitCode } from "./format.ts";
 import type { Io } from "./io.ts";
+import { receivingDir, repoPlaces, rootAllowed, rootRefusal } from "./root.ts";
 import { sanitize } from "./sanitize.ts";
 
 export type { Io, Timing } from "./io.ts";
@@ -61,6 +63,8 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --host <address>        daemon start: 待ち受ける IP アドレス（既定: 127.0.0.1。名前は不可）
   --port <n>              daemon start: 待ち受けるポート（既定: 空いているポート）
   --max-agents <n>        daemon start: 同時に動かすエージェントの上限（既定: 3）
+  --allow-root            init / run / clean / daemon start: root で、持ち主が root でないリポジトリでも続ける
+                          （付けないと、root のファイルを残さないよう、何もせずに終わる。KANTOKU_ALLOW_ROOT=1 でも同じ）
   -h, --help              このヘルプを表示する
   -v, --version           バージョンを表示する
 
@@ -68,7 +72,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   0  成功（run はすべてのタスクが成功）
   1  エラー（設定の誤り、git の失敗など）。daemon status は daemon が動いていないとき
   2  run で成功しなかったタスクがある
-  130  Ctrl-C で中断した。daemon に任せた run では、表示をやめただけで、実行の結果は表さない
+  130  Ctrl-C や SIGTERM、端末を閉じたこと（SIGHUP）で中断した。daemon に任せた run では、表示をやめただけで、実行の結果は表さない
 `;
 
 export const TEMPLATE = `# kantoku のタスクファイル
@@ -193,6 +197,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       host: { type: "string" },
       port: { type: "string" },
       "max-agents": { type: "string" },
+      "allow-root": { type: "boolean" },
     },
   });
   const [command, arg, ...rest] = positionals;
@@ -213,11 +218,21 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
   const resolve = (p: string) => path.resolve(io.cwd, p);
   const targetRepo = () => repoRoot(resolve(values.repo ?? "."));
 
+  const allowRoot = rootAllowed(values["allow-root"]);
+  /** ファイルを作るコマンドで、何かを作る前に確かめる。続けてはいけなければ、その理由 */
+  const refuseRoot = (places: () => Promise<string[]>) =>
+    allowRoot ? undefined : rootRefusal(places, argv, io.user);
+
   switch (command) {
     case "init": {
       const file = resolve(arg ?? "kantoku.yaml");
       if (await exists(file)) {
         err(`${path.relative(io.cwd, file)} はすでにあります\n`);
+        return 1;
+      }
+      const refusal = await refuseRoot(async () => [await receivingDir(file)]);
+      if (refusal) {
+        err(refusal);
         return 1;
       }
       await writeFile(file, TEMPLATE);
@@ -245,25 +260,38 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         return 0;
       }
 
+      const repo = await repoRoot(config.repo);
+      const refusal = await refuseRoot(() => repoPlaces(repo));
       if (!values.local) {
         const { runThroughDaemon } = await import("./run.ts");
         // 任せるのは、タスクファイルの repo を担当する daemon。カレントディレクトリのものではない
         const code = await runThroughDaemon({
-          repo: await repoRoot(config.repo),
+          repo,
           taskFile: file,
           text,
           ...(concurrency !== undefined ? { concurrency } : {}),
           detach: values.detach === true,
-          io,
+          // 動いている daemon に任せるだけなら、この CLI は何も作らないので、root でも断らない
+          // (daemon が root で動いていれば root のファイルができるが、それは daemon start で許したもの)
+          io: refusal ? { ...io, keepStale: true } : io,
+          localRefused: refusal !== undefined,
         });
         if (code !== undefined) return code;
-        if (values.detach) {
+        // 断るなら、daemon の起動や --detach を外すことを勧めても、それも断ることになる
+        if (values.detach && !refusal) {
           err(
             "エラー: daemon が動いていないので、--detach では実行できません。\n" +
               "  kantoku daemon start で起動するか、--detach を外してこの CLI の中で実行してください\n",
           );
           return 1;
         }
+      }
+
+      if (refusal) {
+        err(
+          `${refusal}  リポジトリの daemon を持ち主が動かしていれば（kantoku daemon start）、root の run も daemon に任せられます\n`,
+        );
+        return 1;
       }
 
       // Ctrl-C のときだけ、止めていることを伝える (止まるまで少しかかるため)
@@ -273,6 +301,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         }
       };
       io.signal?.addEventListener("abort", onAbort, { once: true });
+      const release = io.holdProcesses?.(() => killAllProcesses("SIGKILL"));
       const record = await runTasks(config, {
         taskFile: file,
         ...(io.signal ? { signal: io.signal } : {}),
@@ -280,7 +309,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           const line = formatEvent(e);
           if (line) err(`${timestamp()} ${line}\n`);
         },
-      }).finally(() => io.signal?.removeEventListener("abort", onAbort));
+      }).finally(() => {
+        release?.();
+        io.signal?.removeEventListener("abort", onAbort);
+      });
       out(`\n${formatRun(record)}\n`);
       return runExitCode(record);
     }
@@ -390,6 +422,12 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     case "clean": {
       if (!arg) throw new UsageError("実行 ID を指定してください: kantoku clean <runId>");
       const repo = await targetRepo();
+      // git が設定や ref のファイルを作り直すので、消すだけでも root のファイルが残る
+      const refusal = await refuseRoot(() => repoPlaces(repo));
+      if (refusal) {
+        err(refusal);
+        return 1;
+      }
       const store = await openStore(repo);
       try {
         const record = store?.getRun(arg);
@@ -436,13 +474,20 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         // 名前とゾーン付きのアドレスは、あとで daemon につなぐ先を 1 つに決められないので受け付けない
         const host = values.host === undefined ? undefined : hostOption(values.host);
         if (host && "error" in host) throw new UsageError(host.error);
+        const repo = await targetRepo();
+        const refusal = await refuseRoot(() => repoPlaces(repo));
+        if (refusal) {
+          err(refusal);
+          return 1;
+        }
         return await daemonStart(
-          await targetRepo(),
+          repo,
           {
             foreground: values.foreground === true,
             ...(host ? { host: host.host } : {}),
             ...(port !== undefined ? { port } : {}),
             ...(maxAgents !== undefined ? { maxAgents } : {}),
+            ...(allowRoot ? { allowRoot } : {}),
           },
           io,
         );

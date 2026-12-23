@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { describeFatal } from "../src/fatal.ts";
+import { attemptAll, describeFatal } from "../src/fatal.ts";
 import { hasControl } from "./helpers.ts";
 
 describe("describeFatal", () => {
@@ -33,4 +33,16 @@ describe("describeFatal", () => {
     expect(text).toMatch(/^予期しないエラーで終了します: 失敗\\x1b\[2J\nError: 失敗\\x1b\[2J\n\s+at /);
     expect(hasControl(text)).toBe(false);
   });
+});
+
+test("attemptAll は、どれかが失敗しても、残りを続ける", () => {
+  const done: number[] = [];
+  attemptAll([
+    () => done.push(1),
+    () => {
+      throw new Error("失敗");
+    },
+    () => done.push(3),
+  ]);
+  expect(done).toEqual([1, 3]);
 });
