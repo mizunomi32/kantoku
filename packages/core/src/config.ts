@@ -7,6 +7,9 @@ import { z } from "zod";
 export const MAX_TIMEOUT_MINUTES = 7 * 24 * 60;
 /** 1 つの実行で同時に動かすエージェントの数の最大。タスクファイル、API、CLI の --concurrency で同じ */
 export const MAX_CONCURRENCY = 32;
+/** 無人実行なので、claude の既定は編集を許す */
+export const DEFAULT_PERMISSION_MODE = "acceptEdits";
+export const DEFAULT_SANDBOX = "workspace-write";
 const TimeoutMinutes = z
   .number()
   .positive()
@@ -56,6 +59,20 @@ const AgentsSection = z.strictObject({
   command: CommandOptions.optional(),
 });
 
+const Retries = z.int().min(0).max(10);
+const Concurrency = z.int().min(1).max(MAX_CONCURRENCY);
+
+/** タスクの ID が重なっていないこと */
+function uniqueIds(tasks: { id: string }[], ctx: z.RefinementCtx): void {
+  const seen = new Set<string>();
+  tasks.forEach((t, i) => {
+    if (seen.has(t.id)) {
+      ctx.addIssue({ code: "custom", message: `タスク id "${t.id}" が重複しています`, path: [i, "id"] });
+    }
+    seen.add(t.id);
+  });
+}
+
 const TaskEntry = z.strictObject({
   id: TaskId,
   prompt: z.string().trim().min(1, "prompt を指定してください"),
@@ -63,7 +80,7 @@ const TaskEntry = z.strictObject({
   /** 作業後に worktree で実行する検証コマンド。終了コード 0 で合格 */
   verify: z.string().min(1).optional(),
   /** 検証に失敗したとき、または競合を解決しないまま終わったときの再試行回数 */
-  retries: z.int().min(0).max(10).optional(),
+  retries: Retries.optional(),
   timeoutMinutes: TimeoutMinutes.optional(),
   /** このタスクだけのエージェント設定 */
   agents: AgentsSection.optional(),
@@ -72,28 +89,17 @@ const TaskEntry = z.strictObject({
 export const TaskFileSchema = z.strictObject({
   repo: z.string().default("."),
   base: z.string().default("HEAD"),
-  concurrency: z.int().min(1).max(MAX_CONCURRENCY).default(3),
+  concurrency: Concurrency.default(3),
   defaults: z
     .strictObject({
       agent: AgentKind.default("claude"),
       verify: z.string().min(1).optional(),
-      retries: z.int().min(0).max(10).default(1),
+      retries: Retries.default(1),
       timeoutMinutes: TimeoutMinutes.default(30),
     })
     .prefault({}),
   agents: AgentsSection.prefault({}),
-  tasks: z
-    .array(TaskEntry)
-    .min(1, "tasks に 1 件以上のタスクを指定してください")
-    .superRefine((tasks, ctx) => {
-      const seen = new Set<string>();
-      tasks.forEach((t, i) => {
-        if (seen.has(t.id)) {
-          ctx.addIssue({ code: "custom", message: `タスク id "${t.id}" が重複しています`, path: [i, "id"] });
-        }
-        seen.add(t.id);
-      });
-    }),
+  tasks: z.array(TaskEntry).min(1, "tasks に 1 件以上のタスクを指定してください").superRefine(uniqueIds),
 });
 
 export type TaskFile = z.infer<typeof TaskFileSchema>;
@@ -193,6 +199,191 @@ export function parseConfig(text: string, baseDir: string): RunConfig {
     throw new ConfigError(`タスクファイルの内容が正しくありません\n${z.prettifyError({ issues })}`);
   }
   return resolveConfig(result.data, baseDir);
+}
+
+/** 記録に残す設定の大きさの上限 (バイト)。投入の本文の上限 (1 MiB) までのタスクファイルなら、普通は収まる */
+export const MAX_STORED_CONFIG_BYTES = 4 * 1024 * 1024;
+
+/** 設定が大きすぎて残せなかったことを示す記録 */
+const TOO_LARGE = JSON.stringify({ omitted: "too_large" });
+
+const PoolIndex = z.int().min(0);
+
+/**
+ * 記録に残す設定の形。既定値を埋めた RunConfig から、対象のリポジトリを除いたもの (リポジトリは移せるので、読むときに決める)。
+ * defaults などの共通の値は全部のタスクに入っているので、verify とエージェントの設定は別の配列に 1 度だけ入れ、
+ * タスクからは番号で指す。知らない項目は断る。新しい版が足した指定を無視して、違う動かし方をしないように
+ */
+const StoredConfig = z
+  .strictObject({
+    base: z.string(),
+    concurrency: Concurrency,
+    verify: z.array(z.string().min(1)),
+    claude: z.array(ClaudeOptions),
+    codex: z.array(CodexOptions),
+    command: z.array(CommandOptions),
+    tasks: z
+      .array(
+        z
+          .strictObject({
+            id: TaskId,
+            prompt: z.string().min(1),
+            agent: AgentKind,
+            retries: Retries,
+            timeoutMinutes: TimeoutMinutes,
+            verify: PoolIndex.optional(),
+            claude: PoolIndex,
+            codex: PoolIndex,
+            command: PoolIndex.optional(),
+          })
+          .refine((t) => t.agent !== "command" || t.command !== undefined, "agents.command.run がありません"),
+      )
+      .min(1)
+      .superRefine(uniqueIds),
+  })
+  .superRefine((c, ctx) => {
+    c.tasks.forEach((t, i) => {
+      for (const key of ["verify", "claude", "codex", "command"] as const) {
+        const index = t[key];
+        if (index !== undefined && index >= c[key].length) {
+          ctx.addIssue({ code: "custom", message: "指す先がありません", path: ["tasks", i, key] });
+        }
+      }
+    });
+  });
+
+/** 値を JSON にしたときの、およその文字数 (エスケープで増える分は数えない)。limit を超えたら、数えるのをやめる */
+function roughSize(value: unknown, limit: number): number {
+  if (typeof value === "string") return value.length + 3;
+  if (typeof value !== "object" || value === null) return 8;
+  let size = 2;
+  for (const key in value) {
+    if (!Array.isArray(value)) size += key.length + 3;
+    size += roughSize((value as Record<string, unknown>)[key], limit - size);
+    if (size > limit) break;
+  }
+  return size;
+}
+
+/**
+ * 記録に残す形にする。あとの版で既定値が変わっても同じ動かし方になるよう、起動するときに埋める既定値もここで埋める。
+ * MAX_STORED_CONFIG_BYTES を超えるなら、大きすぎたことだけを残す (実行は止めない)。
+ * 大きな文字列を作ってから調べると、それだけで長く止まったり失敗したりするので、大きさは組み立てながら数える
+ */
+export function encodeConfig({ base, concurrency, tasks }: RunConfig): string {
+  let room = MAX_STORED_CONFIG_BYTES;
+  const fits = (value: unknown) => {
+    room -= roughSize(value, room);
+    return room >= 0;
+  };
+  // 同じ値かは、中身を読まずに決める。文字列は値で、配列は参照で比べる (defaults の配列は、どのタスクでも同じもの)
+  const ids = new Map<unknown, number>();
+  const idOf = (value: unknown) => {
+    const id = ids.get(value) ?? ids.size;
+    ids.set(value, id);
+    return id;
+  };
+  /** 同じ中身の値を 1 度だけ入れる配列。put は番号を返し、入りきらなければ undefined */
+  const pool = <T extends object | string>() => {
+    const values: T[] = [];
+    const seen = new Map<string, number>();
+    const put = (value: T): number | undefined => {
+      const key =
+        typeof value === "string"
+          ? String(idOf(value))
+          : Object.entries(value)
+              .map(([k, v]) => `${k}:${idOf(v)}`)
+              .sort()
+              .join();
+      const found = seen.get(key);
+      if (found !== undefined) return found;
+      if (!fits(value)) return undefined;
+      seen.set(key, values.length);
+      return values.push(value) - 1;
+    };
+    return { values, put };
+  };
+  const pools = {
+    verify: pool<string>(),
+    claude: pool<ClaudeOptions>(),
+    codex: pool<CodexOptions>(),
+    command: pool<CommandOptions>(),
+  };
+  if (!fits(base)) return TOO_LARGE;
+  const stored: unknown[] = [];
+  for (const t of tasks) {
+    const { claude, codex, command } = t.agentOptions;
+    const entry = {
+      id: t.id,
+      prompt: t.prompt,
+      agent: t.agent,
+      retries: t.retries,
+      timeoutMinutes: t.timeoutMinutes,
+      ...(t.verify !== undefined ? { verify: pools.verify.put(t.verify) } : {}),
+      claude: pools.claude.put({ permissionMode: DEFAULT_PERMISSION_MODE, ...definedOnly(claude) }),
+      codex: pools.codex.put({ sandbox: DEFAULT_SANDBOX, ...definedOnly(codex) }),
+      ...(command ? { command: pools.command.put(command) } : {}),
+    };
+    if (room < 0 || !fits(entry)) return TOO_LARGE;
+    stored.push(entry);
+  }
+  // エスケープと UTF-8 で増える分は、上限の数倍までなので、作ってから確かめる
+  const text = JSON.stringify({
+    base,
+    concurrency,
+    verify: pools.verify.values,
+    claude: pools.claude.values,
+    codex: pools.codex.values,
+    command: pools.command.values,
+    tasks: stored,
+  });
+  return Buffer.byteLength(text) > MAX_STORED_CONFIG_BYTES ? TOO_LARGE : text;
+}
+
+/** 記録に設定がない理由が、大きすぎたことだったときのエラー */
+export const configTooLarge = () =>
+  new ConfigError(
+    `設定が大きすぎて、記録に残せませんでした（上限は ${MAX_STORED_CONFIG_BYTES / 1024 / 1024} MiB）。タスクファイルから kantoku run で実行してください`,
+  );
+
+/** encodeConfig で残した設定を読む。別の版が書いたものかもしれないので検証し直し、いまの版で使えなければ ConfigError */
+export function decodeConfig(text: string, repo: string): RunConfig {
+  if (text === TOO_LARGE) throw configTooLarge();
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new ConfigError("記録に残した設定を JSON として読めません");
+  }
+  const result = StoredConfig.safeParse(raw, { error: jaLocale.localeError });
+  if (!result.success) {
+    // どのタスクも同じ理由で使えないことがあるので、初めの数件だけを出す
+    const issues = result.error.issues
+      .slice(0, 5)
+      .map((issue) => ({ ...issue, message: oneLine(issue.message) }));
+    throw new ConfigError(
+      `記録に残した設定が、この版の kantoku では使えません\n${z.prettifyError({ issues })}`,
+    );
+  }
+  const { tasks, verify, claude, codex, command, ...rest } = result.data;
+  // 番号の指す先があることは、検証で確かめた。値は写さずに、タスクの間で共有する
+  return {
+    repo,
+    ...rest,
+    tasks: tasks.map((t) => ({
+      id: t.id,
+      prompt: t.prompt,
+      agent: t.agent,
+      ...(t.verify !== undefined ? { verify: verify[t.verify] as string } : {}),
+      retries: t.retries,
+      timeoutMinutes: t.timeoutMinutes,
+      agentOptions: {
+        claude: claude[t.claude] as ClaudeOptions,
+        codex: codex[t.codex] as CodexOptions,
+        ...(t.command !== undefined ? { command: command[t.command] as CommandOptions } : {}),
+      },
+    })),
+  };
 }
 
 /** タスクファイルの中身を読む。検証はしない (parseConfig に渡す) */

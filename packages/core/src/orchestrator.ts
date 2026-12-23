@@ -122,6 +122,8 @@ export interface PrepareOptions {
   baseCommit?: string;
   /** 投入ごとの印。同じ key の実行がもうあれば、登録せずに SubmissionExistsError を投げる */
   submission?: Submission;
+  /** 再実行なら、元の実行の ID */
+  rerunOf?: string;
   /** 実行の記録に入れる、このプロセスを見分ける値。省略すると、いまのプロセスから読む (daemon は daemon.lock の ID も入れる) */
   executor?: ExecutorMark;
 }
@@ -471,6 +473,8 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
     startedAt: now(),
     pid: process.pid,
     executor,
+    ...(opts.rerunOf !== undefined ? { rerunOf: opts.rerunOf } : {}),
+    config: snapshot,
     tasks: snapshot.tasks.map((t) => ({
       id: t.id,
       agent: t.agent,
@@ -666,6 +670,7 @@ export async function runTasks(config: RunConfig, opts: RunOptions): Promise<Run
       store,
       ...(opts.runId ? { runId: opts.runId } : {}),
       ...(baseCommit ? { baseCommit } : {}),
+      ...(opts.rerunOf !== undefined ? { rerunOf: opts.rerunOf } : {}),
     });
     record = await executeRun(prepared, { ...opts, store });
   } catch (e) {
