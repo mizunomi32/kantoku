@@ -60,13 +60,49 @@ describe("sightExecutor", () => {
     });
   });
 
-  test("マシンが再起動していれば、名前空間ごと終わっている", () => {
-    expect(look({ pid: 50, executor: { ...mark, bootId: "boot-b" } }, { 50: stat(50, "100") })).toMatchObject(
-      {
+  describe("同じ名前空間なのに、起動 ID が違うとき (マシンの再起動か、boot_id を差し替えるコンテナ)", () => {
+    const executor = { ...mark, bootId: "boot-b" };
+    test("同じ開始時刻のプロセスがいれば、動いているかもしれない", () => {
+      for (const pid of [1, 50]) {
+        expect(look({ pid, executor }, { [pid]: stat(pid, "100") })).toMatchObject({
+          state: "unsure",
+          why: "unverified",
+        });
+      }
+    });
+    test("プロセスがいないか、別のものなら、もういない。残ったエージェントは別に確かめる", () => {
+      expect(look({ pid: 50, executor })).toMatchObject({ state: "dead", namespaceGone: false });
+      expect(look({ pid: 50, executor }, { 50: stat(50, "777") })).toMatchObject({
+        state: "dead",
+        namespaceGone: false,
+      });
+      // PID 1 が別のプロセスなら、前の名前空間は終わっている
+      expect(look({ pid: 1, executor }, { 1: stat(1, "777") })).toMatchObject({
         state: "dead",
         namespaceGone: true,
-      },
-    );
+      });
+    });
+    test("/proc に見えないだけかもしれなければ、分からない", () => {
+      expect(look({ pid: 50, executor }, {}, { isAlive: () => true }).state).toBe("unsure");
+      expect(look({ pid: 1, executor })).toMatchObject({ state: "unsure", signaled: [] });
+    });
+  });
+
+  test("開始時刻を比べられなければ、pid の有無だけで決める (時刻の名前空間が違う、/proc が別の名前空間のもの)", () => {
+    const procs = { 50: stat(50, "777") };
+    const other = { ...self, timeNs: "time:[2]" };
+    const untrusted = { ...self, procTrusted: false };
+    for (const reader of [other, untrusted]) {
+      for (const executor of [mark, { ...mark, bootId: "boot-b" }]) {
+        expect(look({ pid: 50, executor }, procs, { self: reader })).toMatchObject({
+          state: "unsure",
+          why: "unverified",
+        });
+        // 開始時刻が同じに見えても、動いているとも言えない
+        const same = { 50: stat(50, "100") };
+        expect(look({ pid: 50, executor }, same, { self: reader }).state).toBe("unsure");
+      }
+    }
   });
 
   test("別のコンテナのものかもしれなければ、同じ pid が見えなくても、動いていないとはみなさない", () => {

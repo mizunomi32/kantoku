@@ -325,7 +325,7 @@ describe("findDaemon がつなぐ相手", () => {
     ["ネットワークの名前空間しか記録がなく、違う", { netNs: "net:[2]" }, NET],
     // 参照用のトークンがない前の版のファイルなら、送るのはすべての操作を許すトークンになる
     ["参照用のトークンがなく、ネットワークの名前空間が違う", { netNs: "net:[2]", readToken: undefined }, NET],
-    ["マシンが起動し直している", { ...here, bootId: "old" }, undefined],
+    ["マシンが起動し直している", { ...here, bootId: "old", startTime: "2" }, undefined],
     ["pid があり得ない", { pid: 0 }, undefined],
   ])("%s daemon には、トークンを送らない", async (_name, over, note) => {
     // 開始時刻 (22 番目の欄) が 1 のプロセス

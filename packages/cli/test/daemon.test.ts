@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { processAlive, Store, VERSION } from "@kantoku/core";
 import {
   acquireDaemonLock,
+  DaemonAlreadyRunningError,
   type DaemonInfo,
   type DaemonLock,
   DEFAULT_HOST,
@@ -32,6 +33,7 @@ import {
   parseStartTime,
   readDaemonFile,
   type Sight,
+  startDaemon,
   tryDaemonLock,
   writeDaemonFile,
 } from "@kantoku/daemon";
@@ -2404,12 +2406,31 @@ describe.skipIf(process.platform !== "linux")("pid の名前空間とマシン�
     },
   );
 
-  test("マシンの起動 ID が違えば、何も確かめずに残ったファイルとして片付ける", async () => {
-    // 開始時刻も名前空間も合い、pid のプロセスもある。それでも、再起動の前のプロセスはもうない
+  test("起動 ID が違っても、同じ名前空間に同じ開始時刻のプロセスがいれば、片付けない", async () => {
+    // boot_id を差し替えるコンテナで、/proc をマウントし直したとき。ロックを持たない前の版の daemon かもしれない
+    const daemon = await idle();
+    const info = {
+      ...fakeInfo(daemon.pid, 4321),
+      startTime: startOf(daemon.pid),
+      pidNs: me.pidNs,
+      bootId: "00000000-0000-0000-0000-000000000000",
+    };
+    await putFile(info);
+    const { kill, calls } = recordingKill();
+    for (const command of ["stop", "start"]) {
+      expect((await daemonCli([command], { kill })).code).toBe(1);
+      expect(await readDaemonFile(repo)).toEqual(info);
+    }
+    await expect(startDaemon({ repo, log: () => {} })).rejects.toThrow(DaemonAlreadyRunningError);
+    expect(await readDaemonFile(repo)).toEqual(info);
+    expect(calls).toEqual([]);
+  });
+
+  test("マシンの起動 ID が違い、その pid が別のプロセスなら、応答を確かめずに残ったファイルとして片付ける", async () => {
     const bystander = await idle();
     const stale = {
       ...fakeInfo(bystander.pid, 4321),
-      startTime: startOf(bystander.pid),
+      startTime: "1",
       pidNs: me.pidNs,
       bootId: "00000000-0000-0000-0000-000000000000",
     };
@@ -2657,13 +2678,16 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
 
   /** 実装とは別に書いた決め方。上から順に当てはめる */
   function expected(c: Case): Seen {
-    if (c.boot === "diff" && c.pid === "same") return "gone!";
     const see = expectedProcess(c);
     // ネットワークの名前空間が違えば、プロセスがどう見えても接続しない
-    return c.net === "diff" ? `${see}!` : see;
+    return c.net === "diff" || see === "gone" ? `${see}!` : see;
   }
   function expectedProcess(c: Case): Sight["process"] {
-    if (c.boot === "diff") return "hidden";
+    if (c.boot === "diff") {
+      if (c.pid !== "same" || !c.proc) return "hidden";
+      if (c.start === "absent") return "gone";
+      return c.start === "mismatch" && c.time !== "diff" ? "gone" : "hidden";
+    }
     // daemon.json に pid の名前空間があるのに、CLI のものと同じと言えない
     if (c.pid === "diff" || c.pid === "noSelf") return "hidden";
     // 応答で確かめられないので、同じ場所のプロセスだと記録から言えなければ、見えないものとして扱う
@@ -2692,8 +2716,11 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
       const here = c.boot === "same" && c.pid === "same";
       // その daemon のプロセスと言える (シグナルを送る) のは、プロセスの見え方に関わる違いが 1 つもなく、/proc を信用でき、開始時刻が同じときだけ
       if (got === "same") expect(!differs && c.proc && c.start === "match", where).toBe(true);
-      // 確かめずに片付けるのは、起動 ID が違い、pid の名前空間が同じと分かっているときだけ
-      if (got === "gone") expect(c.boot === "diff" && c.pid === "same", where).toBe(true);
+      // 応答を確かめずに片付けるのは、起動 ID が違い、pid の名前空間が同じと分かっていて、そのプロセスがないと /proc で分かるときだけ
+      if (got === "gone") {
+        const absent = c.start === "absent" || (c.start === "mismatch" && c.time !== "diff");
+        expect(c.boot === "diff" && c.pid === "same" && c.proc && absent, where).toBe(true);
+      }
       // pid だけで判断する (前の版のファイルの扱い) のは、開始時刻がなく、起動 ID・pid・ネットワークに違う値がないときだけ
       // (時刻の名前空間は、開始時刻を比べるときにだけ効く)
       if (got === "unknown") {
