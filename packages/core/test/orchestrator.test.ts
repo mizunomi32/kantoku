@@ -1936,17 +1936,32 @@ describe("ログの欠け", () => {
           mount.blocked++;
           open(fifo, "r", (_, fd) => (fd === undefined ? then() : close(fd, then)));
         };
+        /** 止めていた操作。戻したあとに終わるのを待たないと、テストの片付けの途中でディレクトリを作る */
+        const held: Promise<unknown>[] = [];
+        const holdMake = (...args: Parameters<typeof make>) => {
+          const callback = args.pop() as (...result: unknown[]) => void;
+          const { promise, resolve } = Promise.withResolvers<void>();
+          held.push(promise);
+          const done = (...result: unknown[]) => {
+            resolve();
+            callback(...result);
+          };
+          block(() => make(...([...args, done] as unknown as Parameters<typeof make>)));
+        };
+        const holdMakeAsync = (...args: Parameters<typeof makeAsync>) => {
+          const making = new Promise<void>(block).then(() => makeAsync(...args));
+          held.push(making.catch(() => {}));
+          return making;
+        };
         const spies = [
           vi
             .spyOn(fs, "mkdir")
             .mockImplementation(((...args: Parameters<typeof make>) =>
-              hangs(args[0]) ? block(() => make(...args)) : make(...args)) as typeof make),
-          vi.spyOn(fs.promises, "mkdir").mockImplementation((async (
-            ...args: Parameters<typeof makeAsync>
-          ) => {
-            if (atStart && hangs(args[0])) await new Promise<void>(block);
-            return makeAsync(...args);
-          }) as typeof makeAsync),
+              hangs(args[0]) ? holdMake(...args) : make(...args)) as typeof make),
+          vi
+            .spyOn(fs.promises, "mkdir")
+            .mockImplementation(((...args: Parameters<typeof makeAsync>) =>
+              atStart && hangs(args[0]) ? holdMakeAsync(...args) : makeAsync(...args)) as typeof makeAsync),
         ];
         syncBuiltinESMExports();
         try {
@@ -1955,6 +1970,7 @@ describe("ログの欠け", () => {
           mount.recover();
           for (const spy of spies) spy.mockRestore();
           syncBuiltinESMExports();
+          await Promise.all(held);
           if (writer !== undefined) fs.closeSync(writer);
         }
       };
