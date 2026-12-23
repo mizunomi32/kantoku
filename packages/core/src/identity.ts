@@ -117,9 +117,13 @@ export function ownStartTime(
  * - "other": その daemon のプロセスは、ここにはもうない。その pid にはシグナルを送らない
  * - "unknown": 比べるものがない (前の版や、/proc のない環境が書いたもの)。pid の有無と応答で判断する
  *
- * connect: ネットワークの名前空間が違えば false。読む側から見える同じアドレスとポートは、daemon のものではない (ほかの利用者が
+ * connect: 起動 ID かネットワークの名前空間が違えば false。読む側から見える同じアドレスとポートは、daemon のものではない (ほかの利用者が
  * 待ち受けているかもしれない) ので、トークンを送らない。応答で確かめられないので、process は値がそろっているときだけ "same" / "other" になる。
- * "gone" も、確かめる相手がもういないので false
+ * 起動 ID が違えば、ネットワークの名前空間の番号が同じでも false。番号は 1 つのカーネルの中でしか意味を持たず、別のマシンや
+ * 再起動の前のものと、たまたま同じになる。起動 ID を別に見せるコンテナがホストのネットワークを使っているときも、別のマシンと
+ * 見分けられないので、つながない (受け入れている制限)。"gone" は、起動 ID が違うときだけなので、いつも false
+ *
+ * otherBoot: 起動 ID が、両方にあって違う。つながない理由を伝えるため
  *
  * here: 起動 ID と pid の名前空間が、どちらも両方にあって同じ。同じマシンの、同じ pid の名前空間で動いた daemon と言える。
  * 「違うとは言えない」(どちらかにない) より強い。応答で確かめずに "same" / "other" を信じてよいのは、これが true のときだけ
@@ -127,6 +131,7 @@ export function ownStartTime(
 export interface Sight {
   process: "gone" | "hidden" | "same" | "other" | "unknown";
   connect: boolean;
+  otherBoot: boolean;
   here: boolean;
 }
 
@@ -145,7 +150,8 @@ export function sight(
   const here = samePidNs && info.bootId !== undefined && info.bootId === self.bootId;
   const seen = (process: Sight["process"]): Sight => ({
     process,
-    connect: process !== "gone" && !netDiffers,
+    connect: !bootDiffers && !netDiffers,
+    otherBoot: bootDiffers,
     here,
   });
   if (bootDiffers) {

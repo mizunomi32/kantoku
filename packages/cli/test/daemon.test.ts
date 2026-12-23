@@ -3205,6 +3205,7 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
     );
     // 起動 ID と pid の名前空間が、どちらも記録されていて同じ
     expect(got.here).toBe(c.boot === "same" && c.pid === "same");
+    expect(got.otherBoot).toBe(c.boot === "diff");
     return `${got.process}${got.connect ? "" : "!"}`;
   }
 
@@ -3220,8 +3221,8 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
   /** 実装とは別に書いた決め方。上から順に当てはめる */
   function expected(c: Case): Seen {
     const see = expectedProcess(c);
-    // ネットワークの名前空間が違えば、プロセスがどう見えても接続しない
-    return c.net === "diff" || see === "gone" ? `${see}!` : see;
+    // 起動 ID かネットワークの名前空間が違えば、プロセスがどう見えても接続しない
+    return c.boot === "diff" || c.net === "diff" ? `${see}!` : see;
   }
   function expectedProcess(c: Case): Sight["process"] {
     if (c.boot === "diff") {
@@ -3277,6 +3278,8 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
         expect(seen.endsWith("!"), where).toBe(true);
         if (got !== "gone" && got !== "hidden") expect(here, where).toBe(true);
       }
+      // 起動 ID が違えば、ネットワークの名前空間の番号がどうであっても、接続しない (番号は、同じカーネルの中でしか比べられない)
+      if (c.boot === "diff") expect(seen.endsWith("!"), where).toBe(true);
       // 起動 ID が違っても、pid の名前空間が同じと分からなければ、片付けない
       if (c.boot === "diff" && c.pid !== "same") expect(got, where).toBe("hidden");
       // 時刻の名前空間が違うか、/proc が別の名前空間のものなら、開始時刻で判断しない
@@ -3334,8 +3337,37 @@ describe.skipIf(process.platform !== "linux")("別のコンテナで動いてい
       pidNs: "pid:[1]",
       bootId: "00000000-0000-0000-0000-000000000000",
     };
-    await allRefuse(info, {}, "この CLI からは見えない場所");
+    await allRefuse(info, {}, "マシンの起動 ID がここと違う");
   });
+
+  // どちらも、同じポートで正しい pid を答える相手がいて、ネットワークの名前空間の番号も同じ
+  test.each([
+    ["別のマシンか別のコンテナ", { pidNs: "pid:[1]" }],
+    ["ホストの最初の pid の名前空間 (番号はどのマシンでも同じ)", {}],
+    ["参照用のトークンのない前の版", { pidNs: "pid:[1]", readToken: undefined }],
+  ])(
+    "起動 ID が違えば、ネットワークの名前空間の番号が同じでも、接続せず、トークンを送らない: %s",
+    async (_name, over) => {
+      const bystander = await idle();
+      const { info: served } = await fakeDaemon(1, bystander.pid);
+      const info = {
+        ...served,
+        readToken: FAKE_TOKEN,
+        startTime: startOf(bystander.pid),
+        ...me,
+        bootId: "00000000-0000-0000-0000-000000000000",
+        ...over,
+      };
+      const { procTrusted: _, ...file } = info;
+      await allRefuse(file, {}, "マシンの起動 ID がここと違う");
+      expect(await resolveDaemon(repo, { ...silent, daemon: { get: recordingGet } })).toMatchObject({
+        kind: "unusable",
+        reason: expect.stringContaining("マシンの起動 ID がここと違う"),
+      });
+      expect(gets).toEqual([]);
+      expect(isEnded(bystander.pid)).toBe(false);
+    },
+  );
 
   test.each([
     ["pid の名前空間も違う", { pidNs: "pid:[1]" }],
@@ -3406,7 +3438,7 @@ describe.skipIf(process.platform !== "linux")("別のコンテナで動いてい
       return { res: await running, started };
     }
 
-    test("起動 ID も pid の名前空間も違う daemon が応答するなら、片付けずに断る", async () => {
+    test("起動 ID も pid の名前空間も違い、そのポートで誰かが待ち受けているなら、トークンを送らず、片付けずに断る", async () => {
       const { info: served } = await fakeDaemon(1, process.pid);
       const info = {
         ...served,
@@ -3417,10 +3449,24 @@ describe.skipIf(process.platform !== "linux")("別のコンテナで動いてい
       const { res, started } = await foreground(info);
       expect(started).toBe(false);
       expect(res.code).toBe(1);
-      expect(res.stderr).toContain(
-        `daemon はもう動いています (pid ${process.pid}、http://127.0.0.1:${served.port})`,
-      );
+      expect(res.stderr).toContain("マシンの起動 ID がここと違う");
+      expect(res.stderr).toContain("起動しません");
+      expect(gets).toEqual([]);
       expect(await raw()).toEqual(info);
+    });
+
+    test("起動 ID も pid の名前空間も違っても、そのポートで誰も待ち受けていなければ、片付けて起動する (マシンごと再起動したコンテナ)", async () => {
+      const port = await closedPort();
+      const info = {
+        ...fakeInfo(process.pid, port),
+        startTime: "1",
+        pidNs: "pid:[1]",
+        bootId: "00000000-0000-0000-0000-000000000000",
+      };
+      const { res, started } = await foreground(info);
+      expect(started).toBe(true);
+      expect(res.code).toBe(0);
+      expect(gets.filter((g) => g.url.includes(`:${port}/`))).toEqual([]);
     });
 
     test("別のネットワークの名前空間で書かれたファイルには接続せず、片付けて起動する (再起動したコンテナ)", async () => {

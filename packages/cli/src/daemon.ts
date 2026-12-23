@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readFile } from "node:fs/promises";
-import { isIP } from "node:net";
+import { connect as connectTcp, isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -165,10 +165,11 @@ interface Target {
   fallbackUrl?: string;
   /**
    * 接続してはいけない理由。url の先にいるのは daemon ではない (トークンを別の相手に送ってしまう)。
+   * - "boot": daemon を起動したところの起動 ID が、ここと違う。別のマシンのものかもしれない
    * - "net": daemon は別のネットワークの名前空間で待ち受けている
    * - "address": 待ち受けているアドレスが、いまはこのマシンにない
    */
-  noConnect?: "net" | "address";
+  noConnect?: "boot" | "net" | "address";
 }
 
 /** つなぐ先のホスト */
@@ -235,6 +236,29 @@ async function probe(target: Target, io: DaemonIo, timeoutMs = HEALTH_TIMEOUT_MS
   if (first !== "missing") return first;
   if (target.fallbackUrl === undefined) return "no";
   const second = await ask(target.fallbackUrl);
+  return second === "missing" ? "no" : second;
+}
+
+/**
+ * つないではいけない相手のポートで、何かが待ち受けているか。TCP でつないで、何も送らずに (トークンも) 切る。
+ * 誰が待ち受けているかは分からないので、「そこにいない」("no") と言うためにだけ使う
+ */
+async function listening(target: Target, timeoutMs = HEALTH_TIMEOUT_MS): Promise<"yes" | "no" | "unknown"> {
+  const ask = (url: string) =>
+    new Promise<"yes" | "no" | "missing" | "unknown">((resolve) => {
+      const { hostname, port } = new URL(url);
+      const socket = connectTcp({ host: hostname.replace(/^\[|\]$/g, ""), port: Number(port || 80) });
+      const done = (answer: "yes" | "no" | "missing" | "unknown") => {
+        socket.destroy();
+        resolve(answer);
+      };
+      socket.setTimeout(timeoutMs, () => done("unknown"));
+      socket.once("connect", () => done("yes"));
+      socket.on("error", (e) => done(addressMissing(e) ? "missing" : refused(e) ? "no" : "unknown"));
+    });
+  const first = await ask(target.url);
+  if (first !== "missing") return first;
+  const second = target.fallbackUrl === undefined ? "missing" : await ask(target.fallbackUrl);
   return second === "missing" ? "no" : second;
 }
 
@@ -419,7 +443,10 @@ function approach(io: DaemonIo, info: DaemonInfo): { host: HostCheck; see: Sight
   const target: Target =
     host.kind !== "local"
       ? { info, url: urlOf(info.host, info.port), noConnect: "address" }
-      : { ...targetOf(info, host.connect), ...(see.connect ? {} : { noConnect: "net" }) };
+      : {
+          ...targetOf(info, host.connect),
+          ...(see.connect ? {} : { noConnect: see.otherBoot ? "boot" : "net" }),
+        };
   return { host, see, target };
 }
 
@@ -430,19 +457,20 @@ const onLoopback = (target: Target) => isLoopbackHost(new URL(target.url).hostna
  * 見るだけのコマンド (status・list・logs) が、daemon.json の daemon につないでよいか。よければ、つなぐ先の URL。
  * だめなら、つながずに記録を読めばよいだけなので、動いているかどうかまでは調べず、ファイルも片付けない。
  * - "address": このマシンのループバックではない (名前も含む)
+ * - "boot": 起動 ID が違う。ここから見える同じアドレスにいるのは、別の相手かもしれない
  * - "net": 別のネットワークの名前空間で待ち受けている。ここから見える同じアドレスにいるのは、別の相手
  * - "gone": もう動いていない (マシンが起動し直した、または、ここから見えるはずのプロセスがない)
  */
 export function readableUrl(
   info: DaemonInfo,
   io: DaemonIo,
-): { url: string } | { refused: "address" | "net" | "gone" } {
+): { url: string } | { refused: "address" | "boot" | "net" | "gone" } {
   if (impossiblePid(info.pid)) return { refused: "gone" };
   const { host, see, target } = approach(io, info);
   if (host.kind !== "local" || !onLoopback(target)) return { refused: "address" };
   if (target.noConnect) {
     const gone = see.process === "gone" || (see.here && see.process === "other");
-    return { refused: gone ? "gone" : "net" };
+    return { refused: gone ? "gone" : target.noConnect };
   }
   return { url: target.url };
 }
@@ -551,13 +579,14 @@ const signalable = (see: Sight) => see.process === "same" || see.process === "un
 
 /**
  * 動いているかどうかを言えない理由。
+ * - "boot": 起動 ID が違う daemon で、もういないとは確かめられない。接続しない
  * - "net": 別のネットワークの名前空間の daemon で、プロセスも確かめられない。接続しない
  * - "hidden": ここから見えない daemon が、応答しない
  * - "init": 名前空間の記録がない PID 1 の daemon が、応答しない
  * - "init-here": このコンテナの PID 1 として動いている daemon (開始時刻も同じ) が、応答しないか、接続できない。プロセスはある
  * - "unknown": 応答が、いるともいないとも言えなかった
  */
-type Unsure = "net" | "hidden" | "init" | "init-here" | "unknown";
+type Unsure = "boot" | "net" | "hidden" | "init" | "init-here" | "unknown";
 
 type RemoteReason = "other" | "zone" | "name";
 
@@ -649,7 +678,7 @@ async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
     // 応答では確かめられない。プロセスが見える場所で動いた daemon なら、見えないことが、もういない証拠になる
     if (see.process === "same" && info.pid === 1) return { kind: "unsure", info, target, why: "init-here" };
     if (ours) return await stale();
-    return { kind: "unsure", info, target, why: "net" };
+    return { kind: "unsure", info, target, why: target.noConnect === "boot" ? "boot" : "net" };
   }
   const answer = await probe(target, io);
   if (io.signal?.aborted) return { kind: "aborted" };
@@ -684,6 +713,7 @@ const remoteNote = (info: DaemonInfo, reason: RemoteReason) =>
   "  その daemon がもう動いていなければ、.kantoku/daemon.json を消してからやり直してください\n";
 
 const NO_CONNECT: Record<NonNullable<Target["noConnect"]>, (info: DaemonInfo) => string> = {
+  boot: () => "マシンの起動 ID がここと違う",
   net: () => "別のネットワークの名前空間で待ち受けている",
   address: (info) => `待ち受けているアドレス (${shownHostPort(info)}) が、いまはこのマシンにない`,
 };
@@ -713,6 +743,14 @@ const unsureNote = (found: Extract<Located, { kind: "unsure" }>) => {
         `daemon は、このコンテナの最初のプロセス (PID 1) として動いています（開始時刻が daemon.json と同じです）が、${target.noConnect ? `${NO_CONNECT[target.noConnect](info)}ので、接続しません` : `${target.url} が応答しません`}。\n` +
         `  ${target.noConnect ? "" : "起動の途中か、止まりかけています。"}PID 1 には決してシグナルを送らないので、CLI からは止められません。\n` +
         "  止めるには、コンテナを止めてください。ファイルは残しています\n"
+      );
+    case "boot":
+      return (
+        `.kantoku/daemon.json の daemon (pid ${info.pid}) は、マシンの起動 ID がここと違うので、接続しません（別のマシンか、起動 ID を別に見せるコンテナで動いているか、マシンを再起動する前のものです）。\n` +
+        `  ここから見える ${target.url} は、その daemon ではないかもしれません（別の相手にトークンを送らないため、確かめません）。\n` +
+        "  動いているかどうかは分からないので、何も止めず、ファイルも残しています。\n" +
+        "  コンテナで動かしているなら、そのコンテナの中で kantoku を実行してください。\n" +
+        "  その daemon を動かしたマシンやコンテナを確かめ、もう動いていなければ .kantoku/daemon.json を消してください\n"
       );
     case "net":
       return (
@@ -1030,8 +1068,15 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
   if (own && ownHost?.kind === "local" && ownSight?.process !== "gone") {
     const ownTarget = targetOf(own, ownHost.connect);
     // 別のネットワークの名前空間で書かれたファイルの相手には、接続しない (トークンを別の相手に送らないため)。
-    // そこの daemon には、どのみちここからは届かないので、「そこにいない」と分かったときと同じに扱う
-    const answer = ownSight?.connect === false ? "no" : await probe(ownTarget, io);
+    // そこの daemon には、どのみちここからは届かないので、「そこにいない」と分かったときと同じに扱う。
+    // 起動 ID が違うときは、ホストのネットワークを使うコンテナで動いていて、ここから届くことがある。トークンは送れないので、
+    // そのポートで誰も待ち受けていないときだけ「そこにいない」とする。誰かがいれば、その daemon かもしれないので片付けない
+    // (下の clearForStart が、確かめられない daemon として断る)
+    const answer = ownSight?.otherBoot
+      ? await listening(ownTarget)
+      : ownSight?.connect === false
+        ? "no"
+        : await probe(ownTarget, io);
     if (io.signal?.aborted) return interrupted();
     if (answer === "no") {
       const { busy, changed, left } = await removeInfo(repo, own);
