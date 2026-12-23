@@ -136,6 +136,7 @@ kantoku close 20261220-103502-7c1e
 | 作業をブランチに残せずに終わったタスクで、記録したコミットがどのブランチにもタグにもない worktree                        | 消す                 |
 | rebase、merge、am、cherry-pick、revert、bisect の途中の worktree（退避した変更が、Git の登録の中にだけあることがある）   | 消す                 |
 | submodule を初期化した worktree。手で消したものも含む（submodule のコミットは、worktree の登録の中にだけあることがある） | 中のコミットごと消す |
+| 初期化していない submodule の場所（中の `.git` を消したものも含む）に、無視されないファイルがある worktree               | 確かめずに消す       |
 | 無視されるディレクトリ（`node_modules` を除く）の中に、別のリポジトリがある worktree                                     | 中身ごと消す         |
 | 使っているプロセスがいる worktree（作業ディレクトリが中にあるか、中のファイルを開いているもの）                          | pid を警告して消す   |
 | 止められないプロセス（`sudo` で動くものなど）が残った試行の worktree。プロセスが終われば消せる                           | 警告して消す         |
@@ -159,7 +160,7 @@ kantoku close 20261220-103502-7c1e
 - 消しきれずに途中で失敗したときは、表示された原因（使っているプロセス、権限）を取り除いてから、もう一度 `--force` を付けて実行すると、残りを片付けます
 - 手で消した worktree は、上の表のものを除いて、登録だけを片付けます。ほかの worktree の登録には触れません（`git worktree prune` は行いません）
 - 次のものは見つけられず、`--force` なしでも worktree と一緒に消えます。残したいものは、先にコミットするか、外へ移してください
-  - 無視されるファイル（`.gitignore` にあるもの）と、`node_modules` の中のリポジトリ、`.git` のない形（bare）のリポジトリ
+  - 無視されるファイル（`.gitignore` にあるもの）と、`node_modules` の中のリポジトリ、`.git` のない形（bare）のリポジトリ、初期化していない submodule の場所の、無視されるディレクトリにあるリポジトリ
   - `git update-index --assume-unchanged` や `--skip-worktree` を付けたファイルの変更
   - reflog からしかたどれないコミット（`git reset` や `git commit --amend` の前のものなど）
   - 消す直前の確認から Git が消すまでの、わずかな間に作られた、ブランチのないコミット

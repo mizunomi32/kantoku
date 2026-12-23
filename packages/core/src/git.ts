@@ -1,4 +1,4 @@
-import { constants } from "node:buffer";
+import { constants, isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
@@ -272,8 +272,7 @@ export async function worktreeStatus(worktree: string, gitDir?: string): Promise
     args,
     gitDir ? worktreeEnv(worktree, gitDir) : undefined,
   );
-  const unopened = /^warning: could not open directory .*$/m.exec(stderr)?.[0];
-  if (unopened) throw new GitError(`開けないディレクトリがあります: ${unopened}`, { stderr });
+  checkOpened(stderr);
   const ignoredDirs: string[] = [];
   for (const line of stdout.split("\0")) {
     if (line === "") continue;
@@ -281,6 +280,12 @@ export async function worktreeStatus(worktree: string, gitDir?: string): Promise
     if (line.endsWith("/")) ignoredDirs.push(line.slice(3, -1));
   }
   return { dirty: false, ignoredDirs };
+}
+
+/** 追跡していないファイルを探した Git が、開けないディレクトリを飛ばしていたら (成功と警告だけになる)、例外を投げる */
+function checkOpened(stderr: string): void {
+  const unopened = /^warning: could not open directory .*$/m.exec(stderr)?.[0];
+  if (unopened) throw new GitError(`開けないディレクトリがあります: ${unopened}`, { stderr });
 }
 
 export const hasUncommittedChanges = async (worktree: string): Promise<boolean> =>
@@ -303,10 +308,13 @@ export async function dirtySubmodules(worktree: string, env?: NodeJS.ProcessEnv)
 
 /**
  * リポジトリがない (初期化していないか、.git を消された) のに、無視していないファイルがある submodule のパス。git status には出ない。
- * 空の索引で追跡していないファイルを探させる。リポジトリがあれば「パス/」とだけ出て、なければ中のファイルが出る
+ * 空の索引で追跡していないファイルを探させる。リポジトリがあれば「パス/」とだけ出て、なければ中のファイルが出る。
+ * 確かめられなければ例外を投げる
  */
-async function filledSubmodules(worktree: string, env?: NodeJS.ProcessEnv): Promise<string[]> {
+export async function filledSubmodules(worktree: string, env?: NodeJS.ProcessEnv): Promise<string[]> {
   const index = await git(worktree, ["ls-files", "-s", "-z"], env, {
+    // パスは UTF-8 とは限らない
+    encoding: "latin1",
     maxBuffer: constants.MAX_STRING_LENGTH,
   });
   // ぶつかったものは、版ごとに出る
@@ -314,11 +322,26 @@ async function filledSubmodules(worktree: string, env?: NodeJS.ProcessEnv): Prom
     ...new Set([...index.matchAll(/(?:^|\0)160000 \S+ \d\t([^\0]+)/g)].map((m) => m[1] as string)),
   ];
   if (!links.length) return [];
-  const args = ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", ...links];
+  const nameOf = (link: string) => Buffer.from(link, "latin1").toString();
+  // UTF-8 でないパスは引数で渡せないので、渡せないバイトを「?」にして広めに探し、下で選び直す
+  const specs = links.map((link) =>
+    isUtf8(Buffer.from(link, "latin1"))
+      ? `:(literal)${nameOf(link)}`
+      : `:(glob)${link.replace(/[^ -~]|[*?[\\]/g, "?")}/**`,
+  );
+  const args = ["ls-files", "--others", "--exclude-standard", "-z", "--", ...specs];
   // 索引のファイルがなければ、Git は空とみなす (読むだけなので、作りもしない)
-  const empty = { GIT_INDEX_FILE: path.join(tmpdir(), `kantoku-no-index-${randomUUID()}`) };
-  const files = (await git(worktree, args, { ...env, ...empty })).split("\0");
-  return links.filter((link) => files.some((f) => f.startsWith(`${link}/`) && f !== `${link}/`));
+  const empty = {
+    GIT_INDEX_FILE: path.join(tmpdir(), `kantoku-no-index-${randomUUID()}`),
+    // 利用者の環境にあると、上の :(literal) なども名前の一部とみなす
+    GIT_LITERAL_PATHSPECS: "0",
+  };
+  const { stdout, stderr } = await gitOutput(worktree, args, { ...env, ...empty }, { encoding: "latin1" });
+  const files = stdout.split("\0");
+  const filled = links.filter((link) => files.some((f) => f.startsWith(`${link}/`) && f !== `${link}/`));
+  // 1 つでも見つかっていれば、開けないディレクトリがあっても、見つかったほうを伝える
+  if (!filled.length) checkOpened(stderr);
+  return filled.map(nameOf);
 }
 
 /** git status の 1 行。submodule は「S...」の 4 文字、ふつうのファイルは「N...」。raw は、パスのバイト列 (UTF-8 とは限らない) を latin1 で読んだもの */

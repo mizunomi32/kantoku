@@ -1,7 +1,16 @@
 import type { Dirent } from "node:fs";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { branchHasMark, GitError, git, type RetryBudget, readingWorktrees, removeWorktree } from "./git.ts";
+import {
+  branchHasMark,
+  filledSubmodules,
+  GitError,
+  git,
+  type RetryBudget,
+  readingWorktrees,
+  removeWorktree,
+  worktreeEnv,
+} from "./git.ts";
 import { worktreePath } from "./orchestrator.ts";
 
 /** `git worktree list` の 1 件 */
@@ -479,6 +488,8 @@ export type LostWork =
   | { kind: "in-progress"; what: string }
   /** submodule を使っている。そのリポジトリは登録の中にあり、そこにしかないコミットがあるかもしれない */
   | { kind: "submodule" }
+  /** リポジトリのない submodule の場所に、無視していないファイルがある。git status にも出ず、git worktree remove も断らない */
+  | { kind: "submodule-files"; path: string }
   /** どのブランチにもタグにもないコミット */
   | { kind: "stranded"; commit: string }
   /** ディレクトリはもうないが、索引にステージした変更がある */
@@ -525,6 +536,10 @@ export async function lostWithRegistration(
     if ((await readdir(path.join(admin, "modules"))).length) return { kind: "submodule" };
   } catch (e) {
     if (!isMissing(e)) throw e;
+  }
+  if (state.kind === "normal") {
+    const [filled] = await filledSubmodules(state.dir, worktreeEnv(state.dir, admin));
+    if (filled !== undefined) return { kind: "submodule-files", path: filled };
   }
   const gitDir = `--git-dir=${admin}`;
   if (state.kind === "missing") {

@@ -104,6 +104,11 @@ async function registrationReason(
       };
     case "submodule":
       return SUBMODULE;
+    case "submodule-files":
+      return {
+        text: "リポジトリのない submodule の場所にファイルがあるので残します",
+        detail: `${sanitizeLine(lost.path)}。git status には出ないファイルです。残したいものを worktree の外へ移してから --force を付けてください。--force は、確かめずに消します`,
+      };
     case "staged":
       return {
         text: "ディレクトリはありませんが、ステージしたままの変更が登録に残っているので、登録を残します",

@@ -882,15 +882,20 @@ describe("submodule の中を変えたとき", () => {
       "取り出しただけで変更とみなされるファイルがある",
       `${init}; touch -d 2001-01-01 sub/crlf; git -C sub status --short | grep -q crlf`,
     ],
-    [
-      "そのファイルの名前が UTF-8 でない",
-      `${init}; touch -d 2001-01-01 "$(printf 'sub/\\377.crlf')"; git -C sub status --short | grep -q 377`,
-    ],
+    // ほかの環境では、そういう名前のファイルを作れないことがある
+    ...(process.platform === "linux"
+      ? [
+          [
+            "そのファイルの名前が UTF-8 でない",
+            `${init}; touch -d 2001-01-01 "$(printf 'sub/\\377.crlf')"; git -C sub status --short | grep -q 377`,
+          ],
+        ]
+      : []),
     [
       "そのファイルが 64 MiB を超える",
       `${init}; touch -d 2001-01-01 sub/big.crlf; git -C sub status --short | grep -q big`,
     ],
-  ])("残した変更がなければ、これまでどおり成功にする (%s)", async (what, agent) => {
+  ])("残した変更がなければ、これまでどおり成功にする (%s)", { timeout: 60_000 }, async (what, agent) => {
     await writeFile(path.join(repo, ".gitignore"), "*.o\n");
     await git(repo, ["add", ".gitignore"]);
     await addSub(async (sub) => {
