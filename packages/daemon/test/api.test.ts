@@ -429,13 +429,17 @@ describe("daemon の API", () => {
       sockets.push(socket);
       const state = { socket, received: "", closed: false };
       socket.on("error", () => {});
-      socket.on("close", () => {
-        state.closed = true;
+      // 切れたら、起きないことを待ち続けずに先へ進み、確認で失敗させる
+      const closed = new Promise<void>((resolve) => {
+        socket.on("close", () => {
+          state.closed = true;
+          resolve();
+        });
       });
-      await new Promise<void>((resolve) => socket.once("connect", () => resolve()));
+      await Promise.race([closed, new Promise<void>((resolve) => socket.once("connect", () => resolve()))]);
       if (request !== undefined) {
         // 応答の始まりだけを受け取って、読むのをやめる
-        await new Promise<void>((resolve) => {
+        const answered = new Promise<void>((resolve) => {
           socket.once("data", (data) => {
             socket.pause();
             state.received = String(data);
@@ -443,6 +447,7 @@ describe("daemon の API", () => {
           });
           socket.write(request);
         });
+        await Promise.race([closed, answered]);
         expect(state.received).toContain(" 200 ");
       }
       return state;
