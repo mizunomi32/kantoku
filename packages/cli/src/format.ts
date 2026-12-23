@@ -69,11 +69,12 @@ const LOG_STATE_LABEL = {
 
 /**
  * 端末の表示を乱す文字を、見える形 (\u{...}) に替える。C0・C1 の制御文字 (改行やエスケープを含む) と、
- * 文字の向きを変える制御文字が対象。ログの理由は OS やライブラリのエラー文から作るので、中身を信じない
+ * 文字の向きを変える制御文字が対象。ログの理由は OS やライブラリのエラー文から作るので、中身を信じない。
+ * keepNewline なら、改行 (LF) だけはそのまま残す (何行にもなるエラーの文を、行のまま表示するため)
  */
-export function visible(text: string): string {
+export function visible(text: string, opts: { keepNewline?: boolean } = {}): string {
   const unsafe = (cp: number) =>
-    cp <= 0x1f ||
+    (cp <= 0x1f && !(opts.keepNewline && cp === 0x0a)) ||
     (cp >= 0x7f && cp <= 0x9f) ||
     cp === 0x061c ||
     cp === 0x200e ||
@@ -118,7 +119,8 @@ export function formatRun(run: RunRecord): string {
   const problems = run.tasks.filter((t) => t.error);
   if (problems.length) {
     lines.push("", "エラー:");
-    for (const t of problems) lines.push(`  ${t.id}: ${t.error}`);
+    // エラーの文にも、ログの理由や外のコマンドのメッセージが入る。改行は残し、ほかの制御文字は見える形にする
+    for (const t of problems) lines.push(`  ${t.id}: ${visible(t.error ?? "", { keepNewline: true })}`);
   }
 
   // 書き込みに失敗しただけならタスクの結果は変わらないので、黙って成功に見せないよう、ここで示す。
@@ -188,7 +190,7 @@ export function formatEvent(e: OrchestratorEvent): string | undefined {
         e.diff && e.diff.files > 0
           ? `（${e.diff.files} files +${e.diff.insertions} -${e.diff.deletions}）`
           : "";
-      const error = e.error ? `: ${e.error}` : "";
+      const error = e.error ? `: ${visible(e.error, { keepNewline: true })}` : "";
       return `[${e.taskId}] ${STATUS_LABEL[e.status]}${diff}${error}`;
     }
     case "run.finished":

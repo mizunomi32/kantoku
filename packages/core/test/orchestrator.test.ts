@@ -1169,6 +1169,131 @@ describe("createSlots", () => {
 });
 
 describe("ログの欠け", () => {
+  const UNRECORDED_LOSS = "ログが欠けたことを記録することもできないため、この試行をエラーにします";
+  const UNRECORDED_CUT = "出力を読むのを打ち切ったことを記録することもできないため、この試行をエラーにします";
+  const CHILD_LEFT = "別のプロセスグループに移った子が出力を開いたまま残っています";
+  /** ログが欠けたと分かった時点の記録 (ログの状態だけの更新) を、決めた状態のときだけ失敗させる保存先 */
+  const unrecordingStore = (state: "incomplete" | "cut") => {
+    class UnrecordingStore extends Store {
+      override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+        const log = args[3].agentLog ?? args[3].verifyLog;
+        const atTheMoment = !("agentExitCode" in args[3]) && !("verifyExitCode" in args[3]);
+        if (log?.state === state && atTheMoment) throw new Error("database or disk is full");
+        super.updateAttempt(...args);
+      }
+    }
+    return new UnrecordingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  };
+  const killEscaped = async (pidFile: string) => {
+    try {
+      process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+    } catch {
+      // すでに終わっている
+    }
+  };
+
+  test("プロセスが終わったあとの失敗を記録できないときは、止めたとは書かず、試行をエラーにすると書く", async () => {
+    // 閉じるときの失敗は、エージェントが正常に終わったあとに分かる。止めるプロセスはない
+    const store = unrecordingStore("incomplete");
+    try {
+      const { record } = await run(config([task("a", "echo a > a.txt; echo out")]), {
+        store,
+        openLog: faultyLog({ close: true }),
+      });
+      const t = record.tasks[0];
+      const a = t?.attempts[0];
+      expect(a).toMatchObject({ agentExitCode: 0, agentLog: { state: "incomplete" } });
+      expect(a?.agentLog?.reason).toMatch(/EIO/);
+      expect(t?.status).toBe("error");
+      expect(t?.error).toBe(
+        `ログを書き込めません: ${a?.agentLog?.reason}。${UNRECORDED_LOSS}: database or disk is full`,
+      );
+      expect(t?.error).not.toContain("止め");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("起動できず、ログも開けず、そのことも記録できないときは、起動の失敗も含めてすべての理由を残す", async () => {
+    const missing = {
+      ...adapters,
+      command: {
+        ...adapters.command,
+        command: () => ({ command: "/no/such/agent", args: [], shell: false }),
+      },
+    };
+    const store = unrecordingStore("incomplete");
+    try {
+      const record = await runTasks(config([task("a", "true")]), {
+        taskFile: "k.yaml",
+        runId: "run-1",
+        store,
+        adapters: missing,
+        openLog: faultyLog({ open: true }),
+      });
+      const t = record.tasks[0];
+      const a = t?.attempts[0];
+      expect(a?.agentLog?.reason).toMatch(/EACCES/);
+      const rest = `ログを書き込めません: ${a?.agentLog?.reason}。${UNRECORDED_LOSS}: database or disk is full`;
+      expect(t?.status).toBe("error");
+      expect(t?.error).toMatch(/^エージェントを起動できません: spawn \/no\/such\/agent ENOENT。/);
+      expect(t?.error?.endsWith(rest)).toBe(true);
+      // 試行の履歴でも、起動の失敗をログの失敗で上書きしない
+      expect(a?.error).toBe(`spawn /no/such/agent ENOENT。${rest}`);
+    } finally {
+      store.close();
+    }
+  });
+
+  test.skipIf(!hasSetsid)(
+    "出力を読むのを打ち切ったことを記録できないときは、打ち切った原因と記録の失敗を書く",
+    async () => {
+      const pidFile = path.join(repo, "..", `escaped-unrec-cut-${path.basename(repo)}.pid`);
+      const store = unrecordingStore("cut");
+      try {
+        const { record } = await run(config([task("a", `echo a > a.txt; ${escapedChild(pidFile)}`)]), {
+          store,
+        });
+        expect(record.tasks[0]?.error).toBe(
+          `出力を最後まで読めません: ${CHILD_LEFT}。${UNRECORDED_CUT}: database or disk is full`,
+        );
+        expect(record.tasks[0]?.attempts[0]?.agentLog).toEqual({ state: "cut", reason: CHILD_LEFT });
+      } finally {
+        store.close();
+        await killEscaped(pidFile);
+      }
+    },
+  );
+
+  test.skipIf(!hasSetsid)(
+    "書き込みの失敗を記録できず、そのあとで出力の読み取りも打ち切ったときは、どちらの失敗も書く",
+    async () => {
+      const pidFile = path.join(repo, "..", `escaped-unrec-loss-${path.basename(repo)}.pid`);
+      const store = unrecordingStore("incomplete");
+      try {
+        const { record, events } = await run(
+          config([task("a", `echo a > a.txt; ${escapedChild(pidFile)}; echo out; sleep 30`)]),
+          { store, openLog: faultyLog({ writeAfter: 0 }) },
+        );
+        const t = record.tasks[0];
+        const lost = logEvents(events)[0];
+        const writeError = lost?.type === "task.log" ? lost.reason : "";
+        expect(writeError).toMatch(/ENOSPC/);
+        // 打ち切りの記録はできているが、記録できなかったのは書き込みの失敗の方。それを落とさない
+        expect(t?.error).toBe(
+          `出力を最後まで読めません: ${CHILD_LEFT}。ログを書き込めません: ${writeError}。${UNRECORDED_LOSS}: database or disk is full`,
+        );
+        expect(t?.attempts[0]?.agentLog).toEqual({
+          state: "cut",
+          reason: `${CHILD_LEFT}（ログの書き込みにも失敗しました: ${writeError}）`,
+        });
+      } finally {
+        store.close();
+        await killEscaped(pidFile);
+      }
+    },
+  );
+
   const isAgentLog = (file: string) => file.endsWith(".agent.log");
   const isVerifyLog = (file: string) => file.endsWith(".verify.log");
   const logEvents = (events: OrchestratorEvent[]) => events.filter((e) => e.type === "task.log");
@@ -1262,10 +1387,29 @@ describe("ログの欠け", () => {
     await writeFile(path.join(repo, ".kantoku", "runs", "run-1"), "");
     const { record } = await run(config([task("a", "echo a > a.txt")]));
     expect(record.tasks[0]?.status).toBe("passed");
+    // 理由には、置き場を作れなかったこと (mkdir の失敗) を残す。ファイルを開く失敗だけを残すと、原因が分からない
     expect(record.tasks[0]?.attempts[0]?.agentLog).toEqual({
       state: "incomplete",
-      reason: expect.stringMatching(/ENOTDIR/),
+      reason: expect.stringMatching(/^ログの置き場を作れません: ENOTDIR.*mkdir/),
     });
+  });
+
+  test("ログの置き場が後からできれば、次の試行からはログを書く", async () => {
+    const blocker = path.join(repo, ".kantoku", "runs", "run-1");
+    await mkdir(path.dirname(blocker), { recursive: true });
+    await writeFile(blocker, "");
+    // 1 回目の検証で、置き場をふさいでいるファイルを消して不合格にする
+    const { record } = await run(
+      config([
+        task("a", "echo x >> a.txt; echo out", {
+          verify: `rm -f ${q(blocker)}; test "$(wc -l < a.txt)" -ge 2`,
+          retries: 1,
+        }),
+      ]),
+    );
+    expect(record.tasks[0]?.status).toBe("passed");
+    expect(record.tasks[0]?.attempts.map((a) => a.agentLog?.state)).toEqual(["incomplete", "complete"]);
+    expect(await readFile(attemptLogPath(repo, "run-1", "a", 2, "agent"), "utf8")).toBe("out\n");
   });
 
   test("検証のログを閉じるときに失敗しても、検証の結果は変えない", async () => {
@@ -1374,11 +1518,11 @@ describe("ログの欠け", () => {
       expect(record.status).toBe("completed");
       const t = record.tasks[0];
       expect(t?.status).toBe("error");
-      expect(t?.error).toMatch(/ログを書き込めません: .*ENOSPC/);
-      expect(t?.error).toContain(
-        "記録することもできないため、プロセスを止めました: database or disk is full",
-      );
       const a = t?.attempts[0];
+      expect(a?.agentLog?.reason).toMatch(/ENOSPC/);
+      expect(t?.error).toBe(
+        `ログを書き込めません: ${a?.agentLog?.reason}。${UNRECORDED_LOSS}: database or disk is full`,
+      );
       expect(a?.error).toBe(t?.error);
       expect(a).not.toHaveProperty("verifyExitCode");
       expect(a?.agentLog).toEqual({ state: "incomplete", reason: expect.stringMatching(/ENOSPC/) });
@@ -1461,8 +1605,14 @@ describe("ログの欠け", () => {
         },
       );
       expect(record.tasks[0]?.status).toBe("error");
-      expect(record.tasks[0]?.error).toMatch(/ログを書き込めません: .*EACCES.*database or disk is full/);
-      expect(record.tasks[0]?.attempts[0]?.verifyLog?.state).toBe("incomplete");
+      const a = record.tasks[0]?.attempts[0];
+      expect(a?.verifyLog).toEqual({ state: "incomplete", reason: expect.stringMatching(/EACCES/) });
+      // 検証は起動していないので、止めたとは書かない。時間切れの理由も残す
+      expect(record.tasks[0]?.error).toBe(
+        "検証コマンドが、試行の時間上限 (0.01 分) までに終わりませんでした。" +
+          `ログを書き込めません: ${a?.verifyLog?.reason}。${UNRECORDED_LOSS}: database or disk is full`,
+      );
+      expect(a?.error).toBe(record.tasks[0]?.error);
     } finally {
       store.close();
     }

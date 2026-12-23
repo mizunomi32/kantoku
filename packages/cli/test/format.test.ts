@@ -206,6 +206,17 @@ describe("formatEvent", () => {
     );
   });
 
+  test("タスクのエラーの文も、改行を残して、ほかの制御文字を見える形にする", () => {
+    const error = "1 行目\x1b[2J\n2 行目\r\u202e\x07";
+    const shown = "1 行目\\u{001b}[2J\n2 行目\\u{000d}\\u{202e}\\u{0007}";
+    expect(formatEvent({ ...meta, type: "task.finished", taskId: "a", status: "error", error })).toBe(
+      `[a] エラー: ${shown}`,
+    );
+    const bad = run.tasks[1] as RunRecord["tasks"][number];
+    expect(formatRun({ ...run, tasks: [{ ...bad, error }] })).toContain(`  bad: ${shown}`);
+    expect(visible("a\nb\tc", { keepNewline: true })).toBe("a\nb\\u{0009}c");
+  });
+
   test("visible は C0・C1 の制御文字と向きを変える制御文字だけを替える", () => {
     expect(visible("ふつうの文 ok 🙂")).toBe("ふつうの文 ok 🙂");
     expect(visible("\0\t\x7f\x85\x9b")).toBe("\\u{0000}\\u{0009}\\u{007f}\\u{0085}\\u{009b}");

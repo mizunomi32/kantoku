@@ -122,7 +122,8 @@ export interface RunProcessOptions {
   onSpawn?: (pid: number) => void;
   /**
    * ログが最後までそろっていないと分かった時点で呼ばれる (結果を返すより前)。
-   * 書き込みの失敗 (incomplete) は 1 回だけ、読むのをやめたこと (cut) も 1 回だけ知らせる。
+   * 書き込みの失敗 (incomplete) は 1 回だけ知らせる。読むのをやめたこと (cut) は、やめたときに知らせ、そのあとで
+   * 書き込みにも失敗したら、両方の原因を入れてもう 1 回知らせる。cut のあとに incomplete を知らせることはない。
    * 同期の関数を渡す (Promise を返しても待たない)。ここで例外が出たら、知らせを記録できなかったものとして扱う。ログも記録も書けないまま動かし続けないよう、
    * プロセスグループを止め (時間切れと同じ止め方)、理由を logRecordError に入れて返す
    */
@@ -153,6 +154,8 @@ export interface ProcessResult {
    * まだ動いていれば、プロセスは止めている
    */
   logRecordError?: string;
+  /** logRecordError のとき、記録できなかった知らせ (最初に失敗したもの) */
+  logRecordIssue?: LogIssue;
   /**
    * 先頭のプロセスが終わったあと closeGraceMs 待っても出力が閉じず、読むのをやめたとき true。
    * ログの書き込みが進まず、読むのを止めたまま打ち切ったときも true (このときは logError も付く)。
@@ -489,6 +492,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     let outputCut = false;
     let outputCutReason: string | undefined;
     let logRecordError: string | undefined;
+    let logRecordIssue: LogIssue | undefined;
     let strayKilled = false;
     // 先頭が終わってグループを止めたあとは、もうシグナルを送らない。
     // グループが空になると番号が再利用され、別のプロセスグループに届くおそれがある
@@ -504,15 +508,23 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       } catch (e) {
         // ログが欠けたことを記録できない。記録も壊れているなら、結果も残せないので、動かし続けずに止める
         // (先頭がもう終わっていれば、止めるものはない)
-        logRecordError ??= reasonOf(e, "ログの状態を記録できませんでした");
+        // 覚えるのは、最初に記録できなかった知らせ。エラーの文は、記録できなかったものから組み立てる
+        if (logRecordError === undefined) {
+          logRecordError = reasonOf(e, "ログの状態を記録できませんでした");
+          logRecordIssue = issue;
+        }
         stop();
       }
     };
-    /** ログの書き込みに失敗した。最初の 1 回だけ覚えて知らせる */
+    /**
+     * ログの書き込みに失敗した。最初の 1 回だけ覚えて知らせる。
+     * 読むのをやめた (cut) あとなら、弱い状態 (incomplete) では知らせず、両方の原因を入れた cut を知らせ直す
+     */
     const lost = (reason: string) => {
       if (logError) return;
       logError = reason;
-      report({ state: "incomplete", reason });
+      if (outputCutReason === undefined) report({ state: "incomplete", reason });
+      else report({ state: "cut", reason: cutLogReason(outputCutReason, reason) });
     };
     /** 出力を読むのをやめた。原因を覚え、ログの書き込みの失敗と重なっていれば、両方を理由に入れて知らせる */
     const cut = (cause: string) => {
@@ -631,6 +643,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         ...(logError ? { logError } : {}),
         ...(recordError ? { recordError } : {}),
         ...(logRecordError ? { logRecordError } : {}),
+        ...(logRecordIssue ? { logRecordIssue } : {}),
         ...(outputCut ? { outputCut } : {}),
         ...(outputCutReason ? { outputCutReason } : {}),
         ...(strayKilled ? { strayKilled } : {}),

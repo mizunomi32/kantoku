@@ -607,6 +607,66 @@ describe("runProcess", () => {
       expect(issues).toEqual([{ state: "incomplete", reason: res.logError }]);
     });
 
+    test.skipIf(!hasSetsid)(
+      "読むのをやめたあとで閉じるのに失敗しても、弱い状態 (incomplete) では知らせず、両方の原因を入れた cut を知らせ直す",
+      async () => {
+        const pidFile = path.join(dir, "cut-close.pid");
+        const { issues, onLogIssue } = collect();
+        const res = await runProcess(
+          sh(`echo out; ${escapedChild(pidFile)}; exit 0`),
+          opts({ closeGraceMs: 300, onLogIssue, openLog: faultyLog({ close: true }) }),
+        );
+        try {
+          expect(res).toMatchObject({ outputCut: true, outputCutReason: OUTPUT_CUT_REASON });
+          expect(res.logError).toMatch(/EIO/);
+          expect(issues).toEqual([
+            { state: "cut", reason: OUTPUT_CUT_REASON },
+            {
+              state: "cut",
+              reason: `${OUTPUT_CUT_REASON}（ログの書き込みにも失敗しました: ${res.logError}）`,
+            },
+          ]);
+        } finally {
+          try {
+            process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+          } catch {
+            // すでに終わっている
+          }
+        }
+      },
+    );
+
+    test.skipIf(!hasSetsid)(
+      "書き込みの失敗を記録できず、そのあとで読むのもやめたときは、記録できなかった方の知らせを返す",
+      async () => {
+        const pidFile = path.join(dir, "unrecorded.pid");
+        const issues: LogIssue[] = [];
+        const res = await runProcess(
+          sh(`${escapedChild(pidFile)}; echo out; sleep 30`),
+          opts({
+            closeGraceMs: 300,
+            openLog: faultyLog({ writeAfter: 0 }),
+            onLogIssue: (issue) => {
+              issues.push(issue);
+              if (issue.state === "incomplete") throw new Error("記録できません");
+            },
+          }),
+        );
+        try {
+          expect(res).toMatchObject({ signal: "SIGTERM", outputCut: true, logRecordError: "記録できません" });
+          expect(res.logError).toMatch(/ENOSPC/);
+          expect(res.logRecordIssue).toEqual({ state: "incomplete", reason: res.logError });
+          expect(issues.map((i) => i.state)).toEqual(["incomplete", "cut"]);
+        } finally {
+          try {
+            process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+          } catch {
+            // すでに終わっている
+          }
+        }
+      },
+    );
+
     test("閉じるときの失敗も logError に入る", async () => {
       const { issues, onLogIssue } = collect();
       const res = await runProcess(sh("echo out"), opts({ onLogIssue, openLog: faultyLog({ close: true }) }));
@@ -642,6 +702,8 @@ describe("runProcess", () => {
       expect(res.durationMs).toBeLessThan(5000);
       expect(res.logError).toMatch(/ENOSPC/);
       expect(res.logRecordError).toBe("記録できません");
+      // 記録できなかった知らせも返す
+      expect(res.logRecordIssue).toEqual({ state: "incomplete", reason: res.logError });
       expect(res.tail).toBe("first\n");
       await new Promise((r) => setTimeout(r, 100));
       expect(isAlive(Number(await readFile(pidFile, "utf8")))).toBe(false);
