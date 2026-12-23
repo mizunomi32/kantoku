@@ -11,6 +11,7 @@ import {
   cutLogReason,
   LOG_STALL_MS,
   type LogIssue,
+  type LogSink,
   type OpenLog,
   OUTPUT_CUT_REASON,
   openLogFileInNewDir,
@@ -350,14 +351,14 @@ async function settledWithin(
 /**
  * リポジトリごとの、ログの置き場 (.kantoku/runs) の様子。
  * 応答しないマウントでのファイル操作は、終わるまで Node のスレッド (既定で 4 つ) を 1 つずつ塞ぎ、なくなると、ほかのファイル操作も
- * すべて止まる。同時に始まるタスクやほかの実行が 1 つずつ塞がないよう、置き場は 1 つずつ作り、終わらないものが残っている間は、
- * 置き場でほかの操作を始めない。残った操作が終われば (マウントが戻れば)、また使う
+ * すべて止まる。同時に始まるタスクやほかの実行が 1 つずつ塞がないよう、置き場は 1 つずつ作り、終わらない操作 (ログの書き込みを含む) が
+ * 残っている間は、置き場でほかの操作を始めない。残った操作が終われば (マウントが戻れば)、また使う
  */
 class LogPlace {
   private static readonly places = new Map<string, LogPlace>();
   private queue: Promise<unknown> = Promise.resolve();
-  /** 終わらない操作が残っている間の、置き場を使わない理由 */
-  stuck: string | undefined;
+  /** あきらめたのに、まだ終わらない操作 (ログか、置き場を作る処理) と、その説明 */
+  private readonly pending = new Map<object, string>();
 
   static of(repo: string): LogPlace {
     const place = LogPlace.places.get(repo) ?? new LogPlace();
@@ -365,20 +366,36 @@ class LogPlace {
     return place;
   }
 
+  /** 終わらない操作が残っている間の、置き場を使わない理由 */
+  get stuck(): string | undefined {
+    const [what] = this.pending.values();
+    return what && `${what}が終わらないため、ログを書きません`;
+  }
+
   /** dir を作り、終わるのを ms まで待つ。作れなくても失敗にしない。中断されたら、順番と終わりを待つのをやめる */
   async prepare(dir: string, ms: number, signal: AbortSignal | undefined): Promise<void> {
     const step = this.queue.then(async () => {
-      if (this.stuck !== undefined || signal?.aborted) return;
+      if (this.stuck || signal?.aborted) return;
       const making = mkdir(dir, { recursive: true }).catch(() => {});
       // 中断されても、ここでは待つ。終わらないまま次へ進めると、もう 1 つスレッドを塞ぐ
       if (await settledWithin(making, { ms })) return;
-      this.stuck = `ログの置き場を作る処理が ${ms} ミリ秒たっても終わらないため、ログを書きません`;
-      making.then(() => {
-        this.stuck = undefined;
-      });
+      this.pending.set(making, "ログの置き場を作る処理");
+      making.then(() => this.pending.delete(making));
     });
     this.queue = step;
     await settledWithin(step, { signal });
+  }
+
+  /** ログを開く。使えない間は、理由を投げる */
+  open(file: string, openLog: OpenLog): LogSink {
+    if (this.stuck) throw new Error(this.stuck);
+    const log = openLog(file);
+    log.onStalled = () => {
+      if (log.closed) return;
+      this.pending.set(log, "前のログの書き込み");
+      log.once("close", () => this.pending.delete(log));
+    };
+    return log;
   }
 }
 
@@ -795,10 +812,7 @@ class TaskRunner {
     const place = LogPlace.of(repo);
     await place.prepare(taskDir, opts.logStallMs ?? LOG_STALL_MS, opts.signal);
     if (opts.signal?.aborted || this.failed) return { status: "interrupted" };
-    const openTaskLog: OpenLog = (file) => {
-      if (place.stuck !== undefined) throw new Error(place.stuck);
-      return (opts.openLog ?? openLogFileInNewDir)(file);
-    };
+    const openTaskLog: OpenLog = (file) => place.open(file, opts.openLog ?? openLogFileInNewDir);
     const branch = branchName(runId, task.id);
     // 作り始めることを、先に印と一緒に記録する。created を記録する前に落ちても、clean が、同じ印の付いたブランチを見つけて
     // 片付けられる。印だけでは kantoku のものとはみなさないので、衝突した既存のものが clean の対象になることはない
@@ -905,11 +919,12 @@ class TaskRunner {
         task,
         prompt: buildPrompt(task, feedback),
         worktree,
-        taskDir: place.stuck === undefined ? taskDir : undefined,
+        taskDir: place.stuck ? undefined : taskDir,
         attempt,
       };
       const agentRes = await runProcess(adapter.command(ctx), procOpts(attempt, "agent"));
-      const outcome = await adapter.outcome(ctx, agentRes);
+      // 動いている間に置き場が使えなくなっていれば、置き場のファイルは読ませない
+      const outcome = await adapter.outcome(place.stuck ? { ...ctx, taskDir: undefined } : ctx, agentRes);
       // 時間切れと重なったら、その理由も残す
       const agentIoError = ioFailure(agentRes)
         ? joinReasons(agentRes.timedOut ? timeLimitReason : undefined, ioFailure(agentRes))

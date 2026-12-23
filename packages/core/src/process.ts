@@ -20,7 +20,11 @@ import { StringDecoder } from "node:string_decoder";
  * ログの書き出し先。fs.WriteStream のうち runProcess が使う部分。
  * bytesWritten は、書き込みが進んでいるかを見るのに使う
  */
-export type LogSink = Writable & { readonly bytesWritten: number };
+export type LogSink = Writable & {
+  readonly bytesWritten: number;
+  /** 書き込みが進まず、あきらめるときに呼ぶ。止まった操作はまだ残っていて、終わると書き出し先の close が届く */
+  onStalled?: () => void;
+};
 
 /** ログの書き出し先を開く。失敗は、例外か、返した書き出し先の error で伝える */
 export type OpenLog = (file: string) => LogSink;
@@ -95,6 +99,12 @@ function reasonOf(e: unknown, fallback: string): string {
   }
 }
 
+/** 書き込みの進まないログをあきらめる */
+function abandonLog(log: LogSink): void {
+  log.onStalled?.();
+  log.destroy();
+}
+
 /** 何も書かない書き出し先。ログを開けなかったときに、代わりに置く */
 function discardSink(): LogSink {
   const sink = new Writable({ write: (_chunk, _encoding, callback) => callback() });
@@ -124,7 +134,7 @@ export function appendLog(
     // 応答しない間は destroy しても閉じ終わらないことがあるので、閉じるのを待たずに返す
     const timer = setTimeout(() => {
       resolve(`ログの書き込みが ${stallMs} ミリ秒のあいだ進みません`);
-      log.destroy();
+      abandonLog(log);
     }, stallMs);
     finished(log, (err) => {
       clearTimeout(timer);
@@ -906,7 +916,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         }
         lost(stalledLog(logStallMs));
         // もう書かせない。待っていた出力は、いまの書き込みが戻ったときに手放される (戻らなければ残るが、増えはしない)
-        log.destroy();
+        abandonLog(log);
         resumeReading();
       };
       setTimeout(check, logStallMs / LOG_STALL_CHECKS).unref();
@@ -1046,7 +1056,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
           return;
         }
         lost(stalledLog(closeGraceMs));
-        log.destroy();
+        abandonLog(log);
         done();
       };
       setTimeout(watchLog, closeGraceMs).unref();
@@ -1140,7 +1150,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
           logError ??= stalledLog(closeGraceMs);
           cut(cause);
           draining = false;
-          log.destroy();
+          abandonLog(log);
           for (const s of streams) s.destroy();
           finish({ exitCode: code, signal });
           return;

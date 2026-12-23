@@ -22,7 +22,7 @@ import {
   worktreePath,
 } from "../src/orchestrator.ts";
 import { type OpenLog, UNSTOPPED_CUT_REASON } from "../src/process.ts";
-import { type RunRecord, Store } from "../src/store.ts";
+import { Store } from "../src/store.ts";
 import { escapedChild, faultyLog, hasSetsid, initRepo, tempDir } from "./helpers.ts";
 
 let repo: string;
@@ -1905,23 +1905,37 @@ describe("ログの欠け", () => {
       expect(existsSync(worktreePath(repo, "run-1", "a"))).toBe(false);
       expect(await git(repo, ["branch", "--list", "kantoku/*"])).toBe("");
     });
+  });
 
-    test.skipIf(process.platform !== "linux")(
-      "Node のスレッドを塞ぐのは 1 つだけで、いくつものタスクを同時に動かしても、すべて終わる",
-      async () => {
+  describe.skipIf(process.platform !== "linux")(
+    "置き場の処理が、終わるまで Node のスレッドを塞ぐとき",
+    () => {
+      /** 終わらない置き場の処理。blocked は、塞いだスレッドの数 */
+      interface Mount {
+        blocked: number;
+        /** マウントが戻ったことにする。スレッドが残っていないこともあるので、同期で行う */
+        recover(): void;
+      }
+      /** body の間、置き場を作る処理を終わらせない。atStart が false なら、タスクの始めに作る処理だけは終わる */
+      const onStuckMount = async (atStart: boolean, body: (mount: Mount) => Promise<void>) => {
         // 書き手のいない FIFO を開く処理は、応答しないマウントと同じく、終わるまで本当にスレッドを 1 つ塞ぐ
         const fifo = path.join(shared, "fifo");
         expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
         const runs = path.join(repo, ".kantoku", "runs") + path.sep;
         const { open, close, mkdir: make } = fs;
         const makeAsync = fs.promises.mkdir;
-        let released = false;
-        let blocked = 0;
+        let writer: number | undefined;
+        const mount: Mount = {
+          blocked: 0,
+          recover: () => {
+            writer ??= fs.openSync(fifo, "r+");
+          },
+        };
+        const hangs = (dir: unknown) => writer === undefined && String(dir).startsWith(runs);
         const block = (then: () => void) => {
-          blocked++;
+          mount.blocked++;
           open(fifo, "r", (_, fd) => (fd === undefined ? then() : close(fd, then)));
         };
-        const hangs = (dir: unknown) => !released && String(dir).startsWith(runs);
         const spies = [
           vi
             .spyOn(fs, "mkdir")
@@ -1930,51 +1944,94 @@ describe("ログの欠け", () => {
           vi.spyOn(fs.promises, "mkdir").mockImplementation((async (
             ...args: Parameters<typeof makeAsync>
           ) => {
-            if (hangs(args[0])) await new Promise<void>(block);
+            if (atStart && hangs(args[0])) await new Promise<void>(block);
             return makeAsync(...args);
           }) as typeof makeAsync),
         ];
         syncBuiltinESMExports();
-        const ids = ["a", "b", "c", "d", "e", "f"];
-        let deadline: NodeJS.Timeout | undefined;
-        let done: Promise<RunRecord> | undefined;
         try {
-          done = runTasks(
+          await body(mount);
+        } finally {
+          mount.recover();
+          for (const spy of spies) spy.mockRestore();
+          syncBuiltinESMExports();
+          if (writer !== undefined) fs.closeSync(writer);
+        }
+      };
+      /** 30 秒たっても終わらなければ undefined。そのときは、マウントを戻して終わらせてから返す */
+      const finishes = async (mount: Mount, cfg: RunConfig) => {
+        const done = runTasks(cfg, { taskFile: "k.yaml", runId: "run-1", logStallMs: 200 });
+        let deadline: NodeJS.Timeout | undefined;
+        const record = await Promise.race([
+          done,
+          new Promise<undefined>((resolve) => {
+            deadline = setTimeout(() => resolve(undefined), 30_000);
+          }),
+        ]);
+        clearTimeout(deadline);
+        if (record) return record;
+        mount.recover();
+        await done.catch(() => {});
+        return undefined;
+      };
+      const lostTo = (what: string) => ({
+        state: "incomplete",
+        reason: `${what}が終わらないため、ログを書きません`,
+      });
+
+      test("塞ぐのは 1 つだけで、いくつものタスクを同時に動かしても、すべて終わる", async () => {
+        const ids = ["a", "b", "c", "d", "e", "f"];
+        await onStuckMount(true, async (mount) => {
+          const record = await finishes(
+            mount,
             config(
               ids.map((id) => task(id, "echo a > a.txt", { verify: "true" })),
               ids.length,
             ),
-            { taskFile: "k.yaml", runId: "run-1", logStallMs: 200 },
           );
-          const record = await Promise.race([
-            done,
-            new Promise<undefined>((resolve) => {
-              deadline = setTimeout(() => resolve(undefined), 30_000);
-            }),
-          ]);
           expect(record?.tasks.map((t) => t.status)).toEqual(ids.map(() => "passed"));
-          expect(blocked).toBe(1);
-          for (const t of record?.tasks ?? []) {
-            const log = {
-              state: "incomplete",
-              reason: expect.stringContaining("ログの置き場を作る処理が 200 ミリ秒"),
-            };
+          expect(mount.blocked).toBe(1);
+          const log = lostTo("ログの置き場を作る処理");
+          for (const t of record?.tasks ?? [])
             expect(t.attempts[0]).toMatchObject({ agentLog: log, verifyLog: log });
-          }
-        } finally {
-          clearTimeout(deadline);
-          released = true;
-          // 塞がったスレッドを戻す。スレッドが残っていないこともあるので、同期で開く
-          const fd = fs.openSync(fifo, "r+");
-          await done?.catch(() => {});
-          fs.closeSync(fd);
-          for (const spy of spies) spy.mockRestore();
-          syncBuiltinESMExports();
-        }
-      },
-      60_000,
-    );
-  });
+        });
+      }, 60_000);
+
+      test("タスクが始まったあとに止まっても、続くログは開かずに終わり、戻ればまた書く", async () => {
+        await onStuckMount(false, async (mount) => {
+          // 試行 2 回のエージェントと検証で、ログは 4 つ
+          const record = await finishes(
+            mount,
+            config([task("a", "echo a >> a.txt", { verify: "echo bad; false", retries: 1 })]),
+          );
+          expect(record?.tasks[0]?.status).toBe("failed");
+          expect(mount.blocked).toBe(1);
+          const [first, second] = record?.tasks[0]?.attempts ?? [];
+          const log = lostTo("前のログの書き込み");
+          expect(first?.agentLog).toMatchObject({
+            state: "incomplete",
+            reason: expect.stringContaining("進みません"),
+          });
+          expect(first?.verifyLog).toEqual(log);
+          expect(second).toMatchObject({ agentLog: log, verifyLog: log });
+
+          mount.recover();
+          // 止まっていた処理が終わったことは、少しあとに伝わる
+          let n = 1;
+          await vi.waitFor(
+            async () => {
+              const again = await runTasks(config([task("a", "echo out")]), {
+                taskFile: "k.yaml",
+                runId: `run-${++n}`,
+              });
+              expect(again.tasks[0]?.attempts[0]?.agentLog).toEqual({ state: "complete" });
+            },
+            { timeout: 20_000 },
+          );
+        });
+      }, 60_000);
+    },
+  );
 
   test("ログの置き場を作る処理が止まっても、ほかの処理を止めず、動いている間に知らせてタスクを終える", async () => {
     const taskDir = path.dirname(attemptLogPath(repo, "run-1", "a", 1, "agent"));
