@@ -1,5 +1,16 @@
 import { ChildProcess, spawn } from "node:child_process";
-import { createWriteStream, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import {
+  close,
+  createWriteStream,
+  mkdir,
+  open,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  write,
+  writev,
+} from "node:fs";
 import path from "node:path";
 import { finished, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
@@ -15,6 +26,41 @@ export type OpenLog = (file: string) => LogSink;
 
 /** ログのファイルを追記で開く (既定の書き出し先) */
 export const openLogFile: OpenLog = (file) => createWriteStream(file, { flags: "a" });
+
+/**
+ * ログのファイルを、置き場 (親のディレクトリ) がなければ作ってから、追記で開く。作れなければ、その理由を error で伝える。
+ * 置き場がないままファイルを開くと、理由が「ファイルがない」(ENOENT) になり、本当の原因 (権限など) が残らない。
+ * 応答しないマウントでイベントループごと (ほかのタスクや API も) 止まらないよう、同期の mkdirSync は使わない。
+ * 置き場を作り終えるまでの出力は、ファイルを開くのを待つ間と同じく、書き出し先の待ちに入る
+ */
+export const openLogFileInNewDir: OpenLog = (file) =>
+  createWriteStream(file, {
+    flags: "a",
+    fs: {
+      open: (
+        target: string,
+        flags: string,
+        mode: number,
+        callback: (err: Error | null, fd?: number) => void,
+      ) =>
+        mkdir(path.dirname(file), { recursive: true }, (err) => {
+          if (err) callback(new Error(`ログの置き場を作れません: ${reasonOf(err, "理由は不明")}`));
+          else open(target, flags, mode, callback);
+        }),
+      write,
+      writev,
+      close,
+    },
+  });
+
+/**
+ * プロセスが動いている間、書き込みを待っている出力があるのに、これだけ (ミリ秒) まったく進まなければ、ログをあきらめる。
+ * 書き込みが 1 回終わるたびに数え直すので、遅いだけのディスクのログは捨てない。長さの理由は docs/architecture.md に書く
+ */
+export const LOG_STALL_MS = 60_000;
+
+/** logStallMs の間に、書き込みが進んだかを確かめる回数 */
+const LOG_STALL_CHECKS = 10;
 
 /**
  * ログが最後までそろっていないと分かったときの知らせ。
@@ -112,6 +158,11 @@ export interface RunProcessOptions {
    * これを過ぎても閉じなければ、読むのをやめて結果を返す
    */
   closeGraceMs?: number;
+  /**
+   * プロセスが動いている間、書き込みを待っている出力があるのにログがまったく進まないとき、あきらめるまでの時間
+   * (既定は LOG_STALL_MS)。あきらめたら onLogIssue で知らせ (incomplete)、出力を読むのを続ける
+   */
+  logStallMs?: number;
   /** 保持する JSON イベントの最大数 (古いものから捨てる) */
   maxEvents?: number;
   /** 保持する出力の末尾の文字数 */
@@ -527,6 +578,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
   const tailChars = opts.tailChars ?? 8000;
   const killGraceMs = opts.killGraceMs ?? 10_000;
   const closeGraceMs = opts.closeGraceMs ?? 2_000;
+  const logStallMs = opts.logStallMs ?? LOG_STALL_MS;
   if (!(opts.timeoutMs >= 1 && opts.timeoutMs <= MAX_TIMEOUT_MS)) {
     return Promise.reject(
       new RangeError(`timeoutMs は 1〜${MAX_TIMEOUT_MS} の範囲で指定してください: ${opts.timeoutMs}`),
@@ -706,25 +758,57 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     const streams = [child.stdout, child.stderr].filter((s) => s != null);
     // ログの書き込みが追いつかないときは、両方の読み込みを止めてメモリーに溜めない
     let draining = false;
-    const write = (chunk: Buffer) => {
+    const resumeReading = () => {
+      draining = false;
+      for (const s of streams) s.resume();
+    };
+    const stalledLog = (ms: number) => `ログの書き込みが ${ms} ミリ秒のあいだ進みません`;
+    // 書き込みがエラーにならずに止まると (応答しないマウントなど)、drain も error も来ず、出力を読むのを止めたままになる。
+    // 書き込みを待っている出力がある間は、進んでいるかを見張り、進まなければログをあきらめて読むのを再開する。
+    // 1 つのタイマーで測ると、イベントループや kantoku 自身がしばらく止まっていたとき (Ctrl-Z など)、終わっていた書き込みの
+    // 知らせより先にタイマーが呼ばれ、進んでいるログを捨ててしまう。短い間隔で何回も確かめ、遅れて呼ばれた回も 1 回と数える
+    let watching = false;
+    const watchWrites = () => {
+      if (watching) return;
+      watching = true;
+      let written = log.bytesWritten;
+      let idle = 0;
+      const check = () => {
+        // プロセスの出力が終わったあとは、finish が closeGraceMs で見張る
+        if (exit || logError || log.writableLength === 0) {
+          watching = false;
+          return;
+        }
+        idle = log.bytesWritten === written ? idle + 1 : 0;
+        written = log.bytesWritten;
+        if (idle < LOG_STALL_CHECKS) {
+          setTimeout(check, logStallMs / LOG_STALL_CHECKS).unref();
+          return;
+        }
+        lost(stalledLog(logStallMs));
+        // もう書かせない。待っていた出力は、いまの書き込みが戻ったときに手放される (戻らなければ残るが、増えはしない)
+        log.destroy();
+        resumeReading();
+      };
+      setTimeout(check, logStallMs / LOG_STALL_CHECKS).unref();
+    };
+    const writeLog = (chunk: Buffer) => {
       if (logError) return;
       if (!log.write(chunk) && !draining) {
         draining = true;
         for (const s of streams) s.pause();
-        log.once("drain", () => {
-          draining = false;
-          for (const s of streams) s.resume();
-        });
+        log.once("drain", resumeReading);
       }
+      watchWrites();
     };
     child.stdout?.on("data", (chunk: Buffer) => {
-      write(chunk);
+      writeLog(chunk);
       const s = outDecoder.write(chunk);
       appendTail(s);
       lines.push(s);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      write(chunk);
+      writeLog(chunk);
       appendTail(errDecoder.write(chunk));
     });
 
@@ -758,12 +842,10 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       if (logError) return;
       lost(reasonOf(err, "ログを書き込めませんでした"));
       // drain はもう来ない。読み込みを再開し、出力を待つ側が書き込み待ちとして待ち続けないようにする
-      draining = false;
-      for (const s of streams) s.resume();
+      resumeReading();
       done();
     });
 
-    const stalledLog = () => `ログの書き込みが ${closeGraceMs} ミリ秒のあいだ進みません`;
     const finish = (r: Pick<ProcessResult, "exitCode" | "signal" | "spawnError">) => {
       if (exit) return;
       exit = r;
@@ -803,7 +885,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
           setTimeout(watchLog, closeGraceMs).unref();
           return;
         }
-        lost(stalledLog());
+        lost(stalledLog(closeGraceMs));
         log.destroy();
         done();
       };
@@ -878,7 +960,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
           //   出力は閉じる。閉じないのは、出力を開いたまま残った子がいるから
           // - ログの書き込みが進んでいない
           // どちらも理由に入れ、出力を読み切れていないので、読むのをやめたこと (cut) として 1 回で知らせる
-          logError ??= stalledLog();
+          logError ??= stalledLog(closeGraceMs);
           cut(cause);
           draining = false;
           log.destroy();

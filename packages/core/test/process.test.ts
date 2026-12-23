@@ -8,6 +8,7 @@ import {
   openSync,
   readFileSync,
   rmSync,
+  stat,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -820,6 +821,109 @@ describe("runProcess", () => {
       expect(res.logError).toBeUndefined();
       expect(onSpawn).not.toHaveBeenCalled();
       expect(logs.map((l) => l.closed)).toEqual([true]);
+    });
+
+    /**
+     * 決めた回数だけ書き込みを終え、そのあとは終わらせない (エラーにもしない) 書き出し先。
+     * step は 1 回分の書き込みを終える処理で、終わったら done を呼ぶ
+     */
+    const stallingLog = (completes: number, step: (done: () => void) => void = (done) => done()) => {
+      const state = { accepted: 0, completed: 0 };
+      const sink: LogSink = Object.assign(
+        new Writable({
+          write: (chunk: Buffer, _encoding, callback) => {
+            state.accepted += chunk.length;
+            if (state.completed === completes) return;
+            step(() => {
+              state.completed++;
+              (sink as { bytesWritten: number }).bytesWritten += chunk.length;
+              callback();
+            });
+          },
+        }),
+        { bytesWritten: 0 },
+      );
+      return { sink, state };
+    };
+    /** 書き込みの待ちとパイプに収まらない量を出し、読まれるまで終わらないコマンド */
+    const flood = "head -c 1000000 /dev/zero";
+
+    test("動いている間にログの書き込みが止まったら、ログをあきらめて出力を読み続ける", async () => {
+      const go = path.join(dir, "go");
+      const { issues, onLogIssue } = collect(go);
+      const { sink, state } = stallingLog(0);
+      const seen: unknown[] = [];
+      // あきらめなければ、head が書き込みで待ったまま時間切れになる。知らせがプロセスの動いている間に届かなくても同じ
+      const res = await runProcess(
+        sh(`${flood}; ${waitFor(go)}; printf '\n{"type":"late"}\n'; exit 3`),
+        opts({ logStallMs: 200, onLogIssue, openLog: () => sink, onEvent: (e) => seen.push(e) }),
+      );
+      expect(res).toMatchObject({ exitCode: 3, timedOut: false });
+      expect(seen).toEqual([{ type: "late" }]);
+      expect(res.events).toEqual(seen);
+      expect(res.tail.endsWith('\n{"type":"late"}\n')).toBe(true);
+      expect(res.logError).toBe("ログの書き込みが 200 ミリ秒のあいだ進みません");
+      expect(issues).toEqual([{ state: "incomplete", reason: res.logError }]);
+      // 出力は最後まで読めている
+      expect(res.outputCut).toBeUndefined();
+      // 待っていた出力は手放し、読み直した分も溜めない
+      expect(sink.destroyed).toBe(true);
+      expect(state.accepted).toBeLessThan(500_000);
+    });
+
+    test("読むのを止めるほどの出力がなくても、書き込みが止まったことを動いている間に知らせる", async () => {
+      const go = path.join(dir, "go");
+      const { issues, onLogIssue } = collect(go);
+      const res = await runProcess(
+        sh(`echo out; ${waitFor(go)}; echo late`),
+        opts({ logStallMs: 200, onLogIssue, openLog: () => stallingLog(0).sink }),
+      );
+      expect(res).toMatchObject({ exitCode: 0, timedOut: false, tail: "out\nlate\n" });
+      expect(issues).toEqual([
+        { state: "incomplete", reason: "ログの書き込みが 200 ミリ秒のあいだ進みません" },
+      ]);
+    });
+
+    test("遅くても進んでいる間はログをあきらめず、止まってからあきらめる", async () => {
+      // 1 回の書き込みに、あきらめるまでの時間の半分をかける。5 回分の合計は、あきらめるまでの時間より長い
+      const { sink, state } = stallingLog(5, (done) => setTimeout(done, 200));
+      let completedAtIssue = -1;
+      const res = await runProcess(
+        sh(flood),
+        opts({
+          logStallMs: 400,
+          openLog: () => sink,
+          onLogIssue: () => {
+            completedAtIssue = state.completed;
+          },
+        }),
+      );
+      expect(completedAtIssue).toBe(5);
+      expect(res).toMatchObject({ exitCode: 0, timedOut: false });
+      expect(res.logError).toMatch(/400 ミリ秒/);
+    });
+
+    test("イベントループが止まっていた間に終わった書き込みは、進んだものとして数える", async () => {
+      // 書き込みを別のスレッドで終わらせ、その知らせが届く前に、あきらめるまでの時間より長くイベントループを止める
+      const { sink, state } = stallingLog(1, (done) => {
+        setImmediate(() => {
+          stat(dir, done);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 900);
+        });
+      });
+      let completedAtIssue = -1;
+      const res = await runProcess(
+        sh(flood),
+        opts({
+          logStallMs: 300,
+          openLog: () => sink,
+          onLogIssue: () => {
+            completedAtIssue = state.completed;
+          },
+        }),
+      );
+      expect(completedAtIssue).toBe(1);
+      expect(res).toMatchObject({ exitCode: 0, timedOut: false });
     });
 
     test("appendLog は、書き込みが進まなければ待つのをやめて理由を返す", async () => {

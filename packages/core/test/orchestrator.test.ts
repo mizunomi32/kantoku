@@ -1,6 +1,7 @@
 import { ChildProcess, spawnSync } from "node:child_process";
-import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { adapters } from "../src/agents.ts";
@@ -1680,6 +1681,52 @@ describe("ログの欠け", () => {
     expect(record.tasks[0]?.status).toBe("passed");
     expect(record.tasks[0]?.attempts.map((a) => a.agentLog?.state)).toEqual(["incomplete", "complete"]);
     expect(await readFile(attemptLogPath(repo, "run-1", "a", 2, "agent"), "utf8")).toBe("out\n");
+  });
+
+  test("ログの置き場を作る処理が止まっても、ほかの処理を止めず、動いている間に知らせてタスクを終える", async () => {
+    const taskDir = path.dirname(attemptLogPath(repo, "run-1", "a", 1, "agent"));
+    const go = path.join(shared, "go");
+    const events: OrchestratorEvent[] = [];
+    // 応答しないマウントの代わりに、ログを開くときの mkdir を終わらせない。
+    // 同期の mkdirSync で作ると、応答しないマウントではイベントループごと止まるので、使っていないことも確かめる
+    const real = fs.mkdir;
+    const hung = vi.spyOn(fs, "mkdir").mockImplementation(((...args: Parameters<typeof real>) => {
+      if (args[0] !== taskDir) real(...args);
+    }) as typeof real);
+    const sync = vi.spyOn(fs, "mkdirSync");
+    syncBuiltinESMExports();
+    try {
+      const record = await runTasks(
+        config([
+          // 知らせがエージェントの動いている間に届かなければ、時間切れになる
+          task("a", `echo a > a.txt; echo out; while [ ! -f ${q(go)} ]; do sleep 0.02; done`, {
+            timeoutMinutes: 0.25,
+          }),
+        ]),
+        {
+          taskFile: "k.yaml",
+          runId: "run-1",
+          logStallMs: 200,
+          onEvent: (e) => {
+            events.push(e);
+            if (e.type === "task.log") writeFileSync(go, "");
+          },
+        },
+      );
+      expect(sync.mock.calls.map(([dir]) => dir)).not.toContain(taskDir);
+      expect(hung.mock.calls.map(([dir]) => dir)).toContain(taskDir);
+      expect(record.tasks[0]?.status).toBe("passed");
+      const agentLog = {
+        state: "incomplete",
+        reason: "ログの書き込みが 200 ミリ秒のあいだ進みません",
+      };
+      expect(record.tasks[0]?.attempts[0]?.agentLog).toEqual(agentLog);
+      expect(logEvents(events)).toMatchObject([{ taskId: "a", attempt: 1, kind: "agent", ...agentLog }]);
+    } finally {
+      hung.mockRestore();
+      sync.mockRestore();
+      syncBuiltinESMExports();
+    }
   });
 
   test("検証のログを閉じるときに失敗しても、検証の結果は変えない", async () => {
