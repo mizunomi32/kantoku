@@ -10,7 +10,6 @@ import { type Daemon, startDaemon, stopOnSignals } from "../src/daemon.ts";
 import {
   DaemonAlreadyRunningError,
   daemonFilePath,
-  findRunningDaemon,
   ownIdentity,
   ownStartTime,
   parseStartTime,
@@ -119,8 +118,6 @@ describe("startDaemon", () => {
     await writeFile(daemonFilePath(repo), JSON.stringify(old));
     expect(await readDaemonFile(repo)).toEqual(old);
     expect((await readDaemonFile(repo))?.readToken).toBeUndefined();
-    // 前の版の daemon が動いていれば、二重起動として断る (壊れたファイルとして置き換えない)
-    expect(await findRunningDaemon(repo, () => true)).toEqual(old);
   });
 
   test("readToken が文字列でない daemon.json は、壊れたものとして扱う", async () => {
@@ -385,7 +382,7 @@ describe("startDaemon", () => {
       startedAt: "",
       version: "0",
     }));
-    const results = await Promise.allSettled(infos.map((info) => writeDaemonFile(repo, info, () => true)));
+    const results = await Promise.allSettled(infos.map((info) => writeDaemonFile(repo, info)));
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     const winner = infos[results.findIndex((r) => r.status === "fulfilled")];
     expect(await readDaemonFile(repo)).toEqual(winner);

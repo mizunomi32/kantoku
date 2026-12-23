@@ -27,6 +27,8 @@ import {
   daemonFilePath,
   parseStartTime,
   readDaemonFile,
+  type Sight,
+  tryDaemonLock,
   writeDaemonFile,
 } from "@kantoku/daemon";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -37,7 +39,6 @@ import {
   type DaemonStatus,
   daemonLogPath,
   daemonUrl,
-  type Sight,
   sight,
   visible,
 } from "../src/daemon.ts";
@@ -2538,7 +2539,10 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
     state === "noSelf" ? undefined : state === "diff" ? `${name}-b` : `${name}-a`;
   const drop = <T extends object>(o: T) => JSON.parse(JSON.stringify(o)) as T;
 
-  function see(c: Case): Sight {
+  /** 見え方。接続してはいけないものには "!" を付ける (表の行を 1 つの文字列で比べる) */
+  type Seen = `${Sight["process"]}${"" | "!"}`;
+
+  function see(c: Case): Seen {
     const info = drop({
       ...fakeInfo(4242, 4321),
       bootId: theirs(c.boot, "boot"),
@@ -2556,7 +2560,10 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
     });
     const stat = (start: string) => `4242 (node) S ${"0 ".repeat(18)}${start} 0`;
     const procStat = () => (c.start === "absent" ? undefined : stat(c.start === "match" ? "100" : "999"));
-    return sight({ stdout: () => {}, stderr: () => {}, daemon: { self: () => self, procStat } }, info);
+    const got = sight({ stdout: () => {}, stderr: () => {}, daemon: { self: () => self, procStat } }, info);
+    // 起動 ID と pid の名前空間が、どちらも記録されていて同じ
+    expect(got.here).toBe(c.boot === "same" && c.pid === "same");
+    return `${got.process}${got.connect ? "" : "!"}`;
   }
 
   const all: Case[] = [];
@@ -2568,12 +2575,17 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
             for (const start of STARTS) all.push({ boot, pid, net, time, proc, start });
 
   /** 実装とは別に書いた決め方。上から順に当てはめる */
-  function expected(c: Case): Sight {
-    if (c.boot === "diff" && c.pid === "same") return "gone";
-    if (c.net === "diff") return "unreachable";
+  function expected(c: Case): Seen {
+    if (c.boot === "diff" && c.pid === "same") return "gone!";
+    const see = expectedProcess(c);
+    // ネットワークの名前空間が違えば、プロセスがどう見えても接続しない
+    return c.net === "diff" ? `${see}!` : see;
+  }
+  function expectedProcess(c: Case): Sight["process"] {
     if (c.boot === "diff") return "hidden";
     // daemon.json に pid の名前空間があるのに、CLI のものと同じと言えない
     if (c.pid === "diff" || c.pid === "noSelf") return "hidden";
+    if (c.net === "diff") return "hidden";
     if (c.start === "noFile") return "unknown";
     if (!c.proc) return "hidden";
     if (c.time === "diff") return "hidden";
@@ -2590,10 +2602,13 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
 
   test("シグナルを送れる見え方・片付けられる見え方になるのは、それを言える組み合わせだけ", () => {
     for (const c of all) {
-      const got = see(c);
+      const seen = see(c);
+      const got = seen.replace("!", "");
       const where = JSON.stringify(c);
-      const differs = [c.boot, c.pid, c.net, c.time].includes("diff");
-      // その daemon のプロセスと言える (シグナルを送る) のは、違う値が 1 つもなく、/proc を信用でき、開始時刻が同じときだけ
+      const differs = [c.boot, c.pid, c.time].includes("diff");
+      // 起動 ID と pid の名前空間が、どちらも記録されていて同じ
+      const here = c.boot === "same" && c.pid === "same";
+      // その daemon のプロセスと言える (シグナルを送る) のは、プロセスの見え方に関わる違いが 1 つもなく、/proc を信用でき、開始時刻が同じときだけ
       if (got === "same") expect(!differs && c.proc && c.start === "match", where).toBe(true);
       // 確かめずに片付けるのは、起動 ID が違い、pid の名前空間が同じと分かっているときだけ
       if (got === "gone") expect(c.boot === "diff" && c.pid === "same", where).toBe(true);
@@ -2606,10 +2621,14 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
       // 「いない」と分かれば片付けるのは、同じ場所にいたと言えるときだけ
       if (got === "other")
         expect(!differs && c.proc && c.start !== "match" && c.start !== "noFile", where).toBe(true);
-      // ネットワークの名前空間が違えば、接続しない
-      if (c.net === "diff") expect(["gone", "unreachable"], where).toContain(got);
+      // ネットワークの名前空間が違えば、接続しない。応答で確かめられないので、シグナルを送ったり片付けたりするのは、
+      // 同じ場所のプロセスだと記録から言えるときだけ
+      if (c.net === "diff") {
+        expect(seen.endsWith("!"), where).toBe(true);
+        if (got !== "gone" && got !== "hidden") expect(here, where).toBe(true);
+      }
       // 起動 ID が違っても、pid の名前空間が同じと分からなければ、片付けない
-      if (c.boot === "diff" && c.pid !== "same") expect(["unreachable", "hidden"], where).toContain(got);
+      if (c.boot === "diff" && c.pid !== "same") expect(got, where).toBe("hidden");
       // 時刻の名前空間が違うか、/proc が別の名前空間のものなら、開始時刻で判断しない
       if ((c.time === "diff" || !c.proc) && c.start !== "noFile")
         expect(["same", "other"], where).not.toContain(got);
@@ -2668,21 +2687,32 @@ describe.skipIf(process.platform !== "linux")("別のコンテナで動いてい
     await allRefuse(info, {}, "この CLI からは見えない場所");
   });
 
-  test("ネットワークの名前空間が違う daemon には、接続しない (同じポートの別の相手にトークンを送らない)", async () => {
-    // プロセスの見え方がどうであっても同じ。ここでは、同じ番号の pid があり、開始時刻も合っている
-    const bystander = await idle();
-    const { info: served } = await fakeDaemon(1, bystander.pid);
-    const info = {
-      ...served,
-      startTime: startOf(bystander.pid),
-      pidNs: me.pidNs,
-      bootId: me.bootId,
-      netNs: "net:[1]",
-    };
-    await allRefuse(info, {}, "別のネットワークの名前空間");
-    expect(gets).toEqual([]);
-    expect(isEnded(bystander.pid)).toBe(false);
-  });
+  test.each([
+    ["ほかは同じ", {}],
+    ["pid の名前空間も違う", { pidNs: "pid:[1]" }],
+    ["pid の名前空間の記録がない", { pidNs: undefined }],
+    ["起動 ID の記録がない", { bootId: undefined }],
+    ["開始時刻の記録がない", { startTime: undefined }],
+    ["時刻の名前空間も違う", { timeNs: "time:[1]" }],
+  ])(
+    "ネットワークの名前空間が違い、%s daemon には、接続もシグナルの送信もしない (同じポートの別の相手にトークンを送らない)",
+    async (_name, over) => {
+      // 同じ番号の pid があり、開始時刻も合っている。それでも、同じ場所のプロセスだとは言えない
+      const bystander = await idle();
+      const { info: served } = await fakeDaemon(1, bystander.pid);
+      const info = {
+        ...served,
+        startTime: startOf(bystander.pid),
+        pidNs: me.pidNs,
+        bootId: me.bootId,
+        netNs: "net:[1]",
+        ...over,
+      };
+      await allRefuse(info, {}, "別のネットワークの名前空間");
+      expect(gets).toEqual([]);
+      expect(isEnded(bystander.pid)).toBe(false);
+    },
+  );
 
   test("時刻の名前空間が違えば、開始時刻では判断しない (シグナルを送らず、つながらなくても片付けない)", async () => {
     // 時刻の名前空間が違うと、同じプロセスでも開始時刻の値が違って見える
@@ -2804,6 +2834,49 @@ describe.skipIf(process.platform !== "linux")("別のコンテナで動いてい
       expect(res.stderr).not.toContain("確かめられ");
       expect(blocked).toEqual([]);
     });
+  });
+});
+
+describe("daemon.json の所有権", () => {
+  test("届かない別のコンテナの daemon が同じ pid で動いていれば、start --foreground は置き換えずに断る", async () => {
+    // 中からは、再起動したコンテナの前の代のファイルと同じに見える。ロックを持っているものがいるかどうかだけが違う
+    const lock = tryDaemonLock(repo);
+    try {
+      const info = { ...fakeInfo(process.pid, 4321), startTime: "1", pidNs: "pid:[1]", netNs: "net:[1]" };
+      await putFile(info);
+      const controller = new AbortController();
+      const running = daemonCli(["start", "--foreground"], {}, controller.signal);
+      let done = false;
+      void running.finally(() => (done = true));
+      try {
+        await until(async () => done || (await readDaemonFile(repo))?.token !== FAKE_TOKEN);
+        expect(await readDaemonFile(repo)).toEqual(info);
+      } finally {
+        controller.abort();
+      }
+      const res = await running;
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain("daemon.lock をほかのプロセスがロックしています");
+      expect(gets).toEqual([]);
+    } finally {
+      lock?.release();
+    }
+  });
+
+  test("daemon.json を消してしまっても、動いている daemon がいれば、start は 2 つ目を起動しない", async () => {
+    expect((await daemonCli(["start"])).code).toBe(0);
+    const info = await readDaemonFile(repo);
+    if (!info) throw new Error("daemon.json がありません");
+    await rm(daemonFilePath(repo));
+    const second = await daemonCli(["start"]);
+    expect(second.code).toBe(1);
+    expect(second.stderr).toContain("daemon.lock をほかのプロセスがロックしています");
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+    // SIGKILL で終わっても、ロックは残らない
+    process.kill(info.pid, "SIGKILL");
+    await ended(info.pid);
+    expect((await daemonCli(["start"])).code).toBe(0);
+    expect((await daemonCli(["stop"])).code).toBe(0);
   });
 });
 
