@@ -83,11 +83,9 @@ describe("formatRun", () => {
         },
       ],
     });
-    // 見出しでは結果との関わりを言わず、行ごとに書く (cut の試行はエラーになるので、まとめて「影響しない」とは言えない)
     expect(text).toContain("\nログ:\n");
-    expect(text).not.toContain("ログ（タスクの結果には影響しません）");
     expect(text).toContain(
-      "  ok 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません（試行の結果には影響しません）: ENOSPC",
+      "  ok 試行 1 のエージェントのログは書き込みに失敗し、欠けているかもしれません: ENOSPC",
     );
     expect(text).toContain(
       "  ok 試行 2 の検証のログは途中までです（出力を読むのを打ち切ったため、この試行はエラーにしています）",
@@ -114,26 +112,23 @@ describe("formatRun", () => {
     expect(text).not.toContain("\x1b");
   });
 
-  test("エラーになった試行のログには、結果に影響しないとは書かない", () => {
-    // ログの失敗を記録できずに止めた試行は、ログが原因でエラーになっている
+  test("書き込みの失敗が試行の結果に影響しなかったとは言わない", () => {
+    // 記録できずに止めた試行や、書き込みが進まず時間切れになった試行では、ログの失敗が結果の原因になっている
     const bad = run.tasks[1] as RunRecord["tasks"][number];
+    const agentLog = { state: "incomplete", reason: "ENOSPC" } as const;
     const text = formatRun({
       ...run,
       tasks: [
         {
           ...bad,
           attempts: [
-            {
-              attempt: 1,
-              startedAt: "x",
-              error: "ログを書き込めません: ENOSPC",
-              agentLog: { state: "incomplete", reason: "ENOSPC" },
-            },
+            { attempt: 1, startedAt: "x", error: "ログを書き込めません: ENOSPC", agentLog },
+            { attempt: 2, startedAt: "x", timedOut: true, agentLog },
           ],
         },
       ],
     });
-    expect(text).toContain("書き込みに失敗し、欠けているかもしれません: ENOSPC");
+    expect(text.match(/欠けているかもしれません: ENOSPC/g)).toHaveLength(2);
     expect(text).not.toContain("影響しません");
   });
 
@@ -178,9 +173,7 @@ describe("formatEvent", () => {
         state: "incomplete",
         reason: "ENOSPC",
       }),
-    ).toBe(
-      "[a] 試行 2 の検証のログは書き込みに失敗し、欠けているかもしれません（試行の結果には影響しません）: ENOSPC",
-    );
+    ).toBe("[a] 試行 2 の検証のログは書き込みに失敗し、欠けているかもしれません: ENOSPC");
     expect(
       formatEvent({
         ...meta,

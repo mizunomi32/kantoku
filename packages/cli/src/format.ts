@@ -58,10 +58,12 @@ function taskCost(t: TaskRecord): number {
 }
 
 const LOG_KIND_LABEL = { agent: "エージェント", verify: "検証" } as const;
-const LOG_INCOMPLETE = "書き込みに失敗し、欠けているかもしれません";
-/** ログの状態と、それが試行の結果にどう関わるか */
+/**
+ * ログの状態。書き込みの失敗が試行の結果に影響しなかったとは書かない。ふつうは影響しないが、
+ * 失敗を記録できずに止めた試行や、書き込みが進まず時間切れになった試行では、結果の原因になっている
+ */
 const LOG_STATE_LABEL = {
-  incomplete: `${LOG_INCOMPLETE}（試行の結果には影響しません）`,
+  incomplete: "書き込みに失敗し、欠けているかもしれません",
   cut: "途中までです（出力を読むのを打ち切ったため、この試行はエラーにしています）",
 } as const;
 
@@ -127,9 +129,9 @@ export function formatRun(run: RunRecord): string {
         const log = kind === "agent" ? a.agentLog : a.verifyLog;
         if (!log || log.state === "complete") return [];
         const reason = log.reason ? `: ${visible(log.reason)}` : "";
-        // エラーになった試行では、ログの失敗が原因のこともあるので、「結果には影響しません」とは書かない
-        const label = a.error && log.state === "incomplete" ? LOG_INCOMPLETE : LOG_STATE_LABEL[log.state];
-        return [`  ${t.id} 試行 ${a.attempt} の${LOG_KIND_LABEL[kind]}のログは${label}${reason}`];
+        return [
+          `  ${t.id} 試行 ${a.attempt} の${LOG_KIND_LABEL[kind]}のログは${LOG_STATE_LABEL[log.state]}${reason}`,
+        ];
       }),
     ),
   );
@@ -174,16 +176,13 @@ export function formatEvent(e: OrchestratorEvent): string | undefined {
       return `[${e.taskId}] 検証中`;
     case "task.retry":
       return `[${e.taskId}] ${e.reason}。再試行します`;
-    case "task.log": {
-      // 記録できなかったときは試行がエラーになるので、「結果には影響しません」とは書かない
-      const label = e.recordError && e.state === "incomplete" ? LOG_INCOMPLETE : LOG_STATE_LABEL[e.state];
+    case "task.log":
       return (
-        `[${e.taskId}] 試行 ${e.attempt} の${LOG_KIND_LABEL[e.kind]}のログは${label}: ${visible(e.reason)}` +
+        `[${e.taskId}] 試行 ${e.attempt} の${LOG_KIND_LABEL[e.kind]}のログは${LOG_STATE_LABEL[e.state]}: ${visible(e.reason)}` +
         (e.recordError
           ? `。このことを記録できないため、この試行をエラーにします（動いているプロセスは止めます）: ${visible(e.recordError)}`
           : "")
       );
-    }
     case "task.finished": {
       const diff =
         e.diff && e.diff.files > 0
