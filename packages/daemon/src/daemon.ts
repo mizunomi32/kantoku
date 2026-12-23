@@ -32,6 +32,8 @@ export interface DaemonOptions {
   port?: number;
   maxAgents?: number;
   eventBuffer?: number;
+  /** 停止のとき、SSE の接続が最後まで送って閉じるのを待つ時間 (ミリ秒)。既定は 1 秒 */
+  closeGraceMs?: number;
   /** 起動時の警告などを伝える。省略すると console.error */
   log?: (message: string) => void;
   /** テスト用 */
@@ -63,11 +65,28 @@ function listen(server: Server, port: number, host: string): Promise<AddressInfo
   });
 }
 
-function closeServer(server: Server): Promise<void> {
+/** 停止のとき、SSE の接続が最後まで送って閉じるのを待つ時間 (ミリ秒) */
+export const DEFAULT_CLOSE_GRACE_MS = 1000;
+
+/** 停止のとき、応答を終えて使われなくなった接続を閉じ直す間隔 (ミリ秒) */
+const CLOSE_IDLE_INTERVAL_MS = 10;
+
+/**
+ * サーバーを閉じる。応答の途中の接続 (SSE など) は graceMs だけ待ち、それでも残っていれば切る。
+ * 使っていない接続はすぐ閉じる。応答を終えた接続は keep-alive で残るので、待つ間も繰り返し閉じる
+ * (閉じないと、SSE を最後まで送り終えていても graceMs いっぱい待つことになる)。
+ * 応答を終えたかどうかは、書き終えたかで決まる。相手が受け取り終えたことまでは待たない
+ */
+function closeServer(server: Server, graceMs = 0): Promise<void> {
   return new Promise((resolve) => {
-    server.close(() => resolve());
-    // SSE などでつながったままの接続も切る
-    server.closeAllConnections();
+    const idle = setInterval(() => server.closeIdleConnections(), CLOSE_IDLE_INTERVAL_MS);
+    const timer = setTimeout(() => server.closeAllConnections(), graceMs);
+    server.close(() => {
+      clearInterval(idle);
+      clearTimeout(timer);
+      resolve();
+    });
+    server.closeIdleConnections();
   });
 }
 
@@ -111,6 +130,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
     const app = createApp({
       token,
       store,
+      runs: manager,
+      events: hub,
       info: { version: VERSION, repo, pid: process.pid },
       logError: (e) => log(`API でエラーが起きました: ${(e as Error)?.stack ?? e}`),
     });
@@ -147,7 +168,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         try {
           await manager.shutdown();
         } finally {
-          await closeServer(httpServer);
+          // 止めた実行の run.finished までを SSE で送り終えられるよう、配信元を閉じてから、接続が閉じるのを少し待つ
+          hub.close();
+          await closeServer(httpServer, opts.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS);
           store.close();
           await removeDaemonFile(repo, info.pid);
         }
