@@ -68,14 +68,20 @@ function listen(server: Server, port: number, host: string): Promise<AddressInfo
 /** 停止のとき、SSE の接続が最後まで送って閉じるのを待つ時間 (ミリ秒) */
 export const DEFAULT_CLOSE_GRACE_MS = 1000;
 
+/** 停止のとき、応答を終えて使われなくなった接続を閉じ直す間隔 (ミリ秒) */
+const CLOSE_IDLE_INTERVAL_MS = 10;
+
 /**
  * サーバーを閉じる。応答の途中の接続 (SSE など) は graceMs だけ待ち、それでも残っていれば切る。
- * 使っていない接続はすぐ閉じる
+ * 使っていない接続はすぐ閉じる。応答を終えた接続は keep-alive で残るので、待つ間も繰り返し閉じる
+ * (閉じないと、SSE を最後まで送り終えていても graceMs いっぱい待つことになる)
  */
 function closeServer(server: Server, graceMs = 0): Promise<void> {
   return new Promise((resolve) => {
+    const idle = setInterval(() => server.closeIdleConnections(), CLOSE_IDLE_INTERVAL_MS);
     const timer = setTimeout(() => server.closeAllConnections(), graceMs);
     server.close(() => {
+      clearInterval(idle);
       clearTimeout(timer);
       resolve();
     });

@@ -188,7 +188,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
 - 実行の投入: `POST /api/runs`
-  - 本文は JSON の `{ config, taskFile?, concurrency? }`。`config` はタスクファイルの YAML、`taskFile` は履歴に残す表示用のパス（省略すると `(api)`）、`concurrency` はタスクファイルの値の上書き（1〜32）。知らないキーは断る。本文は 1 MiB まで（超えたら 413）
+  - 本文は JSON の `{ config, taskFile?, concurrency? }`。`config` はタスクファイルの YAML、`taskFile` は履歴に残す表示用のパス（省略すると、担当リポジトリの下の `(api)`）、`concurrency` はタスクファイルの値の上書き（1〜32）。知らないキーは断る。本文は 1 MiB まで（超えたら 413）
   - タスクファイルの中の `repo` と `taskFile` の相対パスは、daemon の担当リポジトリを基準に解決する。daemon はファイルを読まない（クライアントが YAML の中身を送る）
   - 記録を作った時点で 202 と `{ runId }` を返し、実行は裏で進む
   - 本文の形が正しくなければ `invalid_request`。タスクファイルの検証エラーは `invalid_config` で、`ConfigError` の文言をそのまま返す。ベースのコミットなどを git が解決できないとき（`GitError`）も `invalid_config` で、git のメッセージを返す。担当と違うリポジトリは `repo_mismatch`、停止を始めた daemon は `daemon_stopping`（503）
@@ -204,7 +204,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 続きがバッファから消えていたとき、前の起動で振った `id` のとき（daemon が再起動した）、連番が daemon の持つものより大きいとき、`Last-Event-ID` の形式が違うときは、`event: reset`（`data: { seq }`）を送る。クライアントは状態を取り直す。`reset` のあとは、その `seq` より後のイベントが届く
   - クライアントが読むのが追いつかず、送っていないイベントが 1000 件たまったときも、ためずに捨てて `reset` を送る
   - 15 秒ごとにコメント行（`: keep-alive`）を送って接続を保つ。切断されたら購読を外す。実行が終わっても接続は閉じない（クライアントが `run.finished` を見て閉じる）
-  - daemon が止まるときは、止めた実行の `run.finished` までを送ってから `event: end`（`data: { seq }`）を送って閉じる。daemon は、実行を止め終えてから EventHub を閉じ（`close`）、接続が閉じるのを 1 秒（`closeGraceMs`）まで待って、残った接続を切る。読むのが遅い接続は `end` を受け取れずに切られることがある
+  - daemon が止まるときは、止めた実行の `run.finished` までを送ってから `event: end`（`data: { seq }`）を送って閉じる。daemon は、実行を止め終えてから EventHub を閉じ（`close`）、応答を終えた接続から閉じていく。送り終えていない接続は 1 秒（`closeGraceMs`）まで待って切るので、読むのが遅い接続は `end` を受け取れずに切られることがある
   - `HEAD` は 405 `method_not_allowed`（本文を読まない要求で購読を始めると、閉じられずに残るため）。ログの追従（`?follow=1`）も同じ
 - ログ: `GET /api/runs/:runId/tasks/:taskId/attempts/:attempt/log?kind=agent|verify&offset=`
   - `offset` バイト目から最大 1 MiB を `text/plain` で返す。次に読む位置を `X-Log-Offset`、ファイルの大きさを `X-Log-Size` で返す
@@ -234,7 +234,9 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - **EventHub**
   - 全実行のイベントに daemon 内の連番 `seq` を振り、直近 1000 件を残す
   - `since(seq)` は、その後のイベントと、欠けずに返せたか（`complete`）を返す
-  - 最後の連番より大きい `seq`（再起動前の daemon のもの）は `complete: false` にして、状態を取り直させる
+  - 最後の連番より大きい `seq`（この daemon が振っていないもの）は `complete: false` にして、状態を取り直させる
+  - 連番は起動のたびに 1 から振り直すので、起動ごとに変わる印（`epoch`）を持つ。API はこれを SSE の `id` に付け、前の起動で振った `id` と区別する
+  - `close()` は、もうイベントが来ないことを購読者に伝える（`subscribe` の 2 つ目の引数 `onClose` を 1 度呼ぶ）。購読は、購読者が解除するまで残す。閉じたあとの購読では `onClose` を呼ばないので、購読者は `closed` を見る
 - **接続情報**
   - `.kantoku/daemon.json`（`{ pid, host, port, token, startedAt, version }`）を 0600 で作る
   - 作るときは排他的に作る（`wx`）。動いている daemon のファイルがあれば起動しない。プロセスがもういないファイルは置き換える
@@ -246,7 +248,9 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   1. 新しい実行を断る
   2. 登録の途中のものを待つ
   3. 動いている実行を止めて `interrupted` にする
-  4. HTTP サーバーを閉じ、`daemon.json` を消す
+  4. EventHub を閉じる。イベントの SSE は、たまっている分（止めた実行の `run.finished` まで）を送り、`event: end` を送って閉じる
+  5. HTTP サーバーを閉じる。新しい接続は受け付けず、応答を終えた接続から閉じる。応答の途中の接続は 1 秒（`closeGraceMs`）まで待ち、残っていれば切る
+  6. DB を閉じ、`daemon.json` を消す
   - 止めている間にもう一度シグナルが来たら、プロセスの中のエージェントと検証すべてに SIGKILL を送る。シグナルはプロセス全体のものなので、1 プロセスに 1 つの daemon を前提とする
 
 ### 開発環境の決めごと

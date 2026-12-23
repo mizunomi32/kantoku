@@ -158,13 +158,38 @@ describe("daemon の API", () => {
     expect(daemon.hub.subscriberCount).toBe(0);
   });
 
-  test("読まれない接続が残っていても、daemon は止まる", async () => {
+  test("end まで送り終えた接続は、猶予を待たずに閉じる", async () => {
+    const sse = await events();
+    await sse.nextEvent();
+    const started = Date.now();
+    const stopped = daemon.stop();
+    expect(await sse.nextEvent()).toMatchObject({ event: "end" });
+    await stopped;
+    // 猶予は 1 秒。送り終えた接続が残っていても、それを待たない
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  test("読まれずに書き込みが止まった接続は、猶予のあとで切って止まる", async () => {
     const res = await fetch(`${daemon.url}/api/events`, { headers: auth });
     expect(res.status).toBe(200);
-    // 本文を読まないまま止める。待つのは短い猶予だけ
+    // 本文を読まないまま、ソケットのバッファーに収まらない量を流す
+    const reason = "x".repeat(20_000);
+    for (let i = 0; i < 900; i++) {
+      daemon.hub.publish({
+        type: "task.retry",
+        runId: "r",
+        at: new Date().toISOString(),
+        taskId: "a",
+        attempt: 1,
+        reason,
+      });
+    }
     const started = Date.now();
     await daemon.stop();
-    expect(Date.now() - started).toBeLessThan(5000);
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(900);
+    expect(elapsed).toBeLessThan(5000);
+    expect(daemon.hub.subscriberCount).toBe(0);
     await res.body?.cancel().catch(() => {});
   });
 });

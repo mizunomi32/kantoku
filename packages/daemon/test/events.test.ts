@@ -10,6 +10,67 @@ const ev = (taskId: string): OrchestratorEvent => ({
   at: "2026-12-20T10:00:00.000Z",
 });
 
+describe("EventHub の close", () => {
+  test("購読者に 1 度だけ伝え、closed になる。購読は解除するまで残る", () => {
+    const hub = new EventHub();
+    let closed = 0;
+    const off = hub.subscribe(
+      () => {},
+      () => closed++,
+    );
+    expect(hub.closed).toBe(false);
+    hub.close();
+    hub.close();
+    expect(closed).toBe(1);
+    expect(hub.closed).toBe(true);
+    expect(hub.subscriberCount).toBe(1);
+    off();
+    expect(hub.subscriberCount).toBe(0);
+  });
+
+  test("onClose が投げても、解除しても、ほかの購読者に伝える", () => {
+    const hub = new EventHub();
+    const called: string[] = [];
+    hub.subscribe(
+      () => {},
+      () => {
+        called.push("a");
+        throw new Error("boom");
+      },
+    );
+    const off = hub.subscribe(
+      () => {},
+      () => {
+        called.push("b");
+        off();
+      },
+    );
+    hub.subscribe(
+      () => {},
+      () => called.push("c"),
+    );
+    hub.subscribe(() => {});
+    expect(() => hub.close()).not.toThrow();
+    expect(called).toEqual(["a", "b", "c"]);
+    expect(hub.subscriberCount).toBe(3);
+  });
+
+  test("閉じたあとの購読では onClose を呼ばない (closed で分かる)。イベントは流せる", () => {
+    const hub = new EventHub();
+    hub.close();
+    let closed = 0;
+    const seen: number[] = [];
+    hub.subscribe(
+      (e) => seen.push(e.seq),
+      () => closed++,
+    );
+    expect(hub.closed).toBe(true);
+    hub.publish(ev("a"));
+    expect(closed).toBe(0);
+    expect(seen).toEqual([1]);
+  });
+});
+
 describe("EventHub", () => {
   test("連番を振って購読者に配り、解除すれば届かない", () => {
     const hub = new EventHub();
