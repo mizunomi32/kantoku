@@ -225,7 +225,7 @@ describe("トークンの照合", () => {
       // 空のトークンは、ヘッダーの形式として断る (設定のない参照用のトークンとは合わない)
       for (const header of ["Bearer ", "Bearer"]) {
         const res = await target.request("/api/health", { headers: { Authorization: header } });
-        expect([400, 401]).toContain(res.status);
+        expect(res.status).toBe(400);
       }
     },
   );
