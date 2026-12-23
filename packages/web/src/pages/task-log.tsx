@@ -148,6 +148,7 @@ function TaskLog({
           source={{ runId, taskId, attempt, kind }}
           format={format}
           recorded={kind === "agent" ? record.agentLog : record.verifyLog}
+          verified={record.verifyExitCode !== undefined || record.verifyLog !== undefined}
           onEnded={onEnded}
         />
       ) : (

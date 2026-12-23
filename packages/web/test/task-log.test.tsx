@@ -6,7 +6,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../src/app.tsx";
 import { LogLines } from "../src/components/log-lines.tsx";
 import { parseTaskLogSearch, taskLogLink } from "../src/log/link.ts";
-import { CHUNK_BYTES } from "../src/log/window.ts";
+import { CHUNK_BYTES, MAX_CHARS } from "../src/log/window.ts";
+import { POLL_MS } from "../src/pages/task-log.tsx";
 import { createAppRouter } from "../src/router.tsx";
 import { session } from "../src/session.ts";
 import { apiFailure } from "./helpers.ts";
@@ -36,11 +37,14 @@ const setTask = (agent: string, attempts: object[], status = "running") => {
   run = { status, tasks: [{ id: "t1", agent, status: "running", branch: "b", attempts }] };
 };
 
+/** false なら、この daemon が動かしていない実行 (kantoku run --local など) */
+let managed = true;
 const openLog = (initial: string | undefined) =>
   stubLog(initial, ({ url }) => {
     const { pathname } = new URL(url);
     if (pathname === "/api/runs/r1") return Response.json({ run: { ...RUN, ...run } });
     if (pathname === "/api/events") {
+      if (!managed) return apiFailure(409, "run_not_managed");
       return new Response("event: ready\ndata: {}\n\n", { headers: { "Content-Type": "text/event-stream" } });
     }
     return apiFailure(404, "run_not_found");
@@ -64,6 +68,7 @@ const status = () => document.querySelector(".log-foot [role=status]")?.textCont
 beforeEach(() => {
   vi.stubGlobal("scrollTo", () => {});
   viewPx = 400;
+  managed = true;
   // jsdom は配置を計算しないので、本文の高さだけを決める。行の高さは見積もりのまま
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
     return this.classList.contains("log") ? viewPx : 0;
@@ -72,7 +77,7 @@ beforeEach(() => {
     return Number.parseFloat((this.firstElementChild as HTMLElement | null)?.style.height ?? "0") || 0;
   });
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
-    return (this.textContent?.split("\n").length ?? 1) * 20;
+    return (this.textContent ?? "").replace(/\n$/, "").split("\n").length * 20;
   });
   HTMLElement.prototype.scrollTo = function (this: HTMLElement, options?: ScrollToOptions | number) {
     this.scrollTop = Math.min(
@@ -107,16 +112,17 @@ test("動いている試行のログを、整形して追いかける。中身�
 test("改行で終わっていない最後の行は、試行が終わったら整形して出す", async () => {
   const log = openLog(`${said("途中")}${said("最後").trimEnd()}`);
   open();
-  await shown(/^途中$/);
+  await shown(/^途中\n$/);
   log.last.finish();
-  await shown(/^途中\n最後$/);
+  await shown(/^途中\n最後\n$/);
 });
 
 test("続きを読んで足した行には付いていかない。追いかけて足された行には付いていく", async () => {
   const rows = (n: number) =>
     Array.from({ length: n }, (_, i) => ({ key: String(i), text: `行${i}`, lines: 1, continued: false }));
+  const onAtEnd = vi.fn();
   const view = (n: number, hasLater: boolean) => (
-    <LogLines handle={createRef()} rows={rows(n)} formatted={false} hasLater={hasLater} onAtEnd={() => {}} />
+    <LogLines handle={createRef()} rows={rows(n)} formatted={false} hasLater={hasLater} onAtEnd={onAtEnd} />
   );
   const { rerender } = render(view(0, true));
   rerender(view(100, true));
@@ -126,6 +132,8 @@ test("続きを読んで足した行には付いていかない。追いかけ�
   await new Promise(requestAnimationFrame);
   // 続きを読んだら、終わりまで着いた
   rerender(view(200, false));
+  // 位置は変わらず、scroll のイベントも届かないが、もう末尾ではない
+  expect(onAtEnd).toHaveBeenLastCalledWith(false);
   await new Promise(requestAnimationFrame);
   expect(body().scrollTop).toBe(scrollTop);
 
@@ -138,16 +146,43 @@ test("続きを読んで足した行には付いていかない。追いかけ�
 test("そのままの形に切り替えられ、読み直さない。URL にも残る", async () => {
   const log = openLog(said("こんにちは"));
   const router = open();
-  await shown(/^こんにちは$/);
+  await shown(/^こんにちは\n$/);
   fireEvent.click(screen.getByRole("link", { name: "そのまま" }));
   await shown('"type":"assistant"');
   expect(router.state.location.search).toEqual({ attempt: 1, view: "raw" });
   expect(current("表示の形")).toEqual(["そのまま"]);
   fireEvent.click(screen.getByRole("link", { name: "読みやすく" }));
-  await shown(/^こんにちは$/);
+  await shown(/^こんにちは\n$/);
   expect(router.state.location.search).toEqual({ attempt: 1 });
   expect(current("表示の形")).toEqual(["読みやすく"]);
   expect(log.followers).toHaveLength(1);
+});
+
+test("イベントを受け取れない実行は、終わるまで記録を取り直す", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    managed = false;
+    setTask("command", []);
+    const log = openLog("x\n");
+    open();
+    expect(await screen.findByText("まだ試行が始まっていません")).toBeDefined();
+    setTask("command", [attempt(1)]);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(await screen.findByRole("link", { name: "試行 1（実行中）" })).toBeDefined();
+    setTask("command", [attempt(1, ended), attempt(2)]);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(await screen.findByRole("link", { name: "試行 2（実行中）" })).toBeDefined();
+    setTask("command", [attempt(1, ended), attempt(2, ended)], "completed");
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(await screen.findByRole("link", { name: "試行 2" })).toBeDefined();
+    // 終わったら、もう取り直さない
+    const reads = () => log.sent.filter((r) => r.url.endsWith("/api/runs/r1")).length;
+    const before = reads();
+    await vi.advanceTimersByTimeAsync(POLL_MS * 3);
+    expect(reads()).toBe(before);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("整形できないエージェントと検証のログには、形の切り替えを出さない", async () => {
@@ -239,8 +274,20 @@ test("大きなログは、前の部分を出していないことを伝え、�
   log.last.finish();
   await waitFor(() => expect(status()).toBe("終わりまで記録されています"));
   expect(screen.getByText("これより前の 512 KB は表示していません")).toBeDefined();
-  fireEvent.click(screen.getByRole("button", { name: "前の部分を読む" }));
+  const button = screen.getByRole("button", { name: "前の部分を読む" });
+  let release!: () => void;
+  log.gate.wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  button.focus();
+  expect(body().scrollTop).toBeGreaterThan(0);
+  fireEvent.click(button);
+  // 読んだ分が入るところに、先に移る
+  expect(body().scrollTop).toBe(0);
+  release();
   await waitFor(() => expect(screen.queryByText(/表示していません/)).toBeNull(), { timeout: 10_000 });
+  // ボタンが消えたので、フォーカスは本文に移る
+  await waitFor(() => expect(document.activeElement).toBe(body()));
 });
 
 test.each([
@@ -273,13 +320,17 @@ test("状態の記録がなければ、そろっているとは言わない", as
   await waitFor(() => expect(status()).toContain("分かりません"));
 });
 
-test("ファイルのない検証のログは、ないことを伝える", async () => {
-  setTask("command", [attempt(1, ended)], "completed");
+test.each([
+  ["検証を実行した記録がありません", {}],
+  ["検証は実行しましたが、ログのファイルが見つかりません", { verifyExitCode: null }],
+  ["検証は実行しましたが、ログのファイルが見つかりません", { verifyLog: { state: "complete" } }],
+])("ファイルのない検証のログは、記録に合わせて伝える: %s %j", async (why, record) => {
+  setTask("command", [attempt(1, { ...ended, ...record })], "completed");
   const log = openLog(undefined);
   open("?kind=verify");
   await waitFor(() => expect(log.followers).toHaveLength(1));
   log.last.finish({ state: "unknown" });
-  expect(await screen.findByText("検証のログはありません")).toBeDefined();
+  expect((await screen.findByText("検証のログはありません")).parentElement?.textContent).toContain(why);
 });
 
 test("繋ぎ直しているときと、読めなかったときは、そう伝える", async () => {
@@ -315,6 +366,53 @@ test("ない実行・タスク・試行は、そう伝える", async () => {
   open();
   expect(await screen.findByText("まだ試行が始まっていません")).toBeDefined();
 });
+
+test("URL の知らない値は、画面にも渡らない", async () => {
+  const log = openLog("x\n");
+  open(`?attempt=${encodeURIComponent('"1\u202e"')}&kind=zzz&view=html`);
+  await shown("x");
+  expect(new URL(log.last.url).searchParams.get("kind")).toBe("agent");
+  expect(new URL(log.last.url).pathname).toContain("/attempts/1/");
+  expect(current("ログの種類")).toEqual(["エージェント"]);
+  expect(current("表示の形")).toEqual(["読みやすく"]);
+  expect(document.body.textContent).not.toContain("\u202e");
+});
+
+test("画面の文字をつなげると、まとまりの境目でも元の行のとおりになる", async () => {
+  setTask("command", [attempt(1)]);
+  viewPx = 100_000;
+  const all = `${Array.from({ length: 50 }, (_, i) => `行${i}\n`).join("")}${"長".repeat(9000)}\n\n\n終わり\n`;
+  openLog(all);
+  open();
+  await shown("終わり");
+  expect(document.querySelectorAll(".log-row").length).toBeGreaterThan(4);
+  expect(body().textContent).toBe(all);
+});
+
+test("離れて読んでいる間に上限に達したことと、終わったあとに続きがあることを伝える", async () => {
+  setTask("command", [attempt(1)]);
+  const log = openLog("0123456789\n".repeat(1000));
+  open();
+  await shown("0123456789");
+  fireEvent.keyDown(body(), { key: "Home" });
+  await screen.findByRole("button", { name: "末尾へ" });
+  const line = `${"z".repeat(999)}\n`;
+  log.write(line.repeat(Math.ceil((MAX_CHARS + CHUNK_BYTES) / line.length)));
+  await waitFor(() => expect(status()).toBe("続きの受け取りを止めています。末尾ではありません"), {
+    timeout: 30_000,
+  });
+  expect(screen.getByRole("button", { name: "続きを読む" })).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: "末尾へ" }));
+  await waitFor(() => expect(log.followers).toHaveLength(2), { timeout: 10_000 });
+  log.last.finish();
+  await waitFor(() => expect(status()).toBe("終わりまで記録されています"), { timeout: 10_000 });
+  // 上限を超えるまで前を読むと、後ろを捨てる
+  while (screen.queryByRole("button", { name: "続きを読む" }) === null) {
+    fireEvent.click(await screen.findByRole("button", { name: "前の部分を読む" }));
+    await waitFor(() => expect(screen.queryByText("読み込んでいます…")).toBeNull(), { timeout: 10_000 });
+  }
+  expect(status()).toBe("終わりまで記録されています（この先に、表示していない部分があります）");
+}, 90_000);
 
 test("URL の知らない値は使わない。リンクは、指定した分だけを持つ", () => {
   expect(parseTaskLogSearch({ attempt: 2, kind: "verify", view: "raw", x: 1 })).toEqual({

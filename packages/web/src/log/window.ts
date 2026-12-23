@@ -130,8 +130,8 @@ export class LogWindow {
   #filter: TextFilter = sanitizeFilter();
   /** 出した分が、行の途中で終わっている */
   #midLine = false;
-  /** 整形するのに、行の途中から始まっている。その行は整形できないので、次の改行まで出さない (前を読むと出る) */
-  #skipping = false;
+  /** 整形するのに、行の途中から始まっている。その行は整形できないので、次の改行までこれでそのまま出す (前を読むと整形する) */
+  #fragment: TextFilter | undefined;
   #chars = 0;
   #flushed = false;
 
@@ -142,6 +142,10 @@ export class LogWindow {
 
   get formatted(): boolean {
     return this.#format !== undefined;
+  }
+
+  get isEmpty(): boolean {
+    return this.#blocks.length === 0;
   }
 
   get start(): number {
@@ -210,7 +214,7 @@ export class LogWindow {
     if (this.#flushed) return;
     this.#flushed = true;
     const block = this.#blocks.at(-1);
-    if (block) this.#write(block.body, this.#filter.flush());
+    if (block) this.#write(block.body, (this.#fragment ?? this.#filter).flush());
   }
 
   /** start の手前から読む位置 */
@@ -220,14 +224,17 @@ export class LogWindow {
 
   /**
    * earlierOffset から読んだ分を前に足す。next は、API が返した次の位置。
-   * 文字と位置の対応が分からず、つなげられないときは、持っていた分を捨てて、読んだ分だけにする
+   * 文字と位置の対応が分からず、つなげられないときは、持っていた分を捨てて、読んだ分だけにする。
+   * まだ何も持っていないときも、読んだ分だけにする (start は文字の途中かもしれず、そこでつなぐと文字が壊れる)
    */
   prepend(text: string, next: number): void {
     const { start, earlierOffset: from } = this;
     const cut = from > 0 ? cutPrefix(text, next - from) : 0;
     let added = text;
-    let replaced = false;
-    if (next > start) {
+    let replaced = this.#blocks.length === 0;
+    if (replaced) {
+      // つなぐ相手がない
+    } else if (next > start) {
       // 先頭まで 1 回分より短かったので、持っている分と重なっている。重なりをバイト数で除く。
       // UTF-8 として正しくないバイトがあると、文字列のバイト数が元と変わるので、正しく除けない
       const bytes = new TextEncoder().encode(text);
@@ -271,7 +278,7 @@ export class LogWindow {
   #rebuild(): void {
     this.#filter = this.#format ? lineFilter(this.#format) : sanitizeFilter();
     this.#midLine = this.start > 0;
-    this.#skipping = this.formatted && this.start > 0;
+    this.#fragment = this.formatted && this.start > 0 ? sanitizeFilter() : undefined;
     this.#flushed = false;
     this.#chars = 0;
     this.#blocks = this.#blocks.map((b) => {
@@ -287,12 +294,11 @@ export class LogWindow {
     if (block.inHead) {
       const newline = text.indexOf("\n");
       const head = newline < 0 ? text : text.slice(0, newline + 1);
-      if (!this.#skipping) this.#write(block.head, this.#filter.push(head));
+      this.#write(block.head, (this.#fragment ?? this.#filter).push(head));
       if (newline < 0) return;
       block.inHead = false;
       rest = text.slice(newline + 1);
-      if (this.#skipping) this.#midLine = false;
-      this.#skipping = false;
+      this.#fragment = undefined;
     }
     this.#write(block.body, this.#filter.push(rest));
   }

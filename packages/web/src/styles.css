@@ -695,11 +695,6 @@ main:has(.log-page) {
   unicode-bidi: plaintext;
 }
 
-/* 空の行だけのまとまりや、空の行で終わるまとまりの高さを保つ。文字にすると、コピーに余分な改行が入る */
-.log-row::after {
-  content: "\200b";
-}
-
 /* 長い 1 行を分けた、続きの印。選択してコピーしても入らない */
 .log-row-continued::before {
   position: absolute;

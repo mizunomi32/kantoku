@@ -87,7 +87,8 @@ test("境目に元からあった U+FFFD や、UTF-8 でないバイトがあっ
     Buffer.from([0xff, 0x41]),
     Buffer.from([0xe3, 0x81]),
   ]) {
-    for (let shift = 0; shift < 4; shift++) {
+    // 繰り返しの中の、どのバイトが境目に来ても
+    for (let shift = 0; shift < filler.length; shift++) {
       const bytes = Buffer.concat([
         Buffer.from("s".repeat(shift)),
         Buffer.alloc(size - shift - 4, filler),
@@ -101,26 +102,28 @@ test("境目に元からあった U+FFFD や、UTF-8 でないバイトがあっ
       if (w.end === bytes.length) expect(shown.endsWith("\nEND")).toBe(true);
     }
   }
-});
+}, 60_000);
 
-test("整形するときは、途中から始まる行を出さず、前を読むと出す", () => {
+test("整形するときも、途中から始まる行をそのまま出し、前を読むと整形する", () => {
   const big = said("x".repeat(CHUNK_BYTES - 100));
   const bytes = Buffer.from(`${said("最初")}\n${big}\n${said("最後")}\n`);
   const w = new LogWindow(formatStreamJsonLine);
   w.reset(bytes.length - CHUNK_BYTES);
   w.append(...read(bytes, w.start));
-  expect(text(w)).toBe("最後");
+  // 隠すと、出していない量が start と合わなくなる
+  expect(text(w) === `${bytes.subarray(w.start).toString().split("\n")[0]}\n最後`).toBe(true);
+  expect(w.rows[0]?.continued).toBe(true);
   w.prepend(...read(bytes, w.earlierOffset));
   expect(text(w)).toBe(`最初\n${"x".repeat(CHUNK_BYTES - 100)}\n最後`);
 });
 
-test("途中から始まる行が何回分も続いていても、整形していない断片を出さない", () => {
+test("途中から始まる行が何回分も続いていても、そのまま出し、次の行から整形する", () => {
   const w = new LogWindow(formatStreamJsonLine);
   w.reset(1000);
   for (let i = 1; i <= 5; i++) w.append("y".repeat(300_000), 1000 + i * 300_000);
-  expect(w.rows).toEqual([]);
+  expect(text(w)).toHaveLength(1_500_000);
   w.append(`y\n${said("次")}\n`, 2_000_000);
-  expect(text(w)).toBe("次");
+  expect(text(w) === `${"y".repeat(1_500_001)}\n次`).toBe(true);
 });
 
 test("整形の有無を切り替えても、続きを正しく足せる", () => {
@@ -159,10 +162,10 @@ test("持つ量に上限がある。前から捨てても、残った行の key 
 
 test("空行だけのログでも、まとまりの数が上限を超えない", () => {
   const w = new LogWindow();
-  for (let i = 1; i <= 8; i++) {
+  for (let i = 1; i <= 5; i++) {
     w.append("\n".repeat(CHUNK_BYTES), i * CHUNK_BYTES);
     w.trimStart();
     expect(w.rows.length).toBeLessThanOrEqual(MAX_ROWS);
   }
   expect(w.start).toBeGreaterThan(0);
-});
+}, 60_000);

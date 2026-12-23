@@ -125,10 +125,14 @@ export class LogFeed {
       const chunk = await readLog(this.#source, this.#window.earlierOffset, signal);
       // 待っている間に、前の方を捨てていた。つながらないので使わない
       if (signal.aborted || this.#window.start !== start) return;
-      const { end } = this.#window;
+      const { end, isEmpty } = this.#window;
       this.#window.prepend(chunk.text, chunk.next);
       this.#window.trimEnd();
-      if (this.#window.end !== end) this.#hold();
+      if (this.#window.end !== end) {
+        // まだ何も届いていなかったときは、読んだ分の続きから追いかけ直す
+        if (isEmpty && this.#phase.kind === "following") this.#follow();
+        else this.#hold();
+      }
       this.#finishIfComplete();
     });
   }
