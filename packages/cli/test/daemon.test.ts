@@ -9,6 +9,7 @@ import {
   readlinkSync,
   readSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import {
   access,
@@ -853,6 +854,109 @@ describe("本物のプロセスとシグナル", () => {
       expect((await daemonCli(["stop"])).code).toBe(0);
     },
   );
+
+  describe("start は、起動し終えたら、出力を書き終えてから自分で終わる", () => {
+    // Node が自然に終わるときは、片付けの途中でシグナルの処理が外れる。その間を、自然に終わる直前の beforeExit で作る
+    const script = `process.on("beforeExit", () => {
+      process.removeAllListeners("SIGTERM");
+      process.kill(process.pid, "SIGTERM");
+    })`;
+    const nodeArgs = ["--import", `data:text/javascript,${encodeURIComponent(script)}`];
+    const track = async () => {
+      const info = (await readDaemonFile(repo)) as DaemonInfo;
+      pids.add(info.pid);
+      return info;
+    };
+
+    test("終わりかけに届いたシグナルで、落ちたことにならない", async () => {
+      const starting = spawnCliWith({ nodeArgs }, "daemon", "start");
+      const result = await starting.closed;
+      const info = await track();
+      expect(result).toEqual([0, null]);
+      expect(starting.out()).toContain(`daemon を起動しました: http://127.0.0.1:${info.port}`);
+    });
+
+    test.skipIf(process.platform !== "linux").each([
+      ["標準出力に書けない", "stdout", 1],
+      ["標準エラー出力に書けない", "stderr", 0],
+    ] as const)("%s", async (_name, which, code) => {
+      const fd = openSync("/dev/full", "w");
+      const starting = spawnCliWith({ nodeArgs, [which]: fd }, "daemon", "start", "--host", "0.0.0.0");
+      closeSync(fd);
+      const result = await starting.closed;
+      await track();
+      expect(result).toEqual([code, null]);
+      expect(starting.out()).toContain(which === "stdout" ? "標準出力に書けません: ENOSPC" : "起動しました");
+    });
+
+    test.each(["stdout", "stderr"] as const)("%s の受け手が先に閉じている", async (which) => {
+      const starting = spawnCliWith({ nodeArgs }, "daemon", "start", "--host", "0.0.0.0");
+      starting.child[which]?.destroy();
+      const result = await starting.closed;
+      await track();
+      expect(result).toEqual([0, null]);
+    });
+
+    /** いっぱいにしたパイプを stdout にして起動し、daemon が動き始めるまで待つ */
+    async function stuck() {
+      const fifo = path.join(repo, "fifo");
+      spawnSync("mkfifo", [fifo]);
+      const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+      const fd = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+      for (const size of [4096, 1]) {
+        try {
+          for (;;) writeSync(fd, "x".repeat(size));
+        } catch {
+          // もう入らない
+        }
+      }
+      // 警告は結果の前に stderr に出る
+      const starting = spawnCliWith({ nodeArgs, stdout: fd }, "daemon", "start", "--host", "0.0.0.0");
+      closeSync(fd);
+      await until(() => starting.out().includes("0.0.0.0 で待ち受けます"));
+      await track();
+      return { starting, reader };
+    }
+
+    test.skipIf(process.platform !== "linux")("受け手が読むまで待ち、出力を切らない", async () => {
+      const { starting, reader } = await stuck();
+      let text = "";
+      try {
+        const chunk = Buffer.alloc(65536);
+        await until(() => {
+          try {
+            text += chunk.toString("utf8", 0, readSync(reader, chunk));
+          } catch {
+            // まだ届いていない
+          }
+          return starting.child.exitCode !== null || starting.child.signalCode !== null;
+        });
+        expect(await starting.closed).toEqual([0, null]);
+        // 書き手はもういない。残りを、終わり (0 バイト) まで読む
+        for (let n = readSync(reader, chunk); n > 0; n = readSync(reader, chunk)) {
+          text += chunk.toString("utf8", 0, n);
+        }
+      } finally {
+        closeSync(reader);
+      }
+      expect(text.replace(/^x+/, "")).toMatch(/^daemon を起動しました: .*\nログ: .*\n$/);
+    });
+
+    test.skipIf(process.platform !== "linux")("受け手が読まなくても、シグナルで終わる", async () => {
+      const { starting, reader } = await stuck();
+      try {
+        starting.child.kill("SIGTERM");
+        // 結果を書き始める前に届いた分は無視されるので、終わるまで送る
+        await until(() => {
+          starting.child.kill("SIGTERM");
+          return starting.child.exitCode !== null || starting.child.signalCode !== null;
+        });
+        expect(await starting.closed).toEqual([0, null]);
+      } finally {
+        closeSync(reader);
+      }
+    });
+  });
 
   test("daemon が止まるのを待つ間にもう一度シグナルが来たら、後始末を待たずに、終了コード 1 で終わる", async () => {
     const { daemon, agent: stubborn } = await foregroundWithAgent(stubbornAgent());
@@ -2796,6 +2900,37 @@ describe("バックグラウンドで起動するプロセス", () => {
     expect(await exists(daemonFilePath(repo))).toBe(false);
   });
 
+  const CAP = 256 * 1024;
+  test.each<[string, string, string[], string[]]>([
+    [
+      "切れた行のあとに、続きの行がある",
+      `"あ".repeat(${CAP}) + "\\n原因\\n"`,
+      ["原因"],
+      // 読む範囲の外から続いている行は、見せない
+      ["あ", "\uFFFD"],
+    ],
+    ["1 行だけで、改行で終わる", `"x" + "あ".repeat(${CAP}) + "原因\\n"`, ["…あ", "あ原因"], ["\uFFFD"]],
+    ["1 行だけで、改行がない (1)", `"あ".repeat(${CAP}) + "原因"`, ["…あ", "あ原因"], ["\uFFFD"]],
+    ["1 行だけで、改行がない (2)", `"あ".repeat(${CAP}) + "原因x"`, ["…あ", "あ原因x"], ["\uFFFD"]],
+    ["1 行だけで、改行がない (3)", `"あ".repeat(${CAP}) + "原因xy"`, ["…あ", "あ原因xy"], ["\uFFFD"]],
+    [
+      "ちょうど行の始まりで切れる",
+      `(() => { const tail = "境目\\n" + "x".repeat(${CAP - 14}) + "\\n原因"; return "前の行\\n" + tail; })()`,
+      ["境目", "原因"],
+      ["前の行"],
+    ],
+  ])(
+    "失敗したときに見せるログは、終わりの 256 KiB から、壊れた文字を出さずに選ぶ: %s",
+    async (_name, text, shown, hidden) => {
+      const script = `const b = Buffer.from(${text}); for (let i = 0; i < b.length; ) i += fs.writeSync(1, b, i); process.exit(3)`;
+      const res = await daemonCli(["start"], { command: [process.execPath, "-e", script] });
+      expect(res.code).toBe(1);
+      // 失敗したときに長い行を全部は出さないよう、含むかどうかだけを比べる
+      expect(shown.filter((s) => !res.stderr.includes(s))).toEqual([]);
+      expect(hidden.filter((s) => res.stderr.includes(s))).toEqual([]);
+    },
+  );
+
   test("すぐに終わったプロセスは、起動の途中で終わったと伝える (何度やっても取りこぼさない)", async () => {
     for (let i = 0; i < 40; i++) {
       const res = await daemonCli(["start"], {
@@ -2900,37 +3035,6 @@ describe("メッセージに出す文字", () => {
 
   test("--host の誤りを伝えるときも、制御文字はそのまま出さない", async () => {
     const res = await daemonCli(["start", "--host", `bad${ESC}[2J`]);
-  const CAP = 256 * 1024;
-  test.each<[string, string, string[], string[]]>([
-    [
-      "切れた行のあとに、続きの行がある",
-      `"あ".repeat(${CAP}) + "\\n原因\\n"`,
-      ["原因"],
-      // 読む範囲の外から続いている行は、見せない
-      ["あ", "\uFFFD"],
-    ],
-    ["1 行だけで、改行で終わる", `"x" + "あ".repeat(${CAP}) + "原因\\n"`, ["…あ", "あ原因"], ["\uFFFD"]],
-    ["1 行だけで、改行がない (1)", `"あ".repeat(${CAP}) + "原因"`, ["…あ", "あ原因"], ["\uFFFD"]],
-    ["1 行だけで、改行がない (2)", `"あ".repeat(${CAP}) + "原因x"`, ["…あ", "あ原因x"], ["\uFFFD"]],
-    ["1 行だけで、改行がない (3)", `"あ".repeat(${CAP}) + "原因xy"`, ["…あ", "あ原因xy"], ["\uFFFD"]],
-    [
-      "ちょうど行の始まりで切れる",
-      `(() => { const tail = "境目\\n" + "x".repeat(${CAP - 14}) + "\\n原因"; return "前の行\\n" + tail; })()`,
-      ["境目", "原因"],
-      ["前の行"],
-    ],
-  ])(
-    "失敗したときに見せるログは、終わりの 256 KiB から、壊れた文字を出さずに選ぶ: %s",
-    async (_name, text, shown, hidden) => {
-      const script = `const b = Buffer.from(${text}); for (let i = 0; i < b.length; ) i += fs.writeSync(1, b, i); process.exit(3)`;
-      const res = await daemonCli(["start"], { command: [process.execPath, "-e", script] });
-      expect(res.code).toBe(1);
-      // 失敗したときに長い行を全部は出さないよう、含むかどうかだけを比べる
-      expect(shown.filter((s) => !res.stderr.includes(s))).toEqual([]);
-      expect(hidden.filter((s) => res.stderr.includes(s))).toEqual([]);
-    },
-  );
-
     expect(res.code).toBe(1);
     expect(res.stderr).not.toContain(ESC);
     expect(res.stderr).toContain("bad\\u{1b}[2J");

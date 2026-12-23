@@ -167,6 +167,20 @@ process.exitCode = exitCode();
 // 中断された見るだけのコマンドは、それを待たずに終わる (run は、最後の報告を書き終えるまで待つ)
 settled = true;
 if (viewOnly && controller.signal.aborted) process.exit();
+// 自然に終わるのに任せると、Node が片付ける途中でシグナルの処理が外れ、そこに届いたシグナルで落ちたことになる。
+// 終わったコマンドは、出力を書き終えてから、自分で終わる。標準出力の失敗は標準エラー出力に伝えるので、標準出力が先
+if (completed) {
+  void flushed(process.stdout)
+    .then(() => flushed(process.stderr))
+    .then(() => process.exit(exitCode()));
+}
+
+/** ここまでの出力を書き終えるか、書けないと分かるまで待つ。書けなかったことの処理 (error イベント) は、write の返事のあとに動く */
+function flushed(stream: NodeJS.WriteStream): Promise<void> {
+  return new Promise((resolve) => {
+    stream.write("", () => setImmediate(resolve));
+  });
+}
 
 function run(): Promise<number> {
   return main(process.argv.slice(2), {
