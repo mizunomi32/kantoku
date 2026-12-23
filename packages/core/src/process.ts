@@ -1166,7 +1166,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         }
         const stalled =
           draining && atStart.draining && atStart.drains === drains && atStart.written === log.bytesWritten;
-        if ((arrived || draining) && !stalled && waits < MAX_CLOSE_WAITS) return waitClose();
+        // 出力が届いていれば、ログが進んでいなくても待つ。イベントループが止まっていた間は、書き込みが戻ったことも届かない
+        if ((arrived || (draining && !stalled)) && waits < MAX_CLOSE_WAITS) return waitClose();
         // 書き込みも closeGraceMs の間まったく進まない (ファイルシステムが止まったなど) なら、2 つのことが起きている。
         // - 出力が閉じていない。ログが進まないだけなら、先頭が終わったときに Node が出力の読み込みを再開するので、
         //   出力は閉じる。閉じないのは、出力を開いたまま残った子がいるから

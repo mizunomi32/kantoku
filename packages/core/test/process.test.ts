@@ -1502,7 +1502,8 @@ describe("シグナルを送れないプロセス", () => {
     "先頭が終わったあとも、残った子が出力を書くとき",
     () => {
       /** 1 回の書き込みに 10 ミリ秒かかるログ。bytesWritten は、大きな書き込みが終わったときだけ進む */
-      const slowLog = () => {
+      const slowLog = (firstWriteMs = 10) => {
+        let ms = firstWriteMs;
         const log = Object.assign(
           new Writable({
             write(chunk: Buffer, _encoding, callback) {
@@ -1510,7 +1511,8 @@ describe("シグナルを送れないプロセス", () => {
               setTimeout(() => {
                 log.bytesWritten += chunk.length;
                 callback();
-              }, 10);
+              }, ms);
+              ms = 10;
             },
           }),
           { bytesWritten: 0 },
@@ -1572,29 +1574,44 @@ describe("シグナルを送れないプロセス", () => {
         expect(res.tail).toContain("last");
       }, 30_000);
 
-      test("イベントループが止まっている間に届いた出力を、多くても最後まで読む", async () => {
-        const flag = path.join(dir, "arrived");
-        const ready = path.join(dir, "ready");
-        const child = `while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; echo "{}"; sleep 0.1; head -c 60000 /dev/zero; echo > ${flag}; head -c 90000 /dev/zero; echo last`;
-        const res = await runProcess(
-          sh(`setsid sh -c 'echo > ${ready}; ${child}' sh $$ & while [ ! -e ${ready} ]; do sleep 0.02; done`),
-          opts({
-            closeGraceMs: 2_000,
-            openLog: slowLog,
-            // 期限を過ぎ、出力がもう届いているところまで、イベントループを止める
-            onEvent: () => {
-              const started = Date.now();
-              const cell = new Int32Array(new SharedArrayBuffer(4));
-              while (Date.now() - started < 2_100 || (!existsSync(flag) && Date.now() - started < 20_000)) {
-                Atomics.wait(cell, 0, 0, 10);
-              }
-            },
-          }),
-        );
-        expect(res.outputCut).toBeUndefined();
-        expect(res.logError).toBeUndefined();
-        expect(res.tail).toContain("last");
-      }, 30_000);
+      test.each([
+        { name: "出力が多い", head: "", pause: "", firstWriteMs: 10 },
+        // 先頭が終わる前に始まった書き込みが、期限が来てもまだ戻らない
+        {
+          name: "ログの最初の書き込みがまだ戻らない",
+          head: "head -c 100000 /dev/zero; echo; sleep 0.3; ",
+          pause: "sleep 0.5; ",
+          firstWriteMs: 3_500,
+        },
+      ])(
+        "イベントループが止まっている間に届いた出力を、最後まで読む ($name)",
+        async ({ head, pause, firstWriteMs }) => {
+          const flag = path.join(dir, "arrived");
+          const ready = path.join(dir, "ready");
+          const child = `while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; echo "{}"; sleep 0.1; head -c 60000 /dev/zero; echo > ${flag}; head -c 90000 /dev/zero; ${pause}echo last`;
+          const res = await runProcess(
+            sh(
+              `setsid sh -c 'echo > ${ready}; ${child}' sh $$ & while [ ! -e ${ready} ]; do sleep 0.02; done; ${head}`,
+            ),
+            opts({
+              closeGraceMs: 2_000,
+              openLog: () => slowLog(firstWriteMs),
+              // 期限を過ぎ、出力がもう届いているところまで、イベントループを止める
+              onEvent: () => {
+                const started = Date.now();
+                const cell = new Int32Array(new SharedArrayBuffer(4));
+                while (Date.now() - started < 2_100 || (!existsSync(flag) && Date.now() - started < 20_000)) {
+                  Atomics.wait(cell, 0, 0, 10);
+                }
+              },
+            }),
+          );
+          expect(res.outputCut).toBeUndefined();
+          expect(res.logError).toBeUndefined();
+          expect(res.tail).toContain("last");
+        },
+        30_000,
+      );
     },
   );
 
