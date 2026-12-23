@@ -164,6 +164,7 @@ export interface RunRecord {
 
 export interface RunSummary {
   id: string;
+  taskFile: string;
   status: RunStatus;
   startedAt: string;
   endedAt?: string;
@@ -1021,7 +1022,7 @@ export class Store {
   listRuns(limit = 20): RunSummary[] {
     const rows = this.db
       .prepare(
-        `SELECT r.id, r.status, r.started_at, r.ended_at,
+        `SELECT r.id, r.task_file, r.status, r.started_at, r.ended_at,
                 COUNT(t.id) AS task_count,
                 SUM(CASE WHEN t.status = 'passed' THEN 1 ELSE 0 END) AS passed_count
          FROM runs r LEFT JOIN tasks t ON t.run_id = r.id
@@ -1031,6 +1032,7 @@ export class Store {
     return rows.map((r) =>
       compact({
         id: str(r.id) as string,
+        taskFile: str(r.task_file) as string,
         status: str(r.status) as RunStatus,
         startedAt: str(r.started_at) as string,
         endedAt: str(r.ended_at),
