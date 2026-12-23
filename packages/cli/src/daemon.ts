@@ -351,6 +351,15 @@ export function canonicalAddress(address: string): string | undefined {
 const systemInterfaces = () =>
   Object.values(networkInterfaces()).flatMap((list) => (list ?? []).map((i) => i.address));
 
+/** このマシンのアドレス。サンドボックスなどで調べられなければ undefined (ループバックの daemon は、それでも使える) */
+function ownAddresses(io: DaemonIo): Set<string | undefined> | undefined {
+  try {
+    return new Set((io.daemon?.interfaces ?? systemInterfaces)().map(canonicalAddress));
+  } catch {
+    return undefined;
+  }
+}
+
 type HostCheck =
   /** このマシンを指している */
   | { kind: "local"; connect: Connect }
@@ -379,16 +388,55 @@ function checkHost(host: string, io: DaemonIo): HostCheck {
   if (host.includes("%")) return { kind: "zone" };
   const address = canonicalAddress(host);
   if (address === undefined) return { kind: "name" };
-  const interfaces = new Set((io.daemon?.interfaces ?? systemInterfaces)().map(canonicalAddress));
+  const interfaces = ownAddresses(io);
   if (address === "0.0.0.0") return { kind: "local", connect: { host: "127.0.0.1" } };
   if (address === "::") {
     return {
       kind: "local",
-      connect: interfaces.has("::1") ? { host: "::1", fallback: "127.0.0.1" } : { host: "127.0.0.1" },
+      connect:
+        !interfaces || interfaces.has("::1") ? { host: "::1", fallback: "127.0.0.1" } : { host: "127.0.0.1" },
     };
   }
-  const local = address === "::1" || /^127\.\d+\.\d+\.\d+$/.test(address) || interfaces.has(address);
+  const local = address === "::1" || /^127\.\d+\.\d+\.\d+$/.test(address) || interfaces?.has(address);
   return local ? { kind: "local", connect: { host: address } } : { kind: "other" };
+}
+
+/**
+ * daemon.json の daemon に、どうつなぐか。トークンを送ってよい相手かは、どのコマンドもここだけで決める。
+ * target に noConnect があれば、決して接続しない (送る前に必ず確かめる)。理由の詳しいことは host と see から分かる
+ */
+function approach(io: DaemonIo, info: DaemonInfo): { host: HostCheck; see: Sight; target: Target } {
+  const host = checkHost(info.host, io);
+  const see = sight(io, info);
+  const target: Target =
+    host.kind !== "local"
+      ? { info, url: urlOf(info.host, info.port), noConnect: "address" }
+      : { ...targetOf(info, host.connect), ...(see.connect ? {} : { noConnect: "net" }) };
+  return { host, see, target };
+}
+
+/** つなぐ先がループバックか。違えば、記録や操作のトークンを暗号化せずに外へ送ることになる */
+const onLoopback = (target: Target) => isLoopbackHost(new URL(target.url).hostname);
+
+/**
+ * 見るだけのコマンド (status・list・logs) が、daemon.json の daemon につないでよいか。よければ、つなぐ先の URL。
+ * だめなら、つながずに記録を読めばよいだけなので、動いているかどうかまでは調べず、ファイルも片付けない。
+ * - "address": このマシンのループバックではない (名前も含む)
+ * - "net": 別のネットワークの名前空間で待ち受けている。ここから見える同じアドレスにいるのは、別の相手
+ * - "gone": もう動いていない (マシンが起動し直した、または、ここから見えるはずのプロセスがない)
+ */
+export function readableUrl(
+  info: DaemonInfo,
+  io: DaemonIo,
+): { url: string } | { refused: "address" | "net" | "gone" } {
+  if (impossiblePid(info.pid)) return { refused: "gone" };
+  const { host, see, target } = approach(io, info);
+  if (host.kind !== "local" || !onLoopback(target)) return { refused: "address" };
+  if (target.noConnect) {
+    const gone = see.process === "gone" || (see.here && see.process === "other");
+    return { refused: gone ? "gone" : "net" };
+  }
+  return { url: target.url };
 }
 
 /**
@@ -572,8 +620,7 @@ async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
     // ロックは待たない (locate が見直す)
     ...(await removeInfo(repo, info, 0)),
   });
-  const host = checkHost(info.host, io);
-  const see = sight(io, info);
+  const { host, see, target } = approach(io, info);
   // アドレスがこのマシンのものでなくても、このマシンで動かした daemon のことがある (VPN や DHCP のアドレスがなくなった)。
   // 起動 ID と pid の名前空間がどちらも記録されていて同じなら、プロセスは確かめられる。接続はしない。
   // "gone" では決めない (ホストの pid の名前空間の番号はどのマシンでも同じなので、ほかのマシンのファイルでも成り立つ)
@@ -581,10 +628,6 @@ async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
   if (host.kind !== "local" && !(host.kind === "other" && ours)) {
     return { kind: "remote", info, reason: host.kind };
   }
-  const target: Target =
-    host.kind !== "local"
-      ? { info, url: urlOf(info.host, info.port), noConnect: "address" }
-      : { ...targetOf(info, host.connect), ...(see.connect ? {} : { noConnect: "net" }) };
   // マシンが起動し直している。確かめるまでもなく、そのプロセスはもうない
   if (see.process === "gone") return await stale();
   if (info.pid !== 1 && signalable(see) && alive(io, info.pid)) {
@@ -750,7 +793,7 @@ export async function resolveDaemon(repo: string, io: DaemonIo): Promise<Resolve
   }
   const { info, target } = found;
   if (target.noConnect) return { kind: "unusable", reason: silentNote(info, target, true) };
-  if (!isLoopbackHost(new URL(target.url).hostname)) {
+  if (!onLoopback(target)) {
     return {
       kind: "unusable",
       reason: `daemon の接続先 (${shownHostPort(info)}) はループバックではないので、実行の投入や取り消しには使いません（トークンとタスクの内容を、暗号化せずに送らないため）\n`,

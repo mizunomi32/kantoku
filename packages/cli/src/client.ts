@@ -87,23 +87,6 @@ export function isLoopbackHost(host: string): boolean {
   return canonicalIPv6(h) === "::1";
 }
 
-/**
- * daemon.json の host から、実際に繋ぐ先を決める。繋がない host なら undefined。
- * ループバックはそのまま。すべてのアドレスで待ち受ける daemon (0.0.0.0、::) には、同じ系統のループバックで繋ぐ
- * (トークンを送るのはその 1 つだけで、もう一方の系統は試さない)。それ以外のアドレスには繋がない
- */
-export function connectHost(host: string): string | undefined {
-  if (isLoopbackHost(host)) return unbracket(host.toLowerCase());
-  const h = unbracket(host.toLowerCase());
-  if (h === "0.0.0.0") return "127.0.0.1";
-  if (canonicalIPv6(h) === "::") return "::1";
-  return undefined;
-}
-
-function originOf(host: string, port: number): string {
-  return `http://${isIPv6(host) ? `[${host}]` : host}:${port}`;
-}
-
 /** 中断のシグナルと時間切れを 1 つにまとめる */
 export function withTimeout(ms: number, signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(ms);
@@ -219,7 +202,8 @@ export async function openDaemon(repo: string, io: Io): Promise<DaemonAccess> {
 
 /**
  * リポジトリの daemon を探す。daemon.json があり、/api/health が応答したときだけ client を返す。
- * daemon.json がない、壊れている、応答しない (前の daemon が落ちて残ったファイル) ときは何も言わずに client なしを返す
+ * daemon.json がない、壊れている、応答しない (前の daemon が落ちて残ったファイル) ときは何も言わずに client なしを返す。
+ * つないでよい相手かの判断は、daemon のコマンドと同じもの (daemon.ts の approach) を使う
  */
 export async function findDaemon(repo: string, io: Io): Promise<DaemonLookup> {
   // daemon のパッケージは API のサーバーも含むので、必要になったときだけ読み込む
@@ -231,10 +215,15 @@ export async function findDaemon(repo: string, io: Io): Promise<DaemonLookup> {
     return {};
   }
   if (!info) return {};
-  const host = connectHost(info.host);
-  if (host === undefined) {
+  const { readableUrl } = await import("./daemon.ts");
+  const access = readableUrl(info, io);
+  if ("refused" in access) {
+    if (access.refused === "gone") return {};
     return {
-      note: `daemon.json の接続先（${sanitizeLine(info.host)}）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます`,
+      note:
+        access.refused === "net"
+          ? "daemon.json の daemon は、別のネットワークの名前空間（別のコンテナなど）で待ち受けているので、ここからはつなぎません。記録とログを直接読みます"
+          : `daemon.json の接続先（${sanitizeLine(info.host)}）はループバックの IP アドレスではないので、ここからはつなぎません。記録とログを直接読みます`,
     };
   }
   // ここで作るクライアントが送るのは GET だけなので、参照用のトークンがあればそれを使う (すべての操作を許すトークンは送らない)。
@@ -242,7 +231,7 @@ export async function findDaemon(repo: string, io: Io): Promise<DaemonLookup> {
   const token = info.readToken ?? info.token;
   if (info.port < 1 || info.port > 65535 || !token) return {};
 
-  const client = readClient(originOf(host, info.port), token, io);
+  const client = readClient(access.url, token, io);
   try {
     const res = await client.get("/api/health", {
       signal: withTimeout(io.timing?.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS, io.signal),
