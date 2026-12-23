@@ -699,19 +699,40 @@ describe("追いかけている途中の接続", () => {
     ]);
   });
 
-  test("繋がってはすぐ切れる相手では、実行が終わったあと、記録を読んで終わる", async () => {
+  /** 2 本目からの /api/events (1 本目は投入の前に位置を取るもの) の応答を差し替えて、動いている間の進み具合を確かめる */
+  async function watchBroken(reply: () => Response) {
     await start();
-    await tasks({ a: "echo a > a.txt" });
+    const gate = path.join(await tempDir("gate"), "go");
+    await tasks({ a: `${waitForFile(gate)}; echo a > a.txt` });
     let connections = 0;
-    const net = spy(async (s, pass) => {
-      if (s.path !== "/api/events") return pass();
-      if (++connections === 1) return pass();
-      await (await pass()).body?.cancel();
-      return new Response(null, { status: 200 });
-    });
-    const res = await cliWith({ fetch: net.fetch, timing: TIMING }, repo, "run", "kantoku.yaml");
+    const net = spy(async (s, pass) =>
+      s.path === "/api/events" && ++connections > 1 ? reply() : await pass(),
+    );
+    const proc = startCli(repo, ["run", "kantoku.yaml"], { fetch: net.fetch, timing: TIMING });
+    try {
+      // 記録の読み直しに切り替わらなければ、実行が終わるまで何も出ない
+      await vi.waitFor(() => expect(proc.stderr).toContain("[a] 試行 1 を開始"), { timeout: 10_000 });
+    } finally {
+      await writeFile(gate, "");
+    }
+    const res = await proc.done;
     expect(res.code).toBe(0);
-    expect(progressLines(res.stderr).at(-1)).toBe("[a] 成功（1 files +1 -0）");
+    expect(progressLines(res.stderr)).toEqual([
+      "daemon との接続が切れたので、記録を読み直して表示します",
+      `実行 ${started(res.stderr)}: 1 件のタスクを最大 3 並列で実行します`,
+      "[a] 試行 1 を開始（command）",
+      "[a] 成功（1 files +1 -0）",
+    ]);
+    // 続けて 3 回であきらめる
+    expect(connections).toBe(1 + 3);
+  }
+
+  test("繋がっては何も届かずに切れる相手では、動いている間に記録の読み直しに切り替え、進み具合を出す", async () => {
+    await watchBroken(() => new Response(null, { status: 200 }));
+  });
+
+  test("繋ぐたびに end だけを返す相手 (止まりかけの daemon) でも、動いている間に切り替える", async () => {
+    await watchBroken(() => new Response('event: end\nid: e-0\ndata: {"seq":0}\n\n', { status: 200 }));
   });
 
   test("記録の読み直しに切り替わっても、進み具合を、動いている間から最後の行まで出す", async () => {

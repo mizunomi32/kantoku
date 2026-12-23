@@ -394,6 +394,8 @@ export function createApp(deps: ApiDeps) {
             const replay = lastEventId === null ? undefined : deps.events.since(lastEventId);
             if (lastEventId !== null && replay?.complete) {
               sent = lastEventId;
+              // 続きが 1 件もなくても、繋がったことはすぐ伝える (何も届かずに切れたときと区別できるように)
+              await stream.write(": connected\n\n");
               for (const e of replay.events) {
                 if (ac.signal.aborted) return;
                 sent = e.seq;
