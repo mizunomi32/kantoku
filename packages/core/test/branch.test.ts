@@ -857,7 +857,21 @@ describe("submodule の中を変えたとき", () => {
   });
 
   test.each([
+    ["初期化していない", "echo b > sub/new"],
+    ["サブモジュールの .git を消した", `${init}; rm sub/.git; echo changed > sub/README.md`],
+  ])("リポジトリのない submodule の場所に書いたファイルも、見落とさない (%s)", async (_, agent) => {
+    await addSub();
+    const t = await run(`echo a > a; ${agent}`, { verify: "true" });
+    expect(t.status).toBe("error");
+    expect(t.error).toContain(LEFT);
+  });
+
+  test.each([
     ["初期化していない", "true"],
+    [
+      "初期化していない場所に、無視するファイルと空のディレクトリだけができた",
+      "mkdir sub/d; echo x > sub/x.o",
+    ],
     ["初期化しただけ", init],
     ["無視するファイルだけができた", `${init}; echo x > sub/x.o`],
     [
@@ -868,13 +882,27 @@ describe("submodule の中を変えたとき", () => {
       "取り出しただけで変更とみなされるファイルがある",
       `${init}; touch -d 2001-01-01 sub/crlf; git -C sub status --short | grep -q crlf`,
     ],
-  ])("残した変更がなければ、これまでどおり成功にする (%s)", async (_, agent) => {
+    [
+      "そのファイルの名前が UTF-8 でない",
+      `${init}; touch -d 2001-01-01 "$(printf 'sub/\\377.crlf')"; git -C sub status --short | grep -q 377`,
+    ],
+    [
+      "そのファイルが 64 MiB を超える",
+      `${init}; touch -d 2001-01-01 sub/big.crlf; git -C sub status --short | grep -q big`,
+    ],
+  ])("残した変更がなければ、これまでどおり成功にする (%s)", async (what, agent) => {
+    await writeFile(path.join(repo, ".gitignore"), "*.o\n");
+    await git(repo, ["add", ".gitignore"]);
     await addSub(async (sub) => {
       await writeFile(path.join(sub, ".gitignore"), "*.o\n");
       await writeFile(path.join(sub, "crlf"), "a\r\n");
+      if (what.includes("UTF-8")) {
+        await writeFile(Buffer.concat([Buffer.from(`${sub}/`), Buffer.from("ff2e63726c66", "hex")]), "a\r\n");
+      }
+      if (what.includes("64 MiB")) await writeFile(path.join(sub, "big.crlf"), "a\r\n".repeat(23 * 2 ** 20));
       await git(sub, ["add", "-A"]);
       await git(sub, ["commit", "-qm", "files"]);
-      await writeFile(path.join(sub, ".gitattributes"), "crlf text\n");
+      await writeFile(path.join(sub, ".gitattributes"), "*crlf text\n");
       await git(sub, ["add", ".gitattributes"]);
       await git(sub, ["commit", "-qm", "attributes"]);
     });

@@ -10,6 +10,7 @@ import {
   commitAll,
   deleteBranch,
   diffStat,
+  dirtySubmodules,
   ensureExcluded,
   GitError,
   git,
@@ -378,5 +379,30 @@ describe("git", () => {
     expect(await branchHasMark(repo, "kantoku/r/marked", "mark-1")).toBe(false);
     await git(repo, ["branch", "--create-reflog", "kantoku/r/marked"]);
     expect(await branchHasMark(repo, "kantoku/r/marked", "mark-1")).toBe(false);
+  });
+});
+
+describe("dirtySubmodules", () => {
+  test("空にしたファイルのもとの中身を読めなくても、手を付けていないとはみなさない", async () => {
+    const sub = path.join(repo, "sub");
+    await mkdir(sub);
+    await git(sub, ["init", "-q"]);
+    await writeFile(path.join(sub, "f"), "a\n");
+    await git(sub, ["add", "f"]);
+    await git(sub, ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "f"]);
+    await git(repo, ["add", "sub"]);
+    const object = await git(sub, ["rev-parse", "HEAD:f"]);
+    await rm(path.join(sub, ".git", "objects", object.slice(0, 2), object.slice(2)));
+    await writeFile(path.join(sub, "f"), "");
+    expect(await dirtySubmodules(repo)).toEqual(["sub"]);
+  });
+
+  test("ぶつかったままの submodule も、1 度だけ数える", async () => {
+    const commit = await git(repo, ["rev-parse", "HEAD"]);
+    const input = [1, 2, 3].map((stage) => `160000 ${commit} ${stage}\tsub\n`).join("");
+    expect(spawnSync("git", ["update-index", "--index-info"], { cwd: repo, input }).status).toBe(0);
+    await mkdir(path.join(repo, "sub"));
+    await writeFile(path.join(repo, "sub", "new"), "x");
+    expect(await dirtySubmodules(repo)).toEqual(["sub"]);
   });
 });

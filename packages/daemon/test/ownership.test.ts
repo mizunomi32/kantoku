@@ -4,6 +4,7 @@ import { existsSync, readFileSync, readlinkSync, renameSync, writeFileSync } fro
 import { lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Store } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { type Daemon, startDaemon } from "../src/daemon.ts";
 import {
@@ -185,9 +186,24 @@ describe("停止", () => {
     const logs: string[] = [];
     const d = await startDaemon({ repo, log: (m) => logs.push(m) });
     d.manager.shutdown = () => Promise.reject(new Error("stuck"));
-    hook.unlink = () => Promise.reject(Object.assign(new Error("EROFS"), { code: "EROFS" }));
+    // 理由に改行があっても、ログの行を装えない
+    hook.unlink = () => Promise.reject(new Error("だめ\n偽の行"));
     await expect(d.stop()).rejects.toThrow("stuck");
-    expect(logs.join("\n")).toContain("daemon.json を消せません (EROFS)");
+    expect(logs).toContain(".kantoku/daemon.json を消せません (だめ\\n偽の行)");
+  });
+
+  test("公開したあとの起動に失敗し、daemon.json も消せなければ、起動の失敗を返し、消せなかったことはログに 1 行で残す", async () => {
+    const logs: string[] = [];
+    const recover = vi.spyOn(Store.prototype, "recoverInterrupted").mockImplementation(() => {
+      throw new Error("db broken");
+    });
+    hook.unlink = () => Promise.reject(new Error("だめ\n偽の行"));
+    try {
+      await expect(startDaemon({ repo, log: (m) => logs.push(m) })).rejects.toThrow("db broken");
+    } finally {
+      recover.mockRestore();
+    }
+    expect(logs).toContain(".kantoku/daemon.json を消せません (だめ\\n偽の行)");
   });
 });
 

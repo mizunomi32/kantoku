@@ -517,7 +517,8 @@ function selfCommand(): string[] {
 /** フォアグラウンドの daemon が出す行の頭。ログのファイルは複数のプロセスが足していくので、pid でどの daemon の行かを区別する */
 function logLine(message: string, pid = process.pid): string {
   const head = `${new Date().toISOString()} [${pid}] `;
-  return `${message.replace(/^/gm, head)}\n`;
+  // 行を分けるのは改行だけ (m の付いた ^ は、U+2028 などのあとも行の頭とみなす)
+  return `${head}${message.replaceAll("\n", `\n${head}`)}\n`;
 }
 
 const LOG_LINE_PID = /^\S+ \[(\d+)\] /;
