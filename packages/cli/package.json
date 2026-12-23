@@ -14,6 +14,8 @@
     "node": ">=26"
   },
   "dependencies": {
-    "@kantoku/core": "workspace:*"
+    "@kantoku/api": "workspace:*",
+    "@kantoku/core": "workspace:*",
+    "@kantoku/daemon": "workspace:*"
   }
 }
