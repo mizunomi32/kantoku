@@ -161,7 +161,13 @@ export function createApp(deps: ApiDeps) {
   const logError = deps.logError ?? ((e: unknown) => console.error(e));
   const keepAliveMs = deps.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
   const slots = new StreamSlots(deps.streamLimits);
-  const web = deps.webDir === undefined ? undefined : webFiles(deps.webDir);
+  let web: ReturnType<typeof webFiles>;
+  try {
+    if (deps.webDir !== undefined) web = webFiles(deps.webDir);
+  } catch (e) {
+    // 画面がなくても API は使えるので、起動は止めない
+    logError(new Error("画面のファイルを読めないので、API だけを配信します", { cause: e }));
+  }
 
   /**
    * SSE を始める。SSE のルートは、上限から漏れないよう、必ずこれを使う。

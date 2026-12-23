@@ -1,12 +1,12 @@
 import { once } from "node:events";
-import { readFileSync, readlinkSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { type AddressInfo, createServer } from "node:net";
 import path from "node:path";
 
 import { Store } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { type Daemon, RunsNotClosedError, startDaemon, stopOnSignals } from "../src/daemon.ts";
+import { type Daemon, RunsNotClosedError, startDaemon, stopOnSignals, WEB_DIR } from "../src/daemon.ts";
 import {
   DaemonAlreadyRunningError,
   daemonFilePath,
@@ -90,7 +90,7 @@ describe("startDaemon", () => {
       ok: true,
       scope: "full",
       idempotencyKey: true,
-      web: expect.any(Boolean),
+      web: existsSync(path.join(WEB_DIR, "index.html")),
       version: d.info.version,
       repo,
       pid: process.pid,

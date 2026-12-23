@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "../src/app.ts";
 import { idle } from "./helpers.ts";
 
@@ -154,5 +154,25 @@ describe("画面の配信", () => {
       const health = await a.request("/api/health", { headers: { Authorization: `Bearer ${TOKEN}` } });
       expect(await health.json()).toMatchObject({ web: false });
     }
+  });
+
+  test("置き場を読めなければ、そう記録して、API だけを配信する", async () => {
+    const loop = path.join(base, "loop");
+    await symlink(loop, loop);
+    const logError = vi.fn();
+    const res = createApp({
+      ...idle,
+      token: TOKEN,
+      store,
+      info: { version: "9.9.9", repo: "/secret/repo", pid: 4242 },
+      webDir: loop,
+      logError,
+    });
+    expect((await res.request("/")).status).toBe(404);
+    const health = await res.request("/api/health", { headers: { Authorization: `Bearer ${TOKEN}` } });
+    expect(await health.json()).toMatchObject({ ok: true, web: false });
+    expect(logError).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ cause: expect.objectContaining({ code: "ELOOP" }) }),
+    );
   });
 });

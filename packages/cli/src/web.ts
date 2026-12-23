@@ -1,6 +1,4 @@
-import type { Io } from "./io.ts";
-
-const EXIT_INTERRUPTED = 130;
+import { EXIT_INTERRUPTED, type Io } from "./io.ts";
 
 /**
  * kantoku web。動いている daemon の画面を開く URL を表示する。
