@@ -96,6 +96,19 @@ test("続けて別のリンクを開いたら、あとのものだけを使う",
   expect(session.state.token).toBe("second");
 });
 
+test("確かめている間に今のトークンが断られ、別のリンクを開いたら、遅れて届いた前の答えでは替えない", async () => {
+  const { answers } = stubCheck();
+  const session = await open("/#token=old");
+  window.location.hash = "#token=first";
+  await vi.waitFor(() => expect(answers).toHaveLength(1));
+  session.reject("old");
+  window.location.hash = "#token=second";
+  await vi.waitFor(() => expect(session.state.token).toBe("second"));
+  answers[0]?.(Response.json({ ok: true }));
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(session.state.token).toBe("second");
+});
+
 test.each(["/#token=", "/#token=a%20b", "/#token=%E3%81%82", "/#token=%"])(
   "トークンの形でないもの (%s) は、URL からは消すが使わない",
   async (url) => {

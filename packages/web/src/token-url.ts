@@ -11,7 +11,11 @@ let candidate: string | undefined;
  */
 async function receive(token: string): Promise<void> {
   const current = session.state.token;
-  if (current === undefined) return session.accept(token);
+  if (current === undefined) {
+    // 前のリンクをまだ確かめていても、その答えでは替えない
+    candidate = undefined;
+    return session.accept(token);
+  }
   if (current === token) {
     candidate = undefined;
     return session.setChecking(false);
