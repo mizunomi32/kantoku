@@ -854,7 +854,8 @@ export type ResolvedDaemon =
   | { kind: "none"; note?: string }
   | { kind: "aborted" }
   | { kind: "unusable"; reason: string }
-  | { kind: "usable"; info: DaemonInfo; url: string; idempotencyKey: boolean };
+  /** web は、画面を配信しているか */
+  | { kind: "usable"; info: DaemonInfo; url: string; idempotencyKey: boolean; web: boolean };
 
 /**
  * 実行の投入と取り消しを頼む daemon を探す。「動いていない」(none) と言うのは、そう分かったときだけ。
@@ -901,7 +902,7 @@ export async function resolveDaemon(repo: string, io: DaemonIo): Promise<Resolve
   if (!onLoopback(target)) {
     return {
       kind: "unusable",
-      reason: `daemon の接続先 (${shownHostPort(info)}) はループバックではないので、実行の投入や取り消しには使いません（トークンとタスクの内容を、暗号化せずに送らないため）\n`,
+      reason: `daemon の接続先 (${shownHostPort(info)}) はループバックではないので、実行の投入や取り消し、画面の URL の表示には使いません（トークンとタスクの内容を、暗号化せずに送らないため）\n`,
     };
   }
   const answer = await probe(target, io);
@@ -930,7 +931,13 @@ export async function resolveDaemon(repo: string, io: DaemonIo): Promise<Resolve
       reason: `.kantoku/daemon.json の daemon (${answer.url}) は、このリポジトリ (${visible(repo)}) ではなく ${visible(String(answer.body.repo))} を担当しています\n`,
     };
   }
-  return { kind: "usable", info, url: answer.url, idempotencyKey: answer.body.idempotencyKey === true };
+  return {
+    kind: "usable",
+    info,
+    url: answer.url,
+    idempotencyKey: answer.body.idempotencyKey === true,
+    web: answer.body.web === true,
+  };
 }
 
 /**
