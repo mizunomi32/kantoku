@@ -289,6 +289,36 @@ describe("findDaemon がつなぐ相手", () => {
   const NET =
     "daemon.json の daemon は、別のネットワークの名前空間（別のコンテナなど）で待ち受けているので、ここからはつなぎません。記録とログを直接読みます";
 
+  test("::1 がこのマシンになければ、:: で待ち受ける daemon には 127.0.0.1 で繋ぐ", async () => {
+    const found = await lookup({ host: "::" }, { interfaces: () => ["127.0.0.1"] });
+    expect(found).toMatchObject({ origin: "http://127.0.0.1:4310", note: undefined });
+  });
+
+  // サンドボックスなどで netlink のソケットを作れないと、os.networkInterfaces は例外を投げる
+  test.each([
+    ["127.0.0.1", "http://127.0.0.1:4310"],
+    ["0.0.0.0", "http://127.0.0.1:4310"],
+    ["::", "http://[::1]:4310"],
+    ["192.168.0.1", undefined],
+  ])("このマシンのアドレスの一覧を読めなくても、失敗しない (%s)", async (host, origin) => {
+    const interfaces = () => {
+      throw new Error("uv_interface_addresses returned EPERM");
+    };
+    expect(await lookup({ host }, { interfaces })).toMatchObject({
+      origin,
+      urls: origin ? [`${origin}/api/health`] : [],
+    });
+  });
+
+  test("ネットワークの名前空間が違っても、もういないと分かる daemon のことは伝えない", async () => {
+    const over = { ...here, startTime: "1", netNs: "net:[2]" };
+    expect(await lookup(over, { self, procStat: () => undefined })).toEqual({
+      origin: undefined,
+      urls: [],
+      note: undefined,
+    });
+  });
+
   test.each<[string, Record<string, unknown>, string | undefined]>([
     ["ネットワークの名前空間だけが違う", { ...here, startTime: "1", netNs: "net:[2]" }, NET],
     ["ネットワークと pid の名前空間が違う", { ...here, pidNs: "pid:[2]", netNs: "net:[2]" }, NET],
@@ -298,11 +328,9 @@ describe("findDaemon がつなぐ相手", () => {
     ["マシンが起動し直している", { ...here, bootId: "old" }, undefined],
     ["pid があり得ない", { pid: 0 }, undefined],
   ])("%s daemon には、トークンを送らない", async (_name, over, note) => {
-    expect(await lookup(over, { self, procStat: () => undefined })).toEqual({
-      origin: undefined,
-      urls: [],
-      note,
-    });
+    // 開始時刻 (22 番目の欄) が 1 のプロセス
+    const procStat = () => `4242 (node) S ${"0 ".repeat(18)}1 0`;
+    expect(await lookup(over, { self, procStat })).toEqual({ origin: undefined, urls: [], note });
   });
 
   test.each<[string, Record<string, unknown>]>([

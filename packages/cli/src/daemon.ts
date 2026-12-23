@@ -351,6 +351,15 @@ export function canonicalAddress(address: string): string | undefined {
 const systemInterfaces = () =>
   Object.values(networkInterfaces()).flatMap((list) => (list ?? []).map((i) => i.address));
 
+/** このマシンのアドレス。サンドボックスなどで調べられなければ undefined (ループバックの daemon は、それでも使える) */
+function ownAddresses(io: DaemonIo): Set<string | undefined> | undefined {
+  try {
+    return new Set((io.daemon?.interfaces ?? systemInterfaces)().map(canonicalAddress));
+  } catch {
+    return undefined;
+  }
+}
+
 type HostCheck =
   /** このマシンを指している */
   | { kind: "local"; connect: Connect }
@@ -379,15 +388,16 @@ function checkHost(host: string, io: DaemonIo): HostCheck {
   if (host.includes("%")) return { kind: "zone" };
   const address = canonicalAddress(host);
   if (address === undefined) return { kind: "name" };
-  const interfaces = new Set((io.daemon?.interfaces ?? systemInterfaces)().map(canonicalAddress));
+  const interfaces = ownAddresses(io);
   if (address === "0.0.0.0") return { kind: "local", connect: { host: "127.0.0.1" } };
   if (address === "::") {
     return {
       kind: "local",
-      connect: interfaces.has("::1") ? { host: "::1", fallback: "127.0.0.1" } : { host: "127.0.0.1" },
+      connect:
+        !interfaces || interfaces.has("::1") ? { host: "::1", fallback: "127.0.0.1" } : { host: "127.0.0.1" },
     };
   }
-  const local = address === "::1" || /^127\.\d+\.\d+\.\d+$/.test(address) || interfaces.has(address);
+  const local = address === "::1" || /^127\.\d+\.\d+\.\d+$/.test(address) || interfaces?.has(address);
   return local ? { kind: "local", connect: { host: address } } : { kind: "other" };
 }
 
@@ -413,7 +423,7 @@ const onLoopback = (target: Target) => isLoopbackHost(new URL(target.url).hostna
  * だめなら、つながずに記録を読めばよいだけなので、動いているかどうかまでは調べず、ファイルも片付けない。
  * - "address": このマシンのループバックではない (名前も含む)
  * - "net": 別のネットワークの名前空間で待ち受けている。ここから見える同じアドレスにいるのは、別の相手
- * - "gone": もう動いていない
+ * - "gone": もう動いていない (マシンが起動し直した、または、ここから見えるはずのプロセスがない)
  */
 export function readableUrl(
   info: DaemonInfo,
@@ -422,7 +432,10 @@ export function readableUrl(
   if (impossiblePid(info.pid)) return { refused: "gone" };
   const { host, see, target } = approach(io, info);
   if (host.kind !== "local" || !onLoopback(target)) return { refused: "address" };
-  if (target.noConnect) return { refused: see.process === "gone" ? "gone" : "net" };
+  if (target.noConnect) {
+    const gone = see.process === "gone" || (see.here && see.process === "other");
+    return { refused: gone ? "gone" : "net" };
+  }
   return { url: target.url };
 }
 
