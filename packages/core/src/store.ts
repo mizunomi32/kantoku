@@ -531,18 +531,20 @@ export class Store {
 
   /**
    * 実行を interrupted で閉じる。終わっていないタスクは interrupted にし、終わっていない試行には終了時刻を入れる。
-   * running でない実行には何もしない。閉じたら true。
-   * recovered は、動かしていたプロセスが落ちたあとに外から閉じるとき (recoverInterrupted) に付け、recoveredAt を入れる
+   * running でない実行には何もしない。閉じたら true
    */
-  closeRun(runId: string, endedAt: string, opts: { recovered?: boolean } = {}): boolean {
+  closeRun(runId: string, endedAt: string): boolean {
     let closed = false;
     this.transaction(() => {
-      closed = this.closeRunRows(runId, endedAt, opts.recovered === true);
+      closed = this.closeRunRows(runId, endedAt, false);
     });
     return closed;
   }
 
-  /** closeRun の本体。トランザクションの中で呼ぶ */
+  /**
+   * closeRun の本体。トランザクションの中で呼ぶ。
+   * recovered は、動かしていたプロセスが落ちたあとに外から閉じるとき (recoverInterrupted) に true にし、recoveredAt を入れる
+   */
   private closeRunRows(runId: string, endedAt: string, recovered: boolean): boolean {
     const run = this.db
       .prepare(
