@@ -165,6 +165,11 @@ export class RunManager {
     return true;
   }
 
+  /** この daemon が、その実行をいま動かしているか */
+  manages(runId: string): boolean {
+    return this.runs.has(runId);
+  }
+
   /** 動いている実行の ID */
   active(): string[] {
     return [...this.runs.keys()];

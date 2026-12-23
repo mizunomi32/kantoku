@@ -170,7 +170,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 同じマシンの別のプロセス（`kantoku run` など）が動かしている実行（DB はリポジトリの中にあるので、別のマシンから同じ DB を使うことは考えない）
   - pid のない実行。pid を記録する前の版の CLI が、まだ動かしているかもしれないため
   - 終わっていない試行のプロセスグループが残っている実行と、起動しかけの試行がある実行（起動の直前に pid を `PID_SPAWNING` にしておくので、起動してから pid を書くまでの間に親が落ちたものも含む）。親だけが落ちても、子のエージェントが worktree を使い続けていることがあるため
-  - プロセスが動いているかは pid だけで見るので、再起動のあとなどで pid が別のプロセスに再利用されていると、その実行は片付けられずに残る。こうして残った実行を手で閉じる手段は、daemon の取り消しの API とあわせて用意する
+  - プロセスが動いているかは pid だけで見るので、再起動のあとなどで pid が別のプロセスに再利用されていると、その実行は片付けられずに残る。取り消しの API は、この daemon が動かしていない実行を断るので（別のプロセスを誤って止めないため）、こうして残った実行を閉じる手段は今はない。#37 で用意する
 - 実行の途中で記録の書き込みに失敗したときも、`executeRun` は実行を `interrupted` で閉じてから失敗を返す（`Store.closeRun`）。試行の途中の記録の失敗も、タスクの失敗の後始末（終わっていない試行を閉じる）での記録の失敗も、タスクの `error` にはせずに同じように返す。worktree を作ったことを記録できなかったときは、作った worktree とブランチを消してから返す（記録がないと `clean` で消せないため。消せなかったときは、残ったものを失敗の理由に含める）。worktree を作れないなど、記録以外の失敗はタスクの `error` にする。プロセスの ID を記録できなかったときは、プロセスを止めたうえでタスクの `error` にする。1 つのタスクで失敗しても、ほかのタスクのエージェントが終わるまで待ってから返す（待つ間、まだ始まっていないタスクは始めない。共有の枠を待っていたタスクは待ち行列から外して `interrupted` にし、ほかの実行の枠が空くのを待たない。共有の枠を取る処理そのものが失敗したときも同じ。worktree を作っている途中だったタスクも、試行を始めずに `interrupted` にする。いくつものタスクが失敗したら、すべての理由をまとめて返す）。タスクの途中で失敗したときは、そのタスクの終わっていない試行も閉じる。それにも失敗した試行は、実行を終えるとき（`Store.finishRun`）に閉じる。DB そのものが使えずに閉じられなかった実行は、呼び出し側（daemon）が後で閉じ直すか、次の起動時の `recoverInterrupted` に任せる
 - `kantoku clean` は、コミットしていない変更（追跡していないファイルと submodule の中の変更を含む。表示を絞る git の設定は無視する）が残っている worktree を `--force` なしでは消さない。`recoverInterrupted` が `interrupted` にした実行には、自動コミットの前の作業が残っていることがあるため。確認のあとに書き込まれた変更も失わないよう、`--force` なしでは削除そのものも `git worktree remove` を `--force` なしで呼び、削除する時点で Git に変更を確かめさせる（`status.showUntrackedFiles=normal` を付けて呼び、追跡していないファイルを隠す設定でも見落とさない。断られたら残して終了コード 1）
 - `runTasks` は、DB を開く前に確かめたベースのコミットをそのまま使う（`PrepareOptions.baseCommit`）
@@ -181,12 +181,32 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 
 ### API（フェーズ 1）
 
-`packages/api` の `createApp(deps)` が Hono のアプリを返す。サーバーの起動は daemon が行い、api は daemon の実装ではなく `ApiDeps`（トークン、実行の記録を読む `store`、daemon の情報）だけに依存する。
+`packages/api` の `createApp(deps)` が Hono のアプリを返す。サーバーの起動は daemon が行い、api は daemon の実装ではなく `ApiDeps`（トークン、実行の記録を読む `store`、実行を投入・取り消しする `runs`、イベントの配信元の `events`、daemon の情報）だけに依存する。daemon は `runs` に RunManager を、`events` に EventHub をそのまま渡す。
 
 - 認証: `/api/health` を含め、すべての `/api/*` で `Authorization: Bearer <token>` を確かめる。トークンはハッシュをとってから `timingSafeEqual` で比べる。`/api/health` も認証するのは、リポジトリのパスや pid を他のユーザーに見せないため。CLI は `.kantoku/daemon.json` からトークンを読めるので困らない
-- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）
+- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）を返す
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
+- 実行の投入: `POST /api/runs`
+  - 本文は JSON の `{ config, taskFile?, concurrency? }`。`config` はタスクファイルの YAML、`taskFile` は履歴に残す表示用のパス（省略すると、担当リポジトリの下の `(api)`）、`concurrency` はタスクファイルの値の上書き（1〜32）。知らないキーは断る。本文は 1 MiB まで（超えたら 413）
+  - タスクファイルの中の `repo` と `taskFile` の相対パスは、daemon の担当リポジトリを基準に解決する。daemon はファイルを読まない（クライアントが YAML の中身を送る）
+  - 記録を作った時点で 202 と `{ runId }` を返し、実行は裏で進む。応答が失われると、依頼した側は、どの実行が自分の投入かを確実には知れない（`GET /api/runs` の一覧には出るが、投入と結び付ける情報がない）。送り直すと別の実行が登録される（安全に送り直す仕組みは #36）
+  - 本文の形が正しくなければ `invalid_request`。タスクファイルの検証エラーは `invalid_config` で、`ConfigError` の文言をそのまま返す。ベースのコミットなどを git が解決できないとき（`GitError`）も `invalid_config` で、git のメッセージを返す。担当と違うリポジトリは `repo_mismatch`、停止を始めた daemon は `daemon_stopping`（503）
+  - 入力の検証は zod の `safeParse` を自前で呼ぶ（`@hono/zod-validator` は使わない）。エラーの形を API のほかのエラーとそろえ、メッセージを日本語にするため。本文の型は hono の validator と同じ形で付けているので、`hc` からは型付きで呼べる
+- 実行の取り消し: `POST /api/runs/:runId/cancel`
+  - この daemon が動かしている実行なら、止め始めて 202 と `{ runId }` を返す（止まるのは待たない。終わりは `run.finished` のイベントか `GET /api/runs/:runId` で確かめる）
+  - 終わっている実行は 409 `run_not_running`、記録がなければ 404 `run_not_found`
+  - 記録は `running` でも、この daemon が動かしていない実行（`kantoku run` を別のプロセスで動かしているものなど）は 409 `run_not_managed`
+- イベント: `GET /api/events?runId=` は SSE を返す
+  - 流れるのは、この daemon が動かしている実行のイベントだけ。別のプロセス（`kantoku run` など）が動かしている実行のイベントは届かないので、`runId` にそういう実行中の実行を指定すると 409 `run_not_managed`（終わっている実行は受け付ける）。`runId` を付けない購読にも、そういう実行のイベントは流れない
+  - `id` に `<起動の印>-<連番>`、`event` にイベントの種類（`run.started` など）、`data` にイベントの JSON（連番の `seq` を含む）を入れる。連番は daemon の起動のたびに 1 から振り直すので、`id` には起動ごとに変わる印（EventHub の `epoch`）を付け、前の起動で振った `id` と区別する。クライアントは `id` の中身を解釈せず、そのまま `Last-Event-ID` に入れる。`runId` を指定すると、その実行のイベントだけを流す（連番は全実行で共通なので、飛ぶことがある）。記録にない `runId` は 404
+  - 新しい接続には、まず `event: ready`（`data: { seq }`）を送る。購読はこの時点で始まっているので、`ready` を受け取ってから `GET /api/runs/:runId` などで状態を取れば、以後のイベントと合わせて取りこぼしがない。接続より前のイベントは送らない
+  - `Last-Event-ID` があれば、リングバッファ（既定 1000 件）からその続きを送り、そのまま以後のイベントを流す。`Last-Event-ID: 0` だけは、起動の印がなくても受け付け、いまの daemon の最初のイベントから送る（最初の分がバッファから消えていれば、下の `reset` になる）
+  - 続きがバッファから消えていたとき、前の起動で振った `id` のとき（daemon が再起動した）、連番が daemon の持つものより大きいとき、`Last-Event-ID` の形式が違うときは、`event: reset`（`data: { seq }`）を送る。クライアントは状態を取り直す。`reset` のあとは、その `seq` より後のイベントが届く
+  - クライアントが読むのが追いつかず、送っていないイベントが 1000 件たまったときも、ためずに捨てて `reset` を送る
+  - 15 秒ごとにコメント行（`: keep-alive`）を送って接続を保つ。切断されたら購読を外す。実行が終わっても接続は閉じない（クライアントが `run.finished` を見て閉じる）
+  - daemon が止まるときは、止めた実行の `run.finished` までを送ってから `event: end`（`data: { seq }`）を送って閉じる。daemon は、実行を止め終えてから EventHub を閉じ（`close`）、応答を終えた接続から閉じていく。送り終えていない接続は 1 秒（`closeGraceMs`）まで待って切るので、読むのが遅い接続は `end` を受け取れずに切られることがある
+  - `HEAD` は 405 `method_not_allowed`（本文を読まない要求で購読を始めると、閉じられずに残るため）。ログの追従（`?follow=1`）も同じ
 - ログ: `GET /api/runs/:runId/tasks/:taskId/attempts/:attempt/log?kind=agent|verify&offset=`
   - `offset` バイト目から最大 1 MiB を `text/plain` で返す。次に読む位置を `X-Log-Offset`、ファイルの大きさを `X-Log-Size` で返す
   - 文字の途中では切らないので、`offset` は常に UTF-8 の文字の境目になる。ただし試行が終わっていて、ファイルの最後が文字の途中で終わっている（エージェントが書き込みの途中で止められた）ときは、最後まで返す（切れた文字は U+FFFD になる）。読み終わりは `X-Log-Offset` が `X-Log-Size` に届いたことで分かる
@@ -215,19 +235,23 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - **EventHub**
   - 全実行のイベントに daemon 内の連番 `seq` を振り、直近 1000 件を残す
   - `since(seq)` は、その後のイベントと、欠けずに返せたか（`complete`）を返す
-  - 最後の連番より大きい `seq`（再起動前の daemon のもの）は `complete: false` にして、状態を取り直させる
+  - 最後の連番より大きい `seq`（この daemon が振っていないもの）は `complete: false` にして、状態を取り直させる
+  - 連番は起動のたびに 1 から振り直すので、起動ごとに変わる印（`epoch`）を持つ。API はこれを SSE の `id` に付け、前の起動で振った `id` と区別する
+  - `close()` は、もうイベントが来ないことを購読者に伝える（`subscribe` の 2 つ目の引数 `onClose` を 1 度呼ぶ）。購読は、購読者が解除するまで残す。閉じたあとの購読では `onClose` を呼ばないので、購読者は `closed` を見る
 - **接続情報**
   - `.kantoku/daemon.json`（`{ pid, host, port, token, startedAt, version }`）を 0600 で作る
   - 作るときは排他的に作る（`wx`）。動いている daemon のファイルがあれば起動しない。プロセスがもういないファイルは置き換える
   - トークンは起動ごとに `randomBytes(32)` から作る
 - **起動**
-  - 待ち受けるのは既定で `127.0.0.1` の空いているポート。ループバック以外の host では警告を出す（通信は暗号化しないので、SSH のトンネルなど保護された経路で使う）
+  - 待ち受けるのは既定で `127.0.0.1` の空いているポート。ループバック以外の host では警告を出す（通信は暗号化しないので、SSH のトンネルなど保護された経路で使う）。トークンは 1 種類で、知っている人は実行の投入もできる。つまり、daemon を動かしているユーザーの権限で任意のコマンドを実行できる。参照だけを許すトークンはない（#35）ので、状態を見せるだけのつもりで人に渡さない
   - 起動時に `Store.recoverInterrupted` で前の daemon の実行を片付ける。エージェントのプロセスが残っている可能性があることも警告する（プロセスを止めるところまではしない。pid が再利用されて別のプロセスを止める危険があるため）
 - **停止**: `stop()`（`stopOnSignals` で SIGTERM / SIGINT に結びつける）は次の順で止める
   1. 新しい実行を断る
   2. 登録の途中のものを待つ
   3. 動いている実行を止めて `interrupted` にする
-  4. HTTP サーバーを閉じ、`daemon.json` を消す
+  4. EventHub を閉じる。イベントの SSE は、たまっている分（止めた実行の `run.finished` まで）を送り、`event: end` を送って閉じる
+  5. HTTP サーバーを閉じる。新しい接続は受け付けず、応答を終えた接続から閉じる。応答の途中の接続は 1 秒（`closeGraceMs`）まで待ち、残っていれば切る。「応答を終えた」は、サーバーが応答を書き終えたという意味で、相手が受け取り終えたことまでは待たない（遅い回線では、最後の部分が届く前に切れることがある）
+  6. DB を閉じ、`daemon.json` を消す
   - 止めている間にもう一度シグナルが来たら、プロセスの中のエージェントと検証すべてに SIGKILL を送る。シグナルはプロセス全体のものなので、1 プロセスに 1 つの daemon を前提とする
 
 ### 開発環境の決めごと

@@ -6,6 +6,7 @@ import { attemptLogPath, Store } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { createApp } from "../src/app.ts";
 import { isSafeId, readLogChunk, utf8Boundary } from "../src/logs.ts";
+import { idle } from "./helpers.ts";
 
 const TOKEN = "test-token_0123456789";
 const auth = { Authorization: `Bearer ${TOKEN}` };
@@ -34,7 +35,14 @@ afterEach(async () => {
   await rm(repo, { recursive: true, force: true });
 });
 
-const app = () => createApp({ token: TOKEN, store, info: { version: "0", repo, pid: 1 }, logPollMs: 50 });
+const app = () =>
+  createApp({
+    ...idle,
+    token: TOKEN,
+    store,
+    info: { version: "0", repo, pid: 1 },
+    logPollMs: 50,
+  });
 
 async function writeLog(text: string, kind: "agent" | "verify" = "agent") {
   const file = attemptLogPath(repo, "run-1", "a", 1, kind);
@@ -149,6 +157,12 @@ async function readSse(res: Response, onMessage?: (m: { event: string; data: str
 }
 
 describe("GET .../log?follow=1", () => {
+  test("HEAD では追従を始めない", async () => {
+    await writeLog("abc");
+    const res = await app().request(url("?follow=1"), { method: "HEAD", headers: auth });
+    expect(res.status).toBe(405);
+  });
+
   test("追記分を流し、試行が終わったら end を送って閉じる", async () => {
     const file = await writeLog("one\n");
     const res = await app().request(url("?follow=1"), { headers: auth });
@@ -237,6 +251,7 @@ describe("追従のエラーと範囲外の位置", () => {
       },
     };
     const broken = createApp({
+      ...idle,
       token: TOKEN,
       store: flaky,
       info: { version: "0", repo, pid: 1 },
@@ -267,6 +282,7 @@ describe("追従のエラーと範囲外の位置", () => {
       },
     };
     const counted = createApp({
+      ...idle,
       token: TOKEN,
       store: counting,
       info: { version: "0", repo, pid: 1 },
@@ -302,6 +318,7 @@ describe("追従のエラーと範囲外の位置", () => {
       },
     };
     const broken = createApp({
+      ...idle,
       token: TOKEN,
       store: flaky,
       info: { version: "0", repo, pid: 1 },

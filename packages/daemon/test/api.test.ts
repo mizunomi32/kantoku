@@ -1,0 +1,208 @@
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { sseReader } from "../../api/test/helpers.ts";
+import { type Daemon, startDaemon } from "../src/daemon.ts";
+import { initRepo } from "./helpers.ts";
+
+let repo: string;
+let daemon: Daemon;
+let auth: Record<string, string>;
+
+beforeEach(async () => {
+  repo = await initRepo();
+  daemon = await startDaemon({ repo, killGraceMs: 200, log: () => {} });
+  auth = { Authorization: `Bearer ${daemon.info.token}` };
+});
+afterEach(async () => {
+  await daemon.stop();
+});
+
+const yaml = (run: string, extra = "") =>
+  `${extra}tasks:\n  - id: a\n    prompt: やって\n    agent: command\n    retries: 0\nagents:\n  command:\n    run: ${JSON.stringify(run)}\n`;
+
+const submit = (body: unknown) =>
+  fetch(`${daemon.url}/api/runs`, {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+async function events(q = "", headers: Record<string, string> = {}) {
+  const res = await fetch(`${daemon.url}/api/events${q}`, { headers: { ...auth, ...headers } });
+  expect(res.status).toBe(200);
+  return sseReader(res);
+}
+
+/** run.finished まで読んで、イベントの種類を返す */
+async function untilFinished(sse: ReturnType<typeof sseReader>, runId: string) {
+  const seen: { event: string; id: string; data: Record<string, unknown> }[] = [];
+  for (;;) {
+    const message = await sse.nextEvent();
+    if (!message) throw new Error("run.finished の前に閉じられました");
+    if (message.event === "ready" || message.event === "reset") continue;
+    const data = JSON.parse(message.data ?? "{}") as Record<string, unknown>;
+    seen.push({ event: message.event ?? "", id: message.id ?? "", data });
+    if (message.event === "run.finished" && data.runId === runId) return seen;
+  }
+}
+
+describe("daemon の API", () => {
+  test("投入した実行のイベントが、run.finished まで SSE で届く", async () => {
+    const sse = await events();
+    expect(await sse.nextEvent()).toMatchObject({ event: "ready" });
+
+    const res = await submit({ config: yaml("echo a > a.txt"), taskFile: "k.yaml" });
+    expect(res.status).toBe(202);
+    const { runId } = (await res.json()) as { runId: string };
+
+    const seen = await untilFinished(sse, runId);
+    expect(seen.map((e) => e.event)).toEqual([
+      "run.started",
+      "task.attempt",
+      "task.finished",
+      "run.finished",
+    ]);
+    expect(seen.at(-1)?.data).toMatchObject({ runId, status: "completed" });
+    // id は、起動の印と連番 (data の seq と同じ)
+    expect(seen.map((e) => e.id)).toEqual(seen.map((e) => `${daemon.hub.epoch}-${e.data.seq}`));
+    await sse.cancel();
+
+    const run = await (await fetch(`${daemon.url}/api/runs/${runId}`, { headers: auth })).json();
+    expect(run).toMatchObject({ run: { id: runId, status: "completed", taskFile: `${repo}/k.yaml` } });
+  });
+
+  test("動いている実行を runId で購読でき、run.finished まで届く", async () => {
+    const res = await submit({ config: yaml("sleep 0.3") });
+    const { runId } = (await res.json()) as { runId: string };
+    // 動いている間に購読する (この daemon が動かしていない実行は 409 で断るので、動かしている実行は通ることを確かめる)
+    const sse = await events(`?runId=${runId}`);
+    expect(await sse.nextEvent()).toMatchObject({ event: "ready" });
+    expect(daemon.manager.active()).toContain(runId);
+    const seen = await untilFinished(sse, runId);
+    expect(seen.at(-1)?.data).toMatchObject({ runId, status: "completed" });
+    await sse.cancel();
+  });
+
+  test("切断のあと、Last-Event-ID で続きから受け取れる", async () => {
+    const first = await events();
+    await first.nextEvent();
+    const { runId } = (await (await submit({ config: yaml("echo a > a.txt") })).json()) as { runId: string };
+    const started = await first.nextEvent();
+    expect(started).toMatchObject({ event: "run.started" });
+    await first.cancel();
+    await daemon.manager.wait(runId);
+
+    const second = await events(`?runId=${runId}`, { "Last-Event-ID": started?.id ?? "" });
+    const rest = await untilFinished(second, runId);
+    expect(rest.map((e) => e.event)).toEqual(["task.attempt", "task.finished", "run.finished"]);
+    await second.cancel();
+  });
+
+  test("取り消すと 202 で、実行は interrupted で終わる。終わったあとは 409", async () => {
+    const sse = await events();
+    await sse.nextEvent();
+    const { runId } = (await (await submit({ config: yaml("exec sleep 30") })).json()) as { runId: string };
+    // エージェントが動き始めてから取り消す
+    for (;;) {
+      const message = await sse.nextEvent();
+      if (!message) throw new Error("task.attempt の前に閉じられました");
+      if (message.event === "task.attempt") break;
+    }
+    const cancel = () => fetch(`${daemon.url}/api/runs/${runId}/cancel`, { method: "POST", headers: auth });
+    const res = await cancel();
+    expect(res.status).toBe(202);
+    const seen = await untilFinished(sse, runId);
+    expect(seen.at(-1)?.data).toMatchObject({ status: "interrupted" });
+    await sse.cancel();
+    await daemon.manager.wait(runId);
+
+    const again = await cancel();
+    expect(again.status).toBe(409);
+    expect(await again.json()).toMatchObject({ error: { code: "run_not_running" } });
+  });
+
+  test("タスクファイルが正しくなければ 400 で、実行を作らない", async () => {
+    const res = await submit({ config: "tasks: []\n" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: "invalid_config" } });
+    expect(daemon.store.listRuns()).toEqual([]);
+  });
+
+  test("ベースのコミットがなければ 400 で、実行を作らない", async () => {
+    const res = await submit({ config: yaml("echo a", "base: no-such-branch\n") });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: "invalid_config" } });
+    expect(daemon.store.listRuns()).toEqual([]);
+  });
+
+  test("担当と違うリポジトリのタスクファイルは 400", async () => {
+    const other = await initRepo();
+    const res = await submit({ config: yaml("echo a", `repo: ${JSON.stringify(other)}\n`) });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: "repo_mismatch" } });
+  });
+
+  test("停止を始めた daemon は 503 で断る", async () => {
+    // 動いている実行があると、停止はその終わりを待つ。その間に投入する
+    const { runId } = (await (await submit({ config: yaml("exec sleep 30") })).json()) as { runId: string };
+    const stopping = daemon.manager.shutdown();
+    const res = await submit({ config: yaml("echo a") });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: { code: "daemon_stopping" } });
+    await stopping;
+    expect(daemon.store.getRun(runId)?.status).toBe("interrupted");
+  });
+
+  test("daemon を止めると、止めた実行の run.finished まで送ってから end を送り、接続を閉じる", async () => {
+    const sse = await events();
+    await sse.nextEvent();
+    const { runId } = (await (await submit({ config: yaml("exec sleep 30") })).json()) as { runId: string };
+    for (;;) {
+      const message = await sse.nextEvent();
+      if (!message) throw new Error("task.attempt の前に閉じられました");
+      if (message.event === "task.attempt") break;
+    }
+    const stopped = daemon.stop();
+    const seen = await untilFinished(sse, runId);
+    expect(seen.at(-1)?.data).toMatchObject({ status: "interrupted" });
+    expect(await sse.nextEvent()).toMatchObject({ event: "end" });
+    expect(await sse.next()).toBeUndefined();
+    await stopped;
+    expect(daemon.hub.subscriberCount).toBe(0);
+  });
+
+  test("end まで送り終えた接続は、猶予を待たずに閉じる", async () => {
+    const sse = await events();
+    await sse.nextEvent();
+    const started = Date.now();
+    const stopped = daemon.stop();
+    expect(await sse.nextEvent()).toMatchObject({ event: "end" });
+    await stopped;
+    // 猶予は 1 秒。送り終えた接続が残っていても、それを待たない
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  test("読まれずに書き込みが止まった接続は、猶予のあとで切って止まる", async () => {
+    const res = await fetch(`${daemon.url}/api/events`, { headers: auth });
+    expect(res.status).toBe(200);
+    // 本文を読まないまま、ソケットのバッファーに収まらない量 (約 90 MB) を流す。
+    // 送る側は同じ文字列を指すイベントをためるだけなので、メモリーは使わない
+    const reason = "x".repeat(100_000);
+    for (let i = 0; i < 900; i++) {
+      daemon.hub.publish({
+        type: "task.retry",
+        runId: "r",
+        at: new Date().toISOString(),
+        taskId: "a",
+        attempt: 1,
+        reason,
+      });
+    }
+    const started = Date.now();
+    await daemon.stop();
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(900);
+    expect(elapsed).toBeLessThan(5000);
+    expect(daemon.hub.subscriberCount).toBe(0);
+    await res.body?.cancel().catch(() => {});
+  });
+});
