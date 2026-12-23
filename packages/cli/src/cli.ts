@@ -48,6 +48,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   -n, --limit <n>         list: 表示する件数（既定: 20）
   --delete-branches       clean: ブランチも削除する
   --force                 clean: 実行中の記録や、コミットしていない変更、worktree を使っているプロセスがあっても片付ける
+                          （使っているプロセスがあれば、pid を警告として表示する）
   -h, --help              このヘルプを表示する
   -v, --version           バージョンを表示する
 
@@ -263,31 +264,43 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
             continue;
           }
           if (await exists(t.worktree)) {
-            // 途中で止まった実行では、コミットする前の作業が残っていることがある
-            if (!values.force && (await hasUncommittedChanges(t.worktree))) {
-              io.stderr(
-                `コミットしていない変更があるので残します: ${path.relative(repo, t.worktree)}（消すときは --force を付けてください）\n`,
-              );
-              kept = true;
-              continue;
-            }
-            if (!values.force) {
-              // 親が落ちたあとに残ったエージェントの子孫などが、まだこの worktree で動いていることがある。
-              // 消す直前に確かめる (ある時点の確認なので、このあとに始まるプロセスまでは防げない)
-              const users = (io.processesUsingDir ?? processesUsingDir)(t.worktree);
+            const rel = path.relative(repo, t.worktree);
+            // 途中で止まった実行では、コミットする前の作業が残っていることがある (--force では確かめない)
+            const dirty = !values.force && (await hasUncommittedChanges(t.worktree));
+            // 親が落ちたあとに残ったエージェントの子孫などが、まだこの worktree で動いていることがある。
+            // 消す直前に確かめる (ある時点の確認なので、このあとに始まるプロセスまでは防げない)。
+            // 変更が残っている worktree こそ使われていることが多いので、変更の有無に関係なく確かめ、理由は両方とも伝える
+            const users = (io.processesUsingDir ?? processesUsingDir)(t.worktree);
+            // 確かめられない環境では、落ちた daemon の実行 (recoverInterrupted が閉じたもの) だけを疑う。
+            // その実行は、親と試行のプロセスグループしか確かめずに interrupted にしている
+            const unverified = users === undefined && record.recoveredAt !== undefined;
+            if (values.force) {
+              // --force は消す。ただし、プロセスがまだ書き込んでいるかもしれないことは伝える
               if (users?.length) {
                 io.stderr(
-                  `使っているプロセスがあるので残します: ${path.relative(repo, t.worktree)}（pid ${users.join(", ")}。止めてからやり直すか、消すときは --force を付けてください）\n`,
+                  `警告: 使っているプロセスがあるまま消します: ${rel}（pid ${users.join(", ")}。まだ動いていて、書き込みを続けるかもしれません。確かめて止めてください）\n`,
                 );
-                kept = true;
-                continue;
-              }
-              // 確かめられない環境では、落ちた daemon の実行 (recoverInterrupted が閉じたもの) だけを断る。
-              // その実行は、親と試行のプロセスグループしか確かめずに interrupted にしている
-              if (users === undefined && record.recoveredAt) {
+              } else if (unverified) {
                 io.stderr(
-                  `プロセスが残っていないことを確かめられないので残します: ${path.relative(repo, t.worktree)}（動かしていたプロセスが落ちたあとに閉じた実行です。エージェントや検証のプロセスが止まっていることを確かめてから --force を付けてください）\n`,
+                  `警告: プロセスが残っていないことを確かめられないまま消します: ${rel}（動かしていたプロセスが落ちたあとに閉じた実行です。エージェントや検証のプロセスが残っていないか確かめてください）\n`,
                 );
+              }
+            } else {
+              if (dirty) {
+                io.stderr(
+                  `コミットしていない変更があるので残します: ${rel}（消すときは --force を付けてください）\n`,
+                );
+              }
+              if (users?.length) {
+                io.stderr(
+                  `使っているプロセスがあるので残します: ${rel}（pid ${users.join(", ")}。止めてからやり直すか、消すときは --force を付けてください）\n`,
+                );
+              } else if (unverified) {
+                io.stderr(
+                  `プロセスが残っていないことを確かめられないので残します: ${rel}（動かしていたプロセスが落ちたあとに閉じた実行です。エージェントや検証のプロセスが止まっていることを確かめてから --force を付けてください）\n`,
+                );
+              }
+              if (dirty || users?.length || unverified) {
                 kept = true;
                 continue;
               }

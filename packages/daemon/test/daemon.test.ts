@@ -24,10 +24,10 @@ async function start(extra: { maxAgents?: number; port?: number } = {}) {
 }
 
 /** 前の daemon が落ちて running のまま残った実行を記録する */
-function seedOrphan() {
+function seedOrphan(id = "orphan", pid = deadPid()) {
   const store = Store.forRepo(repo);
   store.createRun({
-    id: "orphan",
+    id,
     repo,
     baseRef: "HEAD",
     baseCommit: "abc",
@@ -35,7 +35,7 @@ function seedOrphan() {
     concurrency: 1,
     status: "running",
     startedAt: "2026-12-20T10:00:00.000Z",
-    pid: deadPid(),
+    pid,
     tasks: [{ id: "a", agent: "command", status: "running", branch: "b", worktree: "w" }],
   });
   store.close();
@@ -104,6 +104,15 @@ describe("startDaemon", () => {
     const d = await start();
     expect(d.store.getRun("orphan")).toMatchObject({ status: "interrupted" });
     expect(logs.join("\n")).toContain("orphan");
+  });
+
+  test("起動時の片付けは、この daemon のプロセスが動かしている実行には触れない", async () => {
+    // 片付けは daemon.json を公開したあとに行うので、その前に API から投入された実行がありうる
+    seedOrphan("mine", process.pid);
+    seedOrphan();
+    const d = await start();
+    expect(d.store.getRun("mine")).toMatchObject({ status: "running" });
+    expect(d.store.getRun("orphan")).toMatchObject({ status: "interrupted" });
   });
 
   test("待ち受けに失敗したら、前の daemon が残した実行を書き換えない", async () => {

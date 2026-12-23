@@ -176,6 +176,7 @@ export function groupState(
 /**
  * ディレクトリ (その中を含む) を使っているプロセスの pid を返す。
  * 作業ディレクトリ (cwd) がその中にあるものと、その中のファイルを開いているものを、/proc から探す。自分自身は数えない。
+ * スレッドごとに確かめ、どれかが使っていれば、そのプロセスの pid を 1 度だけ返す。
  * 親が落ちたあと、別のプロセスグループやセッションに移って残った子孫も、cwd を引き継いでいれば見つかる。
  *
  * /proc を読めない環境 (macOS など) では確かめられないので undefined を返す (「誰もいない」とは区別する)。
@@ -203,20 +204,40 @@ export function processesUsingDir(dir: string, procRoot = "/proc"): number[] | u
     real = path.resolve(dir);
   }
   const inside = (target: string) => target === real || target.startsWith(`${real}${path.sep}`);
-  const uses = (pid: string): boolean => {
+  /** cwd か開いているファイルが中にあるか。base は /proc/<pid> か /proc/<pid>/task/<tid> */
+  const usesAt = (base: string): boolean => {
     try {
-      if (inside(readlinkSync(`${procRoot}/${pid}/cwd`))) return true;
-      for (const fd of readdirSync(`${procRoot}/${pid}/fd`)) {
-        try {
-          if (inside(readlinkSync(`${procRoot}/${pid}/fd/${fd}`))) return true;
-        } catch {
-          // 読む間に閉じられた
-        }
-      }
+      if (inside(readlinkSync(`${base}/cwd`))) return true;
     } catch {
-      // 読む間に終わったプロセスか、読む権限のないプロセス
+      // 読む間に終わった、読む権限がない、先頭のスレッドだけが終わっている。開いているファイルは別に確かめる
+    }
+    let fds: string[];
+    try {
+      fds = readdirSync(`${base}/fd`);
+    } catch {
+      return false;
+    }
+    for (const fd of fds) {
+      try {
+        if (inside(readlinkSync(`${base}/fd/${fd}`))) return true;
+      } catch {
+        // 読む間に閉じられた
+      }
     }
     return false;
+  };
+  // スレッドごとに確かめる。先頭のスレッドだけが終わったプロセスは /proc/<pid>/cwd を読めず、/proc/<pid>/fd も空に見えるが、
+  // 残りのスレッドは task/<tid> の下で見える。スレッドは cwd も、開いているファイルの表も別々に持てる。
+  // 表を共有しているスレッドでは同じ内容を読み直すことになるが、共有しているかは /proc から分からないので、すべて読む
+  const uses = (pid: string): boolean => {
+    let tids: string[];
+    try {
+      tids = readdirSync(`${procRoot}/${pid}/task`);
+    } catch {
+      // task を読めなければ、プロセスの項目だけを見る
+      return usesAt(`${procRoot}/${pid}`);
+    }
+    return tids.some((tid) => usesAt(`${procRoot}/${pid}/task/${tid}`));
   };
   const pids: number[] = [];
   for (const name of entries) {

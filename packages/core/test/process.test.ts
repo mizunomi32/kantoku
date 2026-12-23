@@ -530,6 +530,37 @@ describe("processesUsingDir", () => {
     expect(processesUsingDir(path.join(dir, "empty"), root)).toEqual([]);
   });
 
+  test("先頭のスレッドだけが終わったプロセスや、スレッドごとの cwd と開いているファイルも見つける", () => {
+    const wt = path.join(dir, "wt");
+    mkdirSync(wt);
+    const root = fakeProc({ [process.pid]: { cwd: "/" } });
+    const thread = (pid: number, tid: number, t: { cwd?: string; fds?: string[] }) => {
+      const base = path.join(root, String(pid), "task", String(tid));
+      mkdirSync(path.join(base, "fd"), { recursive: true });
+      // プロセスの項目は先頭のスレッドと同じ内容になる
+      if (pid === tid) mkdirSync(path.join(root, String(pid), "fd"), { recursive: true });
+      for (const b of pid === tid ? [base, path.join(root, String(pid))] : [base]) {
+        if (t.cwd !== undefined) symlinkSync(t.cwd, path.join(b, "cwd"));
+        (t.fds ?? []).forEach((target, i) => {
+          symlinkSync(target, path.join(b, "fd", String(i)));
+        });
+      }
+    };
+    // 先頭のスレッドが終わったプロセス。プロセスの項目では cwd を読めず、開いているファイルも空に見える
+    thread(20, 20, {});
+    thread(20, 21, { cwd: wt });
+    // 先頭とは別の表でファイルを開いているスレッド
+    thread(22, 22, { cwd: "/" });
+    thread(22, 23, { cwd: "/", fds: ["/dev/null", path.join(wt, "out.log")] });
+    // 使っているスレッドがいくつあっても、pid は 1 度だけ返す
+    thread(24, 24, { cwd: wt });
+    thread(24, 25, { cwd: wt });
+    // どのスレッドも使っていない
+    thread(26, 26, { cwd: "/" });
+    thread(26, 27, { cwd: dir, fds: ["/dev/null"] });
+    expect(processesUsingDir(wt, root)).toEqual([20, 22, 24]);
+  });
+
   test("シンボリックリンク越しに指定しても、解決したパスで比べる", () => {
     const wt = path.join(dir, "wt");
     mkdirSync(wt);
