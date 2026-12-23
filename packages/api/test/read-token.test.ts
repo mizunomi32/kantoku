@@ -151,15 +151,15 @@ describe("参照用のトークン", () => {
   test("GET 以外で登録されたルートは、どれも 403", async () => {
     // ルートの一覧から調べるので、あとから足した書き込みのルートもここで確かめられる
     const target = app();
-    const writes = target.routes.filter((r) => r.method !== "GET" && r.method !== "ALL");
+    const writes = target.routes.filter((r) => r.method !== "GET");
     expect(writes.map((r) => `${r.method} ${r.path}`)).toEqual(
       expect.arrayContaining(["POST /api/runs", "POST /api/runs/:runId/cancel"]),
     );
     for (const route of writes) {
-      const res = await target.request(route.path.replaceAll(/:[A-Za-z]+/g, "run-1"), {
-        method: route.method,
-        headers: read,
-      });
+      // app.all で登録したルート (ミドルウェアも ALL として並ぶ) は、どのメソッドでも呼べるので POST で確かめる
+      const method = route.method === "ALL" ? "POST" : route.method;
+      const path = route.path.replaceAll(/:[A-Za-z]+/g, "run-1").replaceAll("*", "x");
+      const res = await target.request(path, { method, headers: read });
       expect(res.status, `${route.method} ${route.path}`).toBe(403);
     }
     expect(calls).toEqual([]);
