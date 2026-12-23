@@ -431,9 +431,11 @@ describe("プロセスが残っているかもしれない実行", () => {
   test.skipIf(!existsSync("/proc/self/stat"))(
     "止められないプロセスのグループが、回収を待つゾンビだけになっていれば片付ける",
     async () => {
-      // 別のグループの先頭にした子を、回収しない親 (sleep) に残す
+      // 別のグループの先頭にした子を、回収しない親 (sleep) に残す。親がまだシェルのうちに子が終わると、
+      // シェルが回収してゾンビが残らないことがあるので、子は、親が sleep に替わるのを見てから終わる (親がいなくなっても終わる)
       const file = path.join(await tempDir("zombie"), "pid");
-      const parent = spawn("sh", ["-c", `setsid true & echo $! > '${file}'; exec sleep 60`], {
+      const child = 'while read -r c < "/proc/$PPID/comm" && [ "$c" != sleep ]; do :; done';
+      const parent = spawn("sh", ["-c", `setsid sh -c "$0" & echo $! > '${file}'; exec sleep 60`, child], {
         stdio: "ignore",
       });
       try {
