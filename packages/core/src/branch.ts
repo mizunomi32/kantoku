@@ -4,6 +4,7 @@ import {
   commitAll,
   type DiffStat,
   diffStat,
+  dirtySubmodules,
   GitError,
   git,
   KANTOKU_CONFIG,
@@ -168,6 +169,18 @@ export class TaskBranch {
       }
       // 検証が HEAD をほかの所へ移しただけなら、HEAD にあるのはエージェントの作業ではない
       if (must && !(commit && (await contains(this.repo, commit, must).catch(() => false)))) commit = must;
+    }
+    try {
+      const [first, ...others] = await dirtySubmodules(this.worktree, this.env);
+      if (first !== undefined) {
+        const which = others.length ? `${first} など ${others.length + 1} 件` : first;
+        problems.push(
+          `submodule (${which}) の中に、コミットしていない変更が残っています。タスクのブランチには入っていないので、worktree ${this.worktree} で確かめてください`,
+        );
+      }
+    } catch (e) {
+      // worktree を使えないときは、その理由をもう伝えている
+      if (!problems.length) problems.push(`残った変更を確かめられませんでした: ${messageOf(e)}`);
     }
     if (commit !== undefined) {
       const work = commit;

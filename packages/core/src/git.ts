@@ -284,6 +284,54 @@ export const hasUncommittedChanges = async (worktree: string): Promise<boolean> 
   (await worktreeStatus(worktree)).dirty;
 
 /**
+ * 中に、コミットしていない変更 (追跡していないファイルを含む) が残っている submodule のパス。worktree の add -A には入らない。
+ * 初期化していないものと、変更を無視する設定 (submodule.<名前>.ignore) のものは数えない。
+ * 改行の変換などのせいで、取り出しただけで Git が変更とみなし続けるファイルは、取り出したままの中身なら数えない
+ */
+export async function dirtySubmodules(worktree: string, env?: NodeJS.ProcessEnv): Promise<string[]> {
+  const dirty: string[] = [];
+  for (const { name, submodule } of await changedEntries(worktree, env)) {
+    // 2 文字目は中のコミットが違うこと。それは add -A で入る
+    if (!/^S.(M|.U)/.test(submodule)) continue;
+    if (await hasWork(path.join(worktree, name))) dirty.push(name);
+  }
+  return dirty;
+}
+
+/** git status の 1 行。submodule は「S...」の 4 文字、ふつうのファイルは「N...」 */
+async function changedEntries(worktree: string, env?: NodeJS.ProcessEnv) {
+  const args = ["status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=normal"];
+  return (await git(worktree, args, env))
+    .split("\0")
+    .filter(Boolean)
+    .map((line) => {
+      // 1 XY submodule mH mI mW hH hI パス。追跡していないもの (?) や、ぶつかったもの (u) は、形が違う
+      const [, xy = "", submodule = "", index, file, object = "", name = ""] =
+        /^1 (..) (\S+) \S+ (\S+) (\S+) \S+ (\S+) (.*)$/s.exec(line) ?? [];
+      return { xy, submodule, sameMode: index === file, object, name };
+    });
+}
+
+/** submodule の中に、コミットしていない変更があるか */
+async function hasWork(submodule: string): Promise<boolean> {
+  for (const { xy, submodule: nested, sameMode, object, name } of await changedEntries(submodule)) {
+    if (nested.startsWith("S") && xy === ".M") {
+      if (nested[1] === "C" || (await hasWork(path.join(submodule, name)))) return true;
+      continue;
+    }
+    if (xy !== ".M" || !sameMode) return true;
+    // 索引の中身を、いま取り出したらできるものと比べる
+    const args = ["cat-file", "--filters", `--path=${name}`, object];
+    const [fresh, now] = await Promise.all([
+      gitOutput(submodule, args, undefined, { encoding: "latin1" }),
+      readFile(path.join(submodule, name), "latin1"),
+    ]).catch(() => [undefined, undefined]);
+    if (now === undefined || fresh?.stdout !== now) return true;
+  }
+  return false;
+}
+
+/**
  * worktree を削除する。force でなければ、削除する時点でも Git に変更がないことを確かめさせ、
  * 変更があれば削除せずに失敗する (事前の確認のあとに書き込まれた変更も失わないように)。
  * ほかの登録を読めずにやり直すのは、Git が何も消していないときだけ。check は、やり直すときも含めて、
@@ -430,6 +478,8 @@ async function unresolvedPaths(gitDir: string, run: RunGit): Promise<string[]> {
   const unmerged = await indexFiles(run, ["-u"]);
   if (!unmerged.length) return [];
   const only = { GIT_INDEX_FILE: path.join(gitDir, `kantoku-index-${randomUUID()}`) };
+  // 索引を分ける設定だと、消す索引のほかに、共有の索引 (sharedindex.*) のファイルが残る
+  const whole = ["-c", "core.splitIndex=false"];
   let files: Awaited<ReturnType<typeof indexFiles>>;
   try {
     const attributes = (await indexFiles(run, ["-s", "--", ":(glob)**/.gitattributes"])).filter(
@@ -440,17 +490,17 @@ async function unresolvedPaths(gitDir: string, run: RunGit): Promise<string[]> {
       encoding: "latin1",
     });
     await run(
-      ["update-index", "-z", "--index-info"],
+      [...whole, "update-index", "-z", "--index-info"],
       only,
       list([...attributes, ...unmerged].map((e) => e.entry)),
     );
     // 置かれていないものを、下の add で、消されたことにしない
     await run(
-      ["update-index", "-z", "--skip-worktree", "--stdin"],
+      [...whole, "update-index", "-z", "--skip-worktree", "--stdin"],
       only,
       list(attributes.map((e) => e.name)),
     );
-    await addAll((args) => run(args, only), "-u");
+    await addAll((args) => run([...whole, ...args], only), "-u");
     const conflicted = new Set(unmerged.map((e) => e.name));
     files = (await indexFiles(run, ["-s"], only)).filter((e) => conflicted.has(e.name));
   } finally {
@@ -502,7 +552,7 @@ export async function commitAll(
   const gitDir = opts.gitDir ?? (await git(worktree, ["rev-parse", "--absolute-git-dir"]));
   const run = (...args: string[]) =>
     git(worktree, [...KANTOKU_CONFIG, ...args], worktreeEnv(worktree, gitDir));
-  const status = () => run("status", "--porcelain", "--untracked-files=normal");
+  const status = (...args: string[]) => run("status", "--porcelain", "--untracked-files=normal", ...args);
   const merging = (await readIfPresent(path.join(gitDir, "MERGE_HEAD")))?.split("\n").filter(Boolean) ?? [];
   if (!(await status()) && !merging.length) return false;
   const parent = opts.parent ?? (await run("rev-parse", "--verify", "HEAD^{commit}"));
@@ -520,8 +570,9 @@ export async function commitAll(
   ]);
   if (tree === before && !merging.length) {
     // ステージだけしたファイルを消したときなど、集めてみたら変更がなかった。残っていれば、コミットできない変更
-    if (!(await status())) return false;
-    throw new Error("変更をコミットに入れられません (submodule の中だけの変更など)");
+    // (submodule の中の変更は、呼び出し側が dirtySubmodules で確かめる)
+    if (!(await status("--ignore-submodules=all"))) return false;
+    throw new Error("変更をコミットに入れられません");
   }
   // git commit と同じく、merge の途中なら merge のほうを終える
   const author = merging.length ? undefined : await pickedAuthor(worktree, gitDir);
