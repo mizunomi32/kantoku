@@ -1038,6 +1038,45 @@ print(r.returncode, r.stderr.decode())
     expect(runStatus()).toBe("interrupted");
   });
 
+  describe("Ctrl-\\ (SIGQUIT) では、待たずにそのシグナルで終わるが、動かしているものは残さない", () => {
+    test("CLI の中で実行している run", async () => {
+      await taskFile(stubbornAgent(), ["a"]);
+      const run = spawnCli("run", "kantoku.yaml", "--local");
+      const pid = await agentPid();
+      run.child.kill("SIGQUIT");
+      expect(await run.closed).toEqual([null, "SIGQUIT"]);
+      await ended(pid);
+    });
+
+    test("フォアグラウンドの daemon", async () => {
+      const { daemon, agent: pid } = await foregroundWithAgent(stubbornAgent());
+      daemon.child.kill("SIGQUIT");
+      expect(await daemon.closed).toEqual([null, "SIGQUIT"]);
+      await ended(pid);
+    });
+
+    test("起動しかけの daemon", async () => {
+      // DB をロックしておき、起動を途中で止める
+      await mkdir(path.join(repo, ".kantoku"), { recursive: true });
+      const db = new DatabaseSync(path.join(repo, ".kantoku", "kantoku.db"));
+      db.exec("BEGIN EXCLUSIVE");
+      const log = () => readFile(daemonLogPath(repo), "utf8").catch(() => "");
+      let spawned = 0;
+      try {
+        const starting = spawnCli("daemon", "start", "--host", "0.0.0.0");
+        await until(async () => (await log()).includes("0.0.0.0 で待ち受けます"));
+        spawned = Number(/ \[(\d+)\] /.exec(await log())?.[1]);
+        pids.add(spawned);
+        starting.child.kill("SIGQUIT");
+        expect(await starting.closed).toEqual([null, "SIGQUIT"]);
+      } finally {
+        db.close();
+      }
+      await ended(spawned);
+      expect(await log()).not.toContain("daemon を起動しました");
+    });
+  });
+
   test("daemon に任せた run は、端末が閉じても実行を止めない", async () => {
     const { daemon, agent: pid, runId } = await foregroundWithAgent(agent("exec sleep 60"));
     await rm(path.join(repo, "agent.pid"));

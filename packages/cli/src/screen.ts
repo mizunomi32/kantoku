@@ -1,3 +1,4 @@
+import { constants } from "node:os";
 import type { RunRecord } from "@kantoku/core";
 import { displayWidth, formatRun } from "./format.ts";
 import type { Io } from "./io.ts";
@@ -143,11 +144,14 @@ export interface SignalTarget {
   on(signal: NodeJS.Signals, listener: () => void): unknown;
   removeListener(signal: NodeJS.Signals, listener: () => void): unknown;
   kill(pid: number, signal: NodeJS.Signals): unknown;
+  exit?(code: number): unknown;
 }
 
 /**
  * 終了させるシグナル (Ctrl-\ の SIGQUIT、端末が閉じたときの SIGHUP) で、別画面のまま・カーソルを隠したまま終わらないよう、
- * 端末を元に戻す。そのあと、ハンドラーを外して同じシグナルを自分に送り直すので、シグナルの効き目 (終了の仕方) は変わらない
+ * 端末を元に戻す。そのあと、ハンドラーを外して同じシグナルを自分に送り直すので、シグナルの効き目 (終了の仕方) は変わらない。
+ * PID 1 (コンテナの最初のプロセス) だけは、カーネルが既定の動作のシグナルを捨てて終わらないので、シェルと同じ
+ * 128 + シグナルの番号の終了コードで終わる
  */
 export function restoreOnSignal(
   proc: SignalTarget,
@@ -161,6 +165,7 @@ export function restoreOnSignal(
       } finally {
         proc.removeListener(signal, handler);
         proc.kill(proc.pid, signal);
+        if (proc.pid === 1) proc.exit?.(128 + constants.signals[signal]);
       }
     };
     proc.on(signal, handler);

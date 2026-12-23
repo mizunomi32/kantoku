@@ -85,8 +85,14 @@ let released = false;
 // シグナルを受けるのは、別画面に切り替えている間だけ (run などは、既定の動作のまま)
 suspendOnSignal(process);
 
-// Ctrl-\ (SIGQUIT)。別画面のまま終わらないよう、端末を元に戻してから、同じシグナルで終わる
-restoreOnSignal(process, ["SIGQUIT"]);
+// Ctrl-\ (SIGQUIT)。すぐに終わらせる合図なので、止まるのを待たず、記録も閉じない。ただし、エージェントと起動しかけの daemon は
+// 別のプロセスグループで動いていて、何もせずに終わると残るので、SIGKILL を送ってから、同じシグナルで終わる
+// (設定されていればコアダンプも残る)。フォアグラウンドの daemon も、このシグナルは自分で受けないので、ここで扱う。
+// 別画面のまま終わらないよう、端末も元に戻す
+restoreOnSignal(process, ["SIGQUIT"], () => {
+  killHeld();
+  restoreTerminal();
+});
 
 /** 端末の前面で動いているか。Linux では /proc から読める。ほかでは分からない (undefined) */
 const foreground = (): boolean | undefined => {

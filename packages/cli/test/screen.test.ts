@@ -209,6 +209,20 @@ describe("終了させるシグナル（Ctrl-\\ の SIGQUIT、SIGHUP）", () => 
     expect(() => failing.emitter.emit("SIGQUIT")).toThrow("書けません");
     expect(failing.kill.mock.calls).toEqual([[4242, "SIGQUIT"]]);
   });
+
+  test("PID 1 では、カーネルがシグナルを捨てるので、シェルと同じ終了コードで終わる。ほかの pid では、シグナルに任せる", () => {
+    for (const [pid, codes] of [
+      [1, [131]],
+      [4242, []],
+    ] as const) {
+      const proc = fakeProcess();
+      const exits: number[] = [];
+      restoreOnSignal({ ...proc.target, pid, exit: (code: number) => exits.push(code) }, ["SIGQUIT"]);
+      proc.emitter.emit("SIGQUIT");
+      expect(proc.kill.mock.calls).toEqual([[pid, "SIGQUIT"]]);
+      expect(exits).toEqual(codes);
+    }
+  });
 });
 
 describe("clipLine（画面を描き直すときの切り詰め）", () => {
