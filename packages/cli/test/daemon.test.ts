@@ -3005,6 +3005,47 @@ describe.skipIf(process.platform !== "linux")("接続できないが、プロセ
   });
 });
 
+describe.skipIf(process.platform !== "linux")(
+  "ほかのマシンのアドレスを指し、同じ場所のものとは言えない daemon.json",
+  () => {
+    const me = {
+      pidNs: readlinkSync("/proc/self/ns/pid"),
+      bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+    };
+    const startOf = (pid: number) => parseStartTime(readFileSync(`/proc/${pid}/stat`, "utf8"));
+
+    // どれも、片付けると、別のマシンで動いている daemon のファイルを消しかねない
+    test.each([
+      ["起動 ID が違い、pid の名前空間は同じ (ホストの番号はどのマシンでも同じ)", { bootId: "x" }],
+      ["起動 ID の記録がない", { bootId: undefined }],
+      ["pid の名前空間の記録がない", { pidNs: undefined }],
+    ])("%s: 開始時刻が合っても違っても、接続も片付けもシグナルの送信もしない", async (_name, over) => {
+      const bystander = await spawnReady("console.log('ready'); setInterval(() => {}, 1000)");
+      for (const startTime of [startOf(bystander.pid), "1"]) {
+        const info = JSON.parse(
+          JSON.stringify({
+            ...fakeInfo(bystander.pid, 4321),
+            ...me,
+            host: "203.0.113.9",
+            startTime,
+            ...over,
+          }),
+        );
+        await putFile(info);
+        const { kill, calls } = recordingKill();
+        const shown = await daemonCli(["status", "--json"], { kill });
+        expect(JSON.parse(shown.stdout)).toEqual({ running: false, otherHost: "203.0.113.9:4321" });
+        expect((await daemonCli(["stop"], { kill })).code).toBe(1);
+        expect((await daemonCli(["start"], { kill })).code).toBe(1);
+        expect(calls).toEqual([]);
+        expect(gets).toEqual([]);
+        expect(await readDaemonFile(repo)).toEqual(info);
+      }
+      expect(isEnded(bystander.pid)).toBe(false);
+    });
+  },
+);
+
 describe("daemon.json の所有権", () => {
   test("届かない別のコンテナの daemon が同じ pid で動いていれば、start --foreground は置き換えずに断る", async () => {
     // 中からは、再起動したコンテナの前の代のファイルと同じに見える。ロックを持っているものがいるかどうかだけが違う
