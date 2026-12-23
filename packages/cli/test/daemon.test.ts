@@ -1,6 +1,6 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { constants, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, openSync, readFileSync, readlinkSync, readSync, writeFileSync } from "node:fs";
 import {
   access,
   appendFile,
@@ -584,16 +584,18 @@ describe("本物のプロセスとシグナル", () => {
   const MAIN = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 
   /** 本物の CLI を起動する。出力は out() で読める */
-  function spawnCli(...args: string[]) {
-    const child = spawn(process.execPath, ["--conditions=source", MAIN, ...args], {
+  const spawnCli = (...args: string[]) => spawnCliWith({}, ...args);
+  /** stdout / stderr を fd にすると、そこに書かせる。nodeArgs は node に渡す */
+  function spawnCliWith(opts: { stdout?: number; stderr?: number; nodeArgs?: string[] }, ...args: string[]) {
+    const child = spawn(process.execPath, ["--conditions=source", ...(opts.nodeArgs ?? []), MAIN, ...args], {
       cwd: repo,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", opts.stdout ?? "pipe", opts.stderr ?? "pipe"],
     });
     if (child.pid === undefined) throw new Error("起動できませんでした");
     pids.add(child.pid);
     let text = "";
-    child.stdout.on("data", (d: Buffer) => (text += d.toString()));
-    child.stderr.on("data", (d: Buffer) => (text += d.toString()));
+    child.stdout?.on("data", (d: Buffer) => (text += d.toString()));
+    child.stderr?.on("data", (d: Buffer) => (text += d.toString()));
     const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>;
     return { child, pid: child.pid, out: () => text, closed };
   }
@@ -617,6 +619,8 @@ describe("本物のプロセスとシグナル", () => {
     return pid;
   }
   const agent = (rest: string) => `echo $$ > "${path.join(repo, "agent.pid")}"; ${rest}`;
+  /** SIGTERM では終わらないエージェント。pid を書くのは、無視するようにしてから */
+  const stubbornAgent = () => `trap '' TERM; ${agent("while :; do sleep 0.1; done")}`;
 
   /** フォアグラウンドの daemon を起動して、エージェントを動かす */
   async function foregroundWithAgent(run: string) {
@@ -664,9 +668,7 @@ describe("本物のプロセスとシグナル", () => {
   });
 
   test("daemon が止まるのを待つ間にもう一度シグナルが来たら、後始末を待たずに、終了コード 1 で終わる", async () => {
-    const { daemon, agent: stubborn } = await foregroundWithAgent(
-      agent("trap '' TERM; while :; do sleep 0.1; done"),
-    );
+    const { daemon, agent: stubborn } = await foregroundWithAgent(stubbornAgent());
     daemon.child.kill("SIGTERM");
     await until(() => daemon.out().includes("daemon を止めています"));
     daemon.child.kill("SIGTERM");
@@ -677,15 +679,223 @@ describe("本物のプロセスとシグナル", () => {
     expect(await exists(daemonFilePath(repo))).toBe(true);
   });
 
-  test("端末が閉じたら (SIGHUP)、フォアグラウンドの daemon はエージェントを止めてから、終了コード 0 で終わる。続けて届いても強制終了しない", async () => {
+  test("端末が閉じたら (SIGHUP)、フォアグラウンドの daemon はエージェントを止めてから、終了コード 0 で終わる", async () => {
     const { daemon, agent: pid, runId } = await foregroundWithAgent(agent("exec sleep 60"));
-    daemon.child.kill("SIGHUP");
     daemon.child.kill("SIGHUP");
     expect(await daemon.closed).toEqual([0, null]);
     expect(isEnded(pid)).toBe(true);
     expect(daemon.out()).toContain("SIGHUP を受けて daemon を止めました");
     expect(runStatus(runId)).toBe("interrupted");
     expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+
+  test("止めている間に届いた SIGHUP では、強制終了しない", async () => {
+    const { daemon, agent: stubborn } = await foregroundWithAgent(stubbornAgent());
+    daemon.child.kill("SIGHUP");
+    await until(() => daemon.out().includes("SIGHUP を受けたので、daemon を止めています"));
+    daemon.child.kill("SIGHUP");
+    // 届いた順に処理されるので、SIGHUP で強制終了していれば、理由は SIGHUP になる
+    daemon.child.kill("SIGTERM");
+    expect(await daemon.closed).toEqual([1, null]);
+    expect(daemon.out()).toContain("SIGTERM をもう一度受けたので");
+    expect(daemon.out()).not.toContain("SIGHUP をもう一度受けたので");
+    await ended(stubborn);
+  });
+
+  // 書くと必ず ENOSPC になるファイル
+  const full = () => openSync("/dev/full", "w");
+  const onLinux = test.skipIf(process.platform !== "linux");
+
+  onLinux(
+    "標準出力に書けなくなっても、フォアグラウンドの daemon は動き続け、SIGTERM でエージェントを止める",
+    async () => {
+      await taskFile(agent("exec sleep 60"), ["a"]);
+      const fd = full();
+      const daemon = spawnCliWith({ stdout: fd }, "daemon", "start", "--foreground");
+      closeSync(fd);
+      await until(async () => daemon.child.exitCode !== null || (await daemonCli(["status"])).code === 0);
+      const submitted = await cli(repo, "run", "kantoku.yaml", "--detach");
+      expect(submitted.stderr).toContain("daemon に投入しました");
+      const pid = await agentPid();
+      daemon.child.kill("SIGTERM");
+      expect(await daemon.closed).toEqual([0, null]);
+      expect(isEnded(pid)).toBe(true);
+      expect(daemon.out()).toContain("標準出力に書けません: ENOSPC");
+      expect(runStatus(submitted.stdout.trim())).toBe("interrupted");
+      expect(await exists(daemonFilePath(repo))).toBe(false);
+    },
+  );
+
+  onLinux.each([
+    // 途中の表示が出せないだけなら、実行の結果で終わる
+    ["stderr", 0],
+    // 結果を出せなかったら、成功にはしない
+    ["stdout", 1],
+  ] as const)("run は、%s に書けなくても最後まで動かし、終了コード %i で終わる", async (which, code) => {
+    await taskFile("echo hi > made.txt", ["a"]);
+    const fd = full();
+    const run = spawnCliWith({ [which]: fd }, "run", "kantoku.yaml", "--local");
+    closeSync(fd);
+    expect(await run.closed).toEqual([code, null]);
+    expect(runStatus()).toBe("completed");
+  });
+
+  onLinux("端末ではない出力先の EIO は、黙って成功にはしない", async () => {
+    // 先頭のアドレスには何もないので、書くと EIO になる
+    const fd = openSync("/proc/self/mem", "r+");
+    const list = spawnCliWith({ stdout: fd }, "list");
+    closeSync(fd);
+    expect(await list.closed).toEqual([1, null]);
+    expect(list.out()).toContain("標準出力に書けません: EIO");
+  });
+
+  /** SIGUSR2 で、想定していないエラーを起こす */
+  const CRASH = ["--import", `data:text/javascript,process.on("SIGUSR2",()=>{throw new Error("crash")})`];
+
+  test("想定していないエラーで終わるときも、エージェントを残さない", async () => {
+    await taskFile(stubbornAgent(), ["a"]);
+    const run = spawnCliWith({ nodeArgs: CRASH }, "run", "kantoku.yaml", "--local");
+    const pid = await agentPid();
+    run.child.kill("SIGUSR2");
+    expect(await run.closed).toEqual([1, null]);
+    expect(run.out()).toContain("予期しないエラーで終了します: crash");
+    await ended(pid);
+  });
+
+  test("start の途中で想定していないエラーになっても、起動しかけの daemon を残さない", async () => {
+    await mkdir(path.join(repo, ".kantoku"), { recursive: true });
+    const db = new DatabaseSync(path.join(repo, ".kantoku", "kantoku.db"));
+    db.exec("BEGIN EXCLUSIVE");
+    const log = () => readFile(daemonLogPath(repo), "utf8").catch(() => "");
+    let spawned = 0;
+    try {
+      const starting = spawnCliWith({ nodeArgs: CRASH }, "daemon", "start", "--host", "0.0.0.0");
+      await until(async () => (await log()).includes("0.0.0.0 で待ち受けます"));
+      spawned = Number(/ \[(\d+)\] /.exec(await log())?.[1]);
+      pids.add(spawned);
+      starting.child.kill("SIGUSR2");
+      expect(await starting.closed).toEqual([1, null]);
+    } finally {
+      db.close();
+    }
+    await ended(spawned);
+    expect(await log()).not.toContain("daemon を起動しました");
+  });
+
+  const python = spawnSync("python3", ["-c", "import pty"]).status === 0;
+  /** 疑似端末の上で CLI を動かして pid を出し、marker が出たら端末を閉じて go を作る。終わり方 (負ならシグナル) を出す */
+  const PTY = `
+import os, pty, sys
+marker, go, *cmd = sys.argv[1:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(cmd[0], cmd)
+print(pid, flush=True)
+out = b""
+while marker.encode() not in out:
+    out += os.read(fd, 4096)
+os.close(fd)
+open(go, "w").close()
+print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+  test.skipIf(!python).each([
+    ["run", ["run", "kantoku.yaml", "--local"], 130],
+    ["daemon", ["daemon", "start", "--foreground"], 0],
+  ] as const)(
+    "止めている間に端末が閉じて書けなくなっても (EIO)、%s はエージェントを止め終える",
+    async (what, args, code) => {
+      const go = path.join(repo, "go");
+      // 端末が閉じるまでは終わらないので、終わったことを伝える行は、必ず閉じたあとに書かれる
+      await taskFile(`trap : TERM; ${agent(`while ! [ -e "${go}" ]; do sleep 0.05; done`)}`, ["a"]);
+      const child = spawn(
+        "python3",
+        ["-c", PTY, "止めています", go, process.execPath, "--conditions=source", MAIN, ...args],
+        {
+          cwd: repo,
+          stdio: ["ignore", "pipe", "inherit"],
+        },
+      );
+      let out = "";
+      child.stdout.on("data", (d: Buffer) => {
+        out += d.toString();
+        // 途中までしか届いていない番号は、別のプロセスのものなので使わない
+        const pid = out.includes("\n") ? Number(out.split("\n")[0]) : 0;
+        if (pid > 1) pids.add(pid);
+      });
+      const closed = once(child, "close");
+      if (what === "daemon") {
+        await until(async () => (await daemonCli(["status"])).code === 0);
+        expect((await cli(repo, "run", "kantoku.yaml", "--detach")).code).toBe(0);
+      }
+      const pid = await agentPid();
+      const cliPid = Number(out.split("\n")[0]);
+      expect(cliPid).toBeGreaterThan(1);
+      process.kill(cliPid, "SIGINT");
+      await closed;
+      expect(out.trim().split("\n")[1]).toBe(String(code));
+      expect(isEnded(pid)).toBe(true);
+      expect(runStatus()).toBe("interrupted");
+      expect(await exists(daemonFilePath(repo))).toBe(false);
+    },
+  );
+
+  test.skipIf(!python)("始まる前に閉じていた端末の EIO は、エラーにしない", async () => {
+    const code = `
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+os.close(master)
+r = subprocess.run(sys.argv[1:], stdout=slave, stderr=subprocess.PIPE, start_new_session=True)
+print(r.returncode, r.stderr.decode())
+`;
+    const res = spawnSync("python3", ["-c", code, process.execPath, "--conditions=source", MAIN, "list"], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+    expect(res.stdout).toBe("0 \n");
+  });
+
+  test("止めるもののないコマンドは、端末が閉じたら (SIGHUP)、続けずにそのシグナルで終わる", async () => {
+    const { daemon, agent: stubborn } = await foregroundWithAgent(stubbornAgent());
+    // daemon が止まるのを待っている stop
+    const stop = spawnCli("daemon", "stop");
+    await until(() => daemon.out().includes("daemon を止めています"));
+    stop.child.kill("SIGHUP");
+    expect(await stop.closed).toEqual([null, "SIGHUP"]);
+    expect(isEnded(daemon.pid)).toBe(false);
+    daemon.child.kill("SIGTERM");
+    await daemon.closed;
+    await ended(stubborn);
+  });
+
+  test("受け手が読まずに詰まっていて、出力だけが残っているときは、SIGHUP で終了コード 130 で終わる", async () => {
+    // パイプにためておける量より、ずっと大きい表
+    const ids = Array.from({ length: 1000 }, (_, i) => `task-${"x".repeat(40)}-${i}`);
+    const tasks = ids.map((id) => ({ id, agent: "command", prompt: "x" }));
+    await writeFile(
+      path.join(repo, "kantoku.yaml"),
+      JSON.stringify({ agents: { command: { run: "true" } }, tasks: [...tasks] }),
+    );
+    const fifo = path.join(repo, "fifo");
+    spawnSync("mkfifo", [fifo]);
+    const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    const fd = openSync(fifo, "w");
+    const dry = spawnCliWith({ stdout: fd }, "run", "kantoku.yaml", "--dry-run");
+    closeSync(fd);
+    try {
+      // 1 バイトでも届けば、書き始めている。処理は同じ回のうちに終わるので、シグナルはそのあとに処理される
+      const one = Buffer.alloc(1);
+      await until(() => {
+        try {
+          return readSync(reader, one) === 1;
+        } catch {
+          return false;
+        }
+      });
+      dry.child.kill("SIGHUP");
+      expect(await dry.closed).toEqual([130, null]);
+    } finally {
+      closeSync(reader);
+    }
   });
 
   test("端末が閉じたら (SIGHUP)、CLI の中で実行している run もエージェントを止めてから、終了コード 130 で終わる", async () => {
@@ -705,8 +915,8 @@ describe("本物のプロセスとシグナル", () => {
     const second = await agentPid();
     await until(() => run.out().includes("を開始"));
     run.child.kill("SIGHUP");
-    expect(await run.closed).toEqual([130, null]);
-    expect(run.out()).toContain("この操作では止めていません");
+    // この CLI には止めるものがないので、そのままシグナルで終わる
+    expect(await run.closed).toEqual([null, "SIGHUP"]);
     expect([isEnded(pid), isEnded(second), runStatus(runId)]).toEqual([false, false, "running"]);
     daemon.child.kill("SIGTERM");
     await daemon.closed;

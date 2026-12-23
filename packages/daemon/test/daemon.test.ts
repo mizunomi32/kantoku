@@ -349,6 +349,25 @@ describe("startDaemon", () => {
     expect(await readDaemonFile(repo)).toBeUndefined();
   });
 
+  test("止め始めたことを伝えられなくても、止める", async () => {
+    const d = await start();
+    const stopped = new Promise<{ forced: boolean }>((resolve) => {
+      const off = stopOnSignals(
+        d,
+        (_s, result) => {
+          off();
+          resolve(result);
+        },
+        () => {
+          throw new Error("書けない");
+        },
+      );
+    });
+    process.emit("SIGTERM", "SIGTERM");
+    expect(await stopped).toEqual({ forced: false });
+    expect(await readDaemonFile(repo)).toBeUndefined();
+  });
+
   test("止めている間にもう一度シグナルが来たら、強制的に止める", async () => {
     const d = await start();
     let release = () => {};

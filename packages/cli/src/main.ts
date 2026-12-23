@@ -1,13 +1,20 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { fstatSync, readFileSync } from "node:fs";
 import { killAllProcesses } from "@kantoku/core";
 import { main } from "./cli.ts";
-import { describeFatal } from "./fatal.ts";
+import { attemptAll, describeFatal } from "./fatal.ts";
 import { backpressureWriter } from "./io.ts";
+import { sanitizeLine } from "./sanitize.ts";
 import { parseForeground, restoreOnSignal, restoreTerminal, suspendOnSignal } from "./screen.ts";
+
+/** この CLI が動かしていて、止めずに終わると残るもの (Io.holdProcesses)。値は、すぐに止める関数 */
+const held = new Set<() => void>();
+/** 猶予を待たずに終わる直前に、起動したものをすべて止める。子プロセスは detached なので、止めなければ残る */
+const killHeld = () => attemptAll([() => killAllProcesses("SIGKILL"), ...held]);
 
 // 想定していないエラーは、Node のスタックトレースのままではなく、1 行で伝えて終わる (端末も元に戻す)
 const fatal = (error: unknown) => {
+  killHeld();
   try {
     restoreTerminal();
   } catch {
@@ -25,8 +32,6 @@ process.on("unhandledRejection", fatal);
 
 const controller = new AbortController();
 let interrupts = 0;
-/** 強制終了の直前にすること (Io.onForceExit) */
-const forceExit = new Set<() => void>();
 // 見るだけのコマンド (status --watch、logs) か。中断されたら、書き終わっていない出力を待たずに終わってよい
 let viewOnly = false;
 // コマンドの処理が終わった (残っているのは、書きかけの出力だけ)
@@ -42,10 +47,8 @@ const onSigint = () => {
     // 何を伝えるかはコマンドが決める (run は止めていることを伝え、status --watch や logs -f は黙って終わる)
     controller.abort("SIGINT");
   } else {
-    // 猶予を待たずに終了する。子プロセスは detached なので、残さないよう先に SIGKILL を送る
-    killAllProcesses("SIGKILL");
-    for (const fn of forceExit) fn();
-    restoreTerminal();
+    killHeld();
+    attemptAll([restoreTerminal]);
     process.exit(130);
   }
 };
@@ -54,15 +57,17 @@ const onSigterm = () => {
   controller.abort("SIGTERM");
 };
 /**
- * 端末が閉じた。エージェントは別のプロセスグループなので、何もせずに終わると残る。SIGTERM と同じに、止めてから終わる。
- * 見るだけのコマンドは、止めるものがないので、端末を元に戻してから、そのままこのシグナルで終わる
+ * 端末が閉じた。エージェントは別のプロセスグループなので、何もせずに終わると残る。動かしている間は、SIGTERM と同じに、
+ * 止めてから終わる。止めるものがなければ (見るだけのコマンド、clean、daemon に任せた run など)、続ける理由がないので、
+ * 端末を元に戻してから、そのままこのシグナルで終わる
  */
 const onSighup = () => {
-  if (!viewOnly) {
-    exitIfOnlyOutputRemains();
+  if (held.size > 0) {
     controller.abort("SIGHUP");
     return;
   }
+  // 処理は終わっている。受け手が読まなければ、残った出力を待っても終わらない
+  if (settled) process.exit(130);
   try {
     restoreTerminal();
   } finally {
@@ -97,28 +102,50 @@ const foreground = (): boolean | undefined => {
 // もう何も出せないので静かに終わる (終了コード 0)。run は止めずに最後まで動かし、実行の結果で終わる
 const outputClosed = new AbortController();
 const closed = new Set<NodeJS.WriteStream>();
+/** 受け手が閉じたのではない理由 (ディスクがいっぱいなど) で、stdout に書けなかった */
+let stdoutFailed = false;
+/** 端末か。始まる前に閉じた端末は isTTY が付かないので、文字デバイスかどうかも見る (閉じたあとも変わらない) */
+const isTerminal = (stream: NodeJS.WriteStream): boolean => {
+  try {
+    return stream.isTTY === true || fstatSync(stream === process.stdout ? 1 : 2).isCharacterDevice();
+  } catch {
+    return false;
+  }
+};
 for (const stream of [process.stdout, process.stderr]) {
+  const terminal = isTerminal(stream);
   stream.on("error", (e: NodeJS.ErrnoException) => {
-    // EIO は、閉じた端末に書いたとき。ここで落ちると、止めている途中のエージェントが残る
-    if (e.code !== "EPIPE" && e.code !== "EIO") throw e;
+    if (closed.has(stream)) return;
+    // どの理由でも、例外にはしない。書けないだけで、動かしている実行や、止めている途中の処理を投げ出さないため。
+    // Node は、一度失敗した出力先にはもう書けないので、空きができても続きは出ない
     closed.add(stream);
-    if (stream === process.stdout) outputClosed.abort("EPIPE");
+    if (stream !== process.stdout) return;
+    // 閉じた端末に書くと EIO になる。端末でなければ、ディスクなどの故障なので、黙って成功にはしない
+    if (e.code !== "EPIPE" && !(e.code === "EIO" && terminal)) {
+      stdoutFailed = true;
+      if (settled) process.exitCode = exitCode();
+      writer(process.stderr)(
+        `エラー: 標準出力に書けません: ${sanitizeLine(e.message)}。続きは表示しません\n`,
+      );
+    }
+    outputClosed.abort(e.code);
   });
 }
 const writer = (stream: NodeJS.WriteStream) => (s: string) => {
   if (!closed.has(stream)) stream.write(s);
 };
 
-let code: number;
+let code = 1;
+/** 終了コード。成功していても、結果を出せなかったら 1 にする */
+const exitCode = () => (controller.signal.aborted ? 130 : code === 0 && stdoutFailed ? 1 : code);
 try {
   code = await run();
 } catch (e) {
   fatal(e);
-  code = 1;
 }
 // フォアグラウンドの daemon はシグナルを自分で受けて止まる。強制終了のときは停止の処理が残っていても終える
 if (released) process.exit(code);
-process.exitCode = controller.signal.aborted ? 130 : code;
+process.exitCode = exitCode();
 // 受け手が読まずに詰まっていると、書きかけの出力が残っていて、プロセスが終わらない。
 // 中断された見るだけのコマンドは、それを待たずに終わる (run は、最後の報告を書き終えるまで待つ)
 settled = true;
@@ -145,9 +172,9 @@ function run(): Promise<number> {
       process.off("SIGTERM", onSigterm);
       process.off("SIGHUP", onSighup);
     },
-    onForceExit: (fn) => {
-      forceExit.add(fn);
-      return () => forceExit.delete(fn);
+    holdProcesses: (kill) => {
+      held.add(kill);
+      return () => held.delete(kill);
     },
     outputClosed: outputClosed.signal,
     // TERM=dumb の端末は ANSI のエスケープを解釈しないので、パイプと同じ追記にする

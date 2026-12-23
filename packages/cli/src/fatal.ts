@@ -14,3 +14,14 @@ export function describeFatal(error: unknown, debug: boolean): string {
   }
   return `${head}（KANTOKU_DEBUG=1 を付けると、詳しい情報を表示します）\n`;
 }
+
+/** すべてを順に試す。どれかが失敗しても、残りを続ける (終わる直前の後始末用) */
+export function attemptAll(fns: Iterable<() => void>): void {
+  for (const fn of fns) {
+    try {
+      fn();
+    } catch {
+      // 終わる直前なので、できることはない
+    }
+  }
+}

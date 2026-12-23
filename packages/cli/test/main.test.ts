@@ -308,6 +308,20 @@ describe("main（本物のプロセス）", () => {
     },
   );
 
+  test("logs -f は SIGHUP で、そのシグナルで終わる", { timeout: 15_000 }, async () => {
+    const repo = await initRepo();
+    const store = openStore(repo);
+    seedRun(store, repo, RUN, [{ id: "shell" }]);
+    store.startAttempt(RUN, "shell", 1, "2026-12-20T10:00:00.000Z");
+    const file = attemptLogPath(repo, RUN, "shell", 1, "agent");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, "x\n");
+    const { child, exited } = spawnMain(repo, {}, "logs", "shell", "-f");
+    await new Promise((resolve) => child.stdout.once("data", resolve));
+    child.kill("SIGHUP");
+    expect(await exited).toMatchObject({ code: null, signal: "SIGHUP" });
+  });
+
   test("環境変数のプロキシが有効でも、daemon への要求（とトークン）をプロキシに送らない", {
     timeout: 20_000,
   }, async () => {

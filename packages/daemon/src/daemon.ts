@@ -272,7 +272,11 @@ export function stopOnSignals(
       return;
     }
     stopping = true;
-    onStopping(signal);
+    try {
+      onStopping(signal);
+    } catch {
+      // 伝えられなくても、止める
+    }
     if (daemon instanceof Promise) {
       daemon.then(
         (started) => stop(signal, started),

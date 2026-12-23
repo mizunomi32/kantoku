@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import {
   ConfigError,
   GitError,
+  killAllProcesses,
   MAX_CONCURRENCY,
   parseConfig,
   type RunRecord,
@@ -296,6 +297,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         }
       };
       io.signal?.addEventListener("abort", onAbort, { once: true });
+      const release = io.holdProcesses?.(() => killAllProcesses("SIGKILL"));
       const record = await runTasks(config, {
         taskFile: file,
         ...(io.signal ? { signal: io.signal } : {}),
@@ -303,7 +305,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           const line = formatEvent(e);
           if (line) err(`${timestamp()} ${line}\n`);
         },
-      }).finally(() => io.signal?.removeEventListener("abort", onAbort));
+      }).finally(() => {
+        release?.();
+        io.signal?.removeEventListener("abort", onAbort);
+      });
       out(`\n${formatRun(record)}\n`);
       return runExitCode(record);
     }

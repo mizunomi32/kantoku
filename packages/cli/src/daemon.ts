@@ -37,8 +37,8 @@ export interface DaemonIo {
   signal?: AbortSignal;
   /** 呼び出し側が掛けている SIGINT / SIGTERM の処理を外す。フォアグラウンドの daemon が自分で受けるため */
   releaseSignals?: () => void;
-  /** 後始末を待たない強制終了の直前に、すぐにすることを登録する。返り値で登録を外す */
-  onForceExit?: (fn: () => void) => () => void;
+  /** 止めずに終わると残るプロセスを動かしている間、登録しておく (Io と同じ) */
+  holdProcesses?: (kill: () => void) => () => void;
   /** 残った daemon.json を片付けない (ロックのファイルも作らない)。何も作らずに daemon を探すとき */
   keepStale?: boolean;
   /** 待ち時間などの調整。テストや組み込みのためのもの */
@@ -1135,7 +1135,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
       });
     });
     // 2 度目の Ctrl-C では、下の killChild が終わるのを待たない。別のセッションなので、止めなければ残る
-    unregister = io.onForceExit?.(() => {
+    unregister = io.holdProcesses?.(() => {
       if (!settled && !exit && !spawnError) spawned.kill("SIGKILL");
     });
   } finally {
