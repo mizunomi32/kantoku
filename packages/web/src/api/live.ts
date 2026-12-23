@@ -1,10 +1,11 @@
 import type { FeedEvent } from "@kantoku/api";
-import { type Query, useQueryClient } from "@tanstack/react-query";
+import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { runQuery, runsQuery } from "./client.ts";
 import { followEvents } from "./events.ts";
 import { createRefresher } from "./refresher.ts";
 import { ApiFailure } from "./request.ts";
+import { useSteadyError } from "./steady-error.ts";
 import type { StreamState } from "./stream.ts";
 
 /**
@@ -84,3 +85,21 @@ export const pollInterval =
     }
     return live === "live" || live === "connecting" ? otherwise : POLL_MS;
   };
+
+/** イベントで更新している間も、念のため読み直す間隔 */
+const SAFETY_POLL_MS = 30_000;
+
+/** 1 つの実行の記録。動いている間は、自動で更新する。runId が変わったら、使う側を key で作り直す */
+export function useRun(runId: string) {
+  const [running, setRunning] = useState(false);
+  const live = useLive(runId, running);
+  const query = useQuery({
+    ...runQuery(runId),
+    // 終わった実行の記録は変わらない
+    refetchInterval: (q) =>
+      q.state.data && q.state.data.run.status !== "running" ? false : pollInterval(live, SAFETY_POLL_MS)(q),
+  });
+  const run = query.data?.run;
+  if (run && (run.status === "running") !== running) setRunning(run.status === "running");
+  return { run, live, error: useSteadyError(query), refetch: query.refetch };
+}

@@ -43,7 +43,7 @@ const openLog = (initial: string | undefined) =>
     if (pathname === "/api/events") {
       return new Response("event: ready\ndata: {}\n\n", { headers: { "Content-Type": "text/event-stream" } });
     }
-    return apiFailure(404, "not_found");
+    return apiFailure(404, "run_not_found");
   });
 
 function open(search = "", path = "/runs/r1/tasks/t1/log") {
@@ -244,7 +244,7 @@ test("大きなログは、前の部分を出していないことを伝え、�
 });
 
 test.each([
-  ["incomplete", "このログは、書き込みに失敗し、欠けているかもしれません"],
+  ["incomplete", "このログは書き込みに失敗し、欠けているかもしれません"],
   ["cut", "このログは途中までです（出力を読むのを打ち切りました）"],
 ] as const)("state が %s なら、欠けていることと理由を出す", async (state, title) => {
   setTask("command", [attempt(1, ended)], "completed");
@@ -303,7 +303,7 @@ test("繋ぎ直しているときと、読めなかったときは、そう伝�
 test("ない実行・タスク・試行は、そう伝える", async () => {
   openLog("a");
   open("", "/runs/nope/tasks/t1/log");
-  expect((await screen.findByRole("alert")).textContent).toContain("実行の記録を読めませんでした");
+  expect(await screen.findByText("この実行の記録はありません")).toBeDefined();
   cleanup();
   open("", "/runs/r1/tasks/other/log");
   expect(await screen.findByText("このタスクはありません")).toBeDefined();

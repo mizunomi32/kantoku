@@ -1,9 +1,10 @@
-import { sanitizeLine } from "@kantoku/shared";
+import { LOG_STATE_LABEL } from "@kantoku/shared";
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { LogEnd, LogSource } from "../api/log.ts";
 import type { StreamState } from "../api/stream.ts";
 import { LogFeed, type LogPhase, type LogSnapshot } from "../log/feed.ts";
 import type { LineFormat } from "../log/window.ts";
+import { ApiText } from "./api-text.tsx";
 import { describeError, Empty, ErrorNotice } from "./feedback.tsx";
 import { LogLines, type LogLinesHandle } from "./log-lines.tsx";
 import { StatusLabel } from "./status.tsx";
@@ -24,7 +25,11 @@ function streamStatus(stream: StreamState): ReactNode {
       return (
         <StatusLabel tone="warn">
           接続が切れたので、続きから繋ぎ直します（{stream.failures} 回目）
-          {stream.reason === "error" && `: ${sanitizeLine(describeError(stream.error))}`}
+          {stream.reason === "error" && (
+            <>
+              : <ApiText>{describeError(stream.error)}</ApiText>
+            </>
+          )}
         </StatusLabel>
       );
     default:
@@ -69,12 +74,12 @@ function LossNotice({ state, reason }: LogRecord) {
   if (state !== "incomplete" && state !== "cut") return null;
   return (
     <div className="notice notice-warn">
-      <p className="notice-title">
-        {state === "cut"
-          ? "このログは途中までです（出力を読むのを打ち切りました）"
-          : "このログは、書き込みに失敗し、欠けているかもしれません"}
-      </p>
-      {reason && <p>{sanitizeLine(reason)}</p>}
+      <p className="notice-title">このログは{LOG_STATE_LABEL[state]}</p>
+      {reason && (
+        <p>
+          <ApiText>{reason}</ApiText>
+        </p>
+      )}
     </div>
   );
 }

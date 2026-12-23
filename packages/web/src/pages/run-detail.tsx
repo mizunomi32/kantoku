@@ -1,57 +1,37 @@
 import { TASK_STATUS_LABEL } from "@kantoku/shared";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useCallback, useMemo, useState } from "react";
-import { healthQuery, runQuery } from "../api/client.ts";
-import { pollInterval, useLive } from "../api/live.ts";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { healthQuery } from "../api/client.ts";
+import { useRun } from "../api/live.ts";
 import type { Run } from "../api/records.ts";
-import { ApiFailure } from "../api/request.ts";
-import { useSteadyError } from "../api/steady-error.ts";
 import { ApiText } from "../components/api-text.tsx";
 import { CopyText } from "../components/copy-text.tsx";
-import { Empty, ErrorNotice, Loading } from "../components/feedback.tsx";
+import { ErrorNotice, Loading } from "../components/feedback.tsx";
 import { LiveStatus } from "../components/live-status.tsx";
 import { Page } from "../components/page.tsx";
 import { RunStatusLabel, TaskStatusLabel } from "../components/record-status.tsx";
+import { RunUnavailable } from "../components/run-unavailable.tsx";
 import { TaskItem } from "../components/task-item.tsx";
 import { DateTime, Elapsed, FreshContext } from "../components/time.tsx";
 import { relativePath } from "../text/path.ts";
 import { formatCost, taskCost } from "../text/record.ts";
 import { shellCommand } from "../text/shell.ts";
 
-/** イベントで更新している間も、念のため読み直す間隔 */
-const SAFETY_POLL_MS = 30_000;
-
 /** 1 つの実行。runId が変わったら、key で作り直す */
 export function RunDetailPage({ runId }: { runId: string }) {
-  const [running, setRunning] = useState(false);
-  const live = useLive(runId, running);
-  const query = useQuery({
-    ...runQuery(runId),
-    // 終わった実行の記録は変わらない
-    refetchInterval: (q) =>
-      q.state.data && q.state.data.run.status !== "running" ? false : pollInterval(live, SAFETY_POLL_MS)(q),
-  });
-  const run = query.data?.run;
-  if (run && (run.status === "running") !== running) setRunning(run.status === "running");
-  const error = useSteadyError(query);
+  const { run, live, error, refetch } = useRun(runId);
   return (
     <Page title={`実行 ${runId}`}>
       <p className="back">
         <Link to="/">実行の一覧</Link>
       </p>
-      {!run && error instanceof ApiFailure && error.code === "run_not_found" ? (
-        <Empty title="この実行の記録はありません">
-          <p>別のリポジトリの daemon につないでいるか、URL が違うかもしれません。</p>
-        </Empty>
-      ) : (
-        !run && error && <ErrorNotice title="実行を読めませんでした" error={error} onRetry={query.refetch} />
-      )}
+      {!run && error && <RunUnavailable error={error} onRetry={refetch} />}
       {!run && !error && <Loading />}
       {run && (
         <FreshContext value={!error && live !== "ended"}>
           {run.status === "running" ? (
-            <LiveStatus live={live} error={error} onRetry={query.refetch}>
+            <LiveStatus live={live} error={error} onRetry={refetch}>
               この画面の daemon が動かしている実行ではないので、5
               秒ごとに読み直しています。もう動いていなければ、
               <code>kantoku close</code> で閉じられます
@@ -61,7 +41,7 @@ export function RunDetailPage({ runId }: { runId: string }) {
               <ErrorNotice
                 title="最新の状態を読めません（下は、最後に読めた内容です）"
                 error={error}
-                onRetry={query.refetch}
+                onRetry={refetch}
               />
             )
           )}
@@ -139,24 +119,24 @@ function RunFacts({ run }: { run: Run }) {
   );
 }
 
-/** 実行ごとの、開いているタスク。ログの画面から戻ったときに、元のとおりに開いておく */
-export const openTasks = new Map<string, ReadonlySet<string>>();
+/** 実行ごとの、開いているタスクと絞り込み。ログの画面から戻ったときに、元のとおりに出す */
+export const taskViews = new Map<string, { open: ReadonlySet<string>; filter: string | undefined }>();
 
 function Tasks({ run }: { run: Run }) {
   const [open, setOpen] = useState<ReadonlySet<string>>(
     // 1 つだけなら、開いておく
-    () => openTasks.get(run.id) ?? new Set(run.tasks.length === 1 ? run.tasks.map((t) => t.id) : []),
+    () => taskViews.get(run.id)?.open ?? new Set(run.tasks.length === 1 ? run.tasks.map((t) => t.id) : []),
   );
-  const [filter, setFilter] = useState<string>();
+  const [filter, setFilter] = useState(() => taskViews.get(run.id)?.filter);
+  useEffect(() => void taskViews.set(run.id, { open, filter }), [run.id, open, filter]);
   const toggle = useCallback(
     (taskId: string) =>
       setOpen((open) => {
         const next = new Set(open);
         if (!next.delete(taskId)) next.add(taskId);
-        openTasks.set(run.id, next);
         return next;
       }),
-    [run.id],
+    [],
   );
   const counts = useMemo(() => {
     const counts = new Map<string, number>();

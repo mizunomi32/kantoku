@@ -9,6 +9,7 @@ import {
 import { Empty, ErrorNotice } from "./components/feedback.tsx";
 import { Frame } from "./components/frame.tsx";
 import { Page } from "./components/page.tsx";
+import { moveFocusOnNavigation } from "./focus.ts";
 import { parseTaskLogSearch, TASK_LOG_PATH } from "./log/link.ts";
 import { HealthPage } from "./pages/health.tsx";
 
@@ -66,7 +67,7 @@ const routeTree = rootRoute.addChildren([indexRoute, daemonRoute, runRoute, task
 
 /** URL からトークンを取り除いたあとで呼ぶ (作るときに URL を読むため) */
 export function createAppRouter(history?: RouterHistory) {
-  return createRouter({
+  const router = createRouter({
     routeTree,
     // 一覧に戻ったときに、見ていた位置に戻す
     scrollRestoration: true,
@@ -75,6 +76,8 @@ export function createAppRouter(history?: RouterHistory) {
     ),
     ...(history ? { history } : {}),
   });
+  moveFocusOnNavigation(router);
+  return router;
 }
 
 export type AppRouter = ReturnType<typeof createAppRouter>;

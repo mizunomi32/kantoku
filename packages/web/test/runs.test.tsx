@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { Run, Task } from "../src/api/records.ts";
 import { App } from "../src/app.tsx";
-import { openTasks } from "../src/pages/run-detail.tsx";
+import { taskViews } from "../src/pages/run-detail.tsx";
 import { createAppRouter } from "../src/router.tsx";
 import { session } from "../src/session.ts";
 import { apiFailure, stubFetch } from "./helpers.ts";
@@ -61,6 +61,8 @@ function fakeDaemon(...initial: Run[]) {
     up: true,
     /** /api/events への応答。省略すると、つながる */
     refuseEvents: undefined as (() => Response) | undefined,
+    /** ログを追いかける接続 */
+    logs: [] as { open: boolean }[],
     /** 記録を取る要求 (/api/runs の下) の数 */
     reads: 0,
     streams: [] as { url: string; send(text: string): void; end(): void; readonly open: boolean }[],
@@ -100,6 +102,15 @@ function fakeDaemon(...initial: Run[]) {
       controller.enqueue(encoder.encode('event: ready\ndata: {"seq":0}\n\n'));
       return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
     }
+    if (pathname.endsWith("/log")) {
+      if (!url.includes("follow=1")) return apiFailure(404, "log_not_found");
+      const live = { open: true };
+      daemon.logs.push(live);
+      init.signal?.addEventListener("abort", () => {
+        live.open = false;
+      });
+      return new Response(new ReadableStream(), { headers: { "Content-Type": "text/event-stream" } });
+    }
     daemon.reads += 1;
     if (pathname === "/api/runs") return Response.json({ runs: daemon.runs.map(summary) });
     const id = decodeURIComponent(pathname.slice("/api/runs/".length));
@@ -120,9 +131,11 @@ const advance = async (ms: number) => {
   await act(() => vi.advanceTimersByTimeAsync(10));
 };
 async function open(path: string) {
-  render(<App router={createAppRouter(createMemoryHistory({ initialEntries: [path] }))} />);
+  const router = createAppRouter(createMemoryHistory({ initialEntries: [path] }));
+  render(<App router={router} />);
   await advance(0);
   await advance(0);
+  return router;
 }
 const text = () => screen.getByRole("main").textContent;
 const toggle = (id: string) => fireEvent.click(screen.getByRole("button", { name: id }));
@@ -133,7 +146,7 @@ beforeEach(() => {
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"],
   });
   vi.stubGlobal("scrollTo", () => {});
-  openTasks.clear();
+  taskViews.clear();
   session.accept("good-token");
 });
 afterEach(() => {
@@ -492,5 +505,67 @@ describe("詳細の更新", () => {
     await advance(20_000);
     expect(screen.getByRole("alert").textContent).toContain("daemon につながりません");
     expect(text()).toContain("実行中");
+  });
+});
+
+describe("詳細とログの行き来", () => {
+  const running = () =>
+    record({ status: "running", endedAt: undefined, tasks: [task("a", { status: "running" }), task("b")] });
+  const link = "エージェントのログ（試行 1）";
+  const openStreams = (daemon: ReturnType<typeof fakeDaemon>) => ({
+    events: daemon.streams.filter((s) => s.open).length,
+    logs: daemon.logs.filter((s) => s.open).length,
+  });
+
+  test("開いている接続は、詳細で 1 本、ログで 2 本まで。戻ると、開いていたタスクと絞り込みとフォーカスが元に戻る", async () => {
+    const daemon = fakeDaemon(running());
+    const router = await open("/runs/r1");
+    fireEvent.click(screen.getByRole("button", { name: "実行中 1" }));
+    toggle("a");
+    expect(openStreams(daemon)).toEqual({ events: 1, logs: 0 });
+    const opener = screen.getByRole("link", { name: link });
+    opener.focus();
+    fireEvent.click(opener);
+    await advance(100);
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("a のログ");
+    expect(document.activeElement).toBe(screen.getByRole("main"));
+    expect(openStreams(daemon)).toEqual({ events: 1, logs: 1 });
+    expect(screen.getByRole("link", { name: "実行 r1" }).getAttribute("href")).toBe("/runs/r1");
+
+    act(() => router.history.back());
+    await advance(100);
+    expect(openStreams(daemon)).toEqual({ events: 1, logs: 0 });
+    expect(document.activeElement).toBe(screen.getByRole("link", { name: link }));
+    expect(screen.queryByRole("button", { name: "b" })).toBeNull();
+  });
+
+  test("ログの画面も、イベントごとには取り直さない", async () => {
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1/tasks/a/log");
+    await advance(5000);
+    const before = daemon.reads;
+    for (let i = 0; i < 100; i++) daemon.send("task.log", { type: "task.log" });
+    await advance(3000);
+    expect(daemon.reads - before).toBeLessThanOrEqual(2);
+  });
+
+  test("ログの画面も、別のプロセスの実行なら、一定の間隔で読み直す", async () => {
+    const daemon = fakeDaemon(running());
+    daemon.refuseEvents = () => apiFailure(409, "run_not_managed");
+    await open("/runs/r1/tasks/a/log");
+    expect(document.querySelector(".back .status")?.textContent).toBe("実行中");
+    daemon.runs = [record({ tasks: [task("a", { status: "timeout" })] })];
+    await advance(5000);
+    expect(document.querySelector(".back .status")?.textContent).toBe("時間切れ");
+  });
+
+  test("ログの画面でも、daemon が止まったことを同じ言葉で伝える", async () => {
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1/tasks/a/log");
+    daemon.send("end");
+    daemon.up = false;
+    await advance(10_000);
+    expect(screen.getByRole("alert").textContent).toContain("daemon が止まりました");
+    expect(screen.getByRole("region", { name: "ログの本文" })).toBeDefined();
   });
 });

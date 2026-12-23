@@ -560,6 +560,10 @@ main:has(.log-page) {
   overflow-wrap: anywhere;
 }
 
+.log-page .back {
+  margin: -0.375rem 0 0.75rem;
+}
+
 .log-page .notice {
   flex: none;
   max-height: 10rem;
