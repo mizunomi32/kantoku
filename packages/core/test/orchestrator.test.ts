@@ -306,10 +306,157 @@ describe("runTasks", () => {
     const t = record.tasks[0];
     expect(t).toMatchObject({ status: "error", diff: { files: 1 } });
     expect(t?.error).toMatch(
-      /^検証コマンドを起動できません: spawn .*ENOENT。変更のコミットか差分の集計に失敗しました: git status .*ENOENT/,
+      /^検証コマンドを起動できません: spawn .*ENOENT。worktree .* を使えないため、変更をコミットしていません \(開けません: ENOENT.*コミット [0-9a-f]{12} までの作業は、タスクのブランチ kantoku\/run-1\/a に残っています$/,
     );
     expect(t?.attempts).toHaveLength(1);
     expect(t?.attempts[0]?.error).toMatch(/^検証コマンドを起動できません: spawn .*ENOENT$/);
+  });
+
+  describe("試行が終わったあとに git が失敗しても、終わった理由と差分を残す", () => {
+    /** ほかの git が使っている印を残す。コミットはできないが、差分は数えられる */
+    const lockIndex = 'touch "$(git rev-parse --git-dir)/index.lock"';
+    /** ベースのコミットの中身を読めなくする。差分を数えられないが、コミットはできる */
+    const hideBaseTree = async () => {
+      const tree = await git(repo, ["rev-parse", "HEAD^{tree}"]);
+      const file = path.join(repo, ".git", "objects", tree.slice(0, 2), tree.slice(2));
+      return `mv ${q(file)} ${q(path.join(shared, "tree"))}`;
+    };
+    const own = "echo a > a.txt; git add a.txt; git commit -qm own";
+    /** エージェントの代わりに作業を済ませる (止められるまでにどこまで進むかによらないように) */
+    const workAsAgent = () => {
+      const script = `${own}; echo b > b.txt; ${lockIndex}`;
+      expect(spawnSync("sh", ["-c", script], { cwd: worktreePath(repo, "run-1", "a") }).status).toBe(0);
+    };
+    const one = { files: 1, insertions: 1, deletions: 0, commits: 1 };
+    const only = async (t: TaskSpec) => (await run(config([t]))).record.tasks[0];
+
+    test("時間切れのあとにコミットできなければ、timeout のまま両方の理由を書き、差分は数え直す", async () => {
+      const { tasks } = await runTasks(config([task("a", "sleep 30", { timeoutMinutes: 0.01 })]), {
+        taskFile: "k.yaml",
+        runId: "run-1",
+        killGraceMs: 200,
+        onEvent: (e) => {
+          if (e.type === "task.attempt") workAsAgent();
+        },
+      });
+      const t = tasks[0];
+      expect(t).toMatchObject({ status: "timeout", diff: one });
+      expect(t?.error).toMatch(
+        /^0\.01 分以内に終わりませんでした。変更のコミットに失敗しました: git add .*index\.lock/s,
+      );
+      expect(t?.attempts[0]?.endedAt).toBeDefined();
+    });
+
+    test("中断のあとにコミットできなければ、interrupted のまま git の失敗を書く", async () => {
+      const ac = new AbortController();
+      const watch = setInterval(() => {
+        if (existsSync(path.join(shared, "ready"))) ac.abort();
+      }, 20);
+      try {
+        const { record } = await run(
+          config([
+            task(
+              "a",
+              `${own}; echo b > b.txt; ${lockIndex}; touch ${q(path.join(shared, "ready"))}; sleep 30`,
+            ),
+          ]),
+          { signal: ac.signal },
+        );
+        expect(record.tasks[0]).toMatchObject({ status: "interrupted", diff: one });
+        expect(record.tasks[0]?.error).toMatch(/^変更のコミットに失敗しました: git add /);
+      } finally {
+        clearInterval(watch);
+      }
+    });
+
+    test("普通に終わったあとにコミットできなければ error。異常終了なら、その理由も残す", async () => {
+      const { record } = await run(
+        config([
+          task("ok", `${own}; echo b > b.txt; ${lockIndex}`, { verify: "true", retries: 1 }),
+          task("bad", `${own}; echo b > b.txt; ${lockIndex}; exit 3`),
+        ]),
+      );
+      const [ok, bad] = record.tasks;
+      expect(ok).toMatchObject({ status: "error", diff: one });
+      expect(ok?.error).toMatch(/^変更のコミットに失敗しました: git add /);
+      // 検証も再試行もしない
+      expect(ok?.attempts).toHaveLength(1);
+      expect(ok?.attempts[0]).not.toHaveProperty("verifyExitCode");
+      expect(bad).toMatchObject({ status: "error", diff: one });
+      expect(bad?.error).toMatch(
+        /^エージェントが終了コード 3 で終了しました。変更のコミットに失敗しました: git add /,
+      );
+    });
+
+    test("入出力のエラーで終わり、コミットだけに失敗したら、差分は数え直す", async () => {
+      class NoPid extends Store {
+        override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+          if ((args[3].pid ?? 0) > 0) {
+            workAsAgent();
+            throw new Error("pid を書けない");
+          }
+          super.updateAttempt(...args);
+        }
+      }
+      const store = new NoPid(path.join(await tempDir("db"), "kantoku.db"));
+      try {
+        const { record } = await run(config([task("a", "sleep 30")]), { store });
+        const t = record.tasks[0];
+        expect(t).toMatchObject({ status: "error", diff: one });
+        expect(t?.error).toMatch(
+          /^プロセスを記録できません: pid を書けない。変更のコミットに失敗しました: git add /,
+        );
+      } finally {
+        store.close();
+      }
+    });
+
+    test("集計だけに失敗したら、コミットは残し、前の試行の差分を使う", async () => {
+      const hide = await hideBaseTree();
+      const t = await only(
+        task("a", `if [ -f a.txt ]; then echo b > b.txt; ${hide}; else echo a > a.txt; fi`, {
+          verify: "test -f b.txt",
+          retries: 2,
+        }),
+      );
+      expect(t).toMatchObject({ status: "error", diff: one });
+      expect(t?.error).toMatch(/^差分の集計に失敗しました: git diff /);
+      expect(t?.attempts).toHaveLength(2);
+      expect(await showFile("kantoku/run-1/a", "b.txt")).toBe("b");
+    });
+
+    test("検証のあとに git が失敗しても、不合格の理由と差分を残し、再試行しない", async () => {
+      const t = await only(
+        task("a", "echo a > a.txt", { verify: `echo b > b.txt; ${lockIndex}; exit 4`, retries: 1 }),
+      );
+      expect(t).toMatchObject({ status: "failed", diff: one });
+      expect(t?.error).toMatch(
+        /^検証コマンドが終了コード 4 で失敗しました。変更のコミットに失敗しました: git add /,
+      );
+      expect(t?.attempts).toHaveLength(1);
+    });
+
+    test("検証に合格しても、そのあとの変更をコミットできなければ error にする", async () => {
+      const t = await only(task("a", "echo a > a.txt", { verify: `echo b > b.txt; ${lockIndex}` }));
+      expect(t).toMatchObject({ status: "error", diff: one });
+      expect(t?.error).toMatch(/^変更のコミットに失敗しました: git add /);
+    });
+  });
+
+  test("検証コマンドが自分でしたコミットも、差分に数える", async () => {
+    const commit = "echo b > b.txt; git add b.txt; git commit -qm by-verify";
+    const { record } = await run(
+      config([
+        task("a", "echo a > a.txt", { verify: commit }),
+        task("only-verify", "true", { verify: commit }),
+        task("bad", "echo a > a.txt", { verify: `${commit}; exit 1` }),
+      ]),
+    );
+    expect(record.tasks.map((t) => [t.status, t.diff?.files, t.diff?.commits])).toEqual([
+      ["passed", 2, 2],
+      ["passed", 1, 1],
+      ["failed", 2, 2],
+    ]);
   });
 
   describe("再試行のエージェントが失敗したときの差分", () => {
@@ -354,7 +501,7 @@ describe("runTasks", () => {
       try {
         const t = await retry(breakGit, false, store);
         expect(t?.error).toMatch(
-          /^プロセスを記録できません: pid を書けない。変更のコミットか差分の集計に失敗しました: git /,
+          /^プロセスを記録できません: pid を書けない。worktree .* を使えないため、変更をコミットしていません \(\.git の中身が壊れています\)。コミット /,
         );
         expect(t?.diff).toEqual({ files: 1, insertions: 1, deletions: 0, commits: 1 });
       } finally {
@@ -365,7 +512,7 @@ describe("runTasks", () => {
     test("起動できず、git も失敗したら、両方の理由を書き、前の試行で数えた差分を残す", async () => {
       const t = await retry(breakGit, true);
       expect(t?.error).toMatch(
-        /^エージェントを起動できません: spawn .*ENOENT。変更のコミットか差分の集計に失敗しました: git /,
+        /^エージェントを起動できません: spawn .*ENOENT。worktree .* を使えないため、変更をコミットしていません \(\.git の中身が壊れています\)。コミット /,
       );
       expect(t?.diff).toEqual({ files: 1, insertions: 1, deletions: 0, commits: 1 });
     });
@@ -467,11 +614,12 @@ describe("runTasks", () => {
   test("エージェントを止められず、変更のコミットにも失敗したら、止められなかった理由に続けて書く", async () => {
     // worktree の .git を壊し、git を失敗させる
     const { t, error } = await runUnstoppable("echo a > a.txt; echo broken > .git; sleep 30");
-    expect(t?.error?.startsWith(`${error}。変更のコミットか差分の集計に失敗しました: git status `)).toBe(
-      true,
-    );
-    // 差分は 1 度も数えられていない
+    expect(
+      t?.error?.startsWith(`${error}。worktree ${worktreePath(repo, "run-1", "a")} を使えないため、`),
+    ).toBe(true);
+    // コミットできなかった変更があるので、変更がなかったとは記録しない
     expect(t?.diff).toBeUndefined();
+    expect(t?.commit).toBeUndefined();
     expect(t?.attempts[0]?.error).toBe(error);
     expect(t?.attempts[0]?.endedAt).toBeDefined();
   });

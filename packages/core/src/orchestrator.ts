@@ -2,16 +2,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type AgentAdapter, adapters as defaultAdapters } from "./agents.ts";
+import { type SavedWork, TaskBranch } from "./branch.ts";
 import type { AgentKind, RunConfig, TaskSpec } from "./config.ts";
-import {
-  addWorktree,
-  commitAll,
-  type DiffStat,
-  diffStat,
-  ensureExcluded,
-  repoRoot,
-  resolveCommit,
-} from "./git.ts";
+import { addWorktree, type DiffStat, ensureExcluded, repoRoot, resolveCommit } from "./git.ts";
 import { type ExecutorMark, ownExecutorMark } from "./identity.ts";
 import {
   appendLog,
@@ -354,36 +347,17 @@ async function skippedVerify(
 }
 
 /**
- * 試行をエラーにする理由 (error) がもう決まっているときに、それまでの変更をコミットして結果を作る。
- * ここで git が失敗しても、先に起きたこと (止められないプロセスの pid など) を隠さないよう、理由に続けて書く。
- * previous は、これより前 (前の試行を含む) に数えた差分。エージェントが自分でコミットしていることもあるので、
- * 新しくコミットしなくても必ず数え直し、数え直せなかったときだけ previous を使う
+ * 試行の終わり方 (status と、その理由の error) に、保存の結果を合わせる。
+ * git が失敗しても、終わり方は変えない。理由があれば git の失敗をその後ろに書き、なければ git の失敗だけを書く
  */
-async function saveAfterFailure(
-  error: string,
-  worktree: string,
-  baseCommit: string,
-  message: string,
-  previous?: DiffStat,
-): Promise<TaskResult> {
-  let diff = previous;
-  let reason = error;
-  try {
-    await commitAll(worktree, message);
-    diff = await diffStat(worktree, baseCommit);
-  } catch (e) {
-    reason = `${error}。変更のコミットか差分の集計に失敗しました: ${messageOf(e)}`;
-  }
-  return { status: "error", ...(diff ? { diff } : {}), error: reason };
-}
-
-/** worktree の HEAD。worktree がなければ undefined */
-async function headCommit(worktree: string): Promise<string | undefined> {
-  try {
-    return await resolveCommit(worktree, "HEAD");
-  } catch {
-    return undefined;
-  }
+function withSaved(status: TaskStatus, error: string | undefined, saved: SavedWork): TaskResult {
+  const reason = joinReasons(error, saved.problem);
+  return {
+    status,
+    commit: saved.commit,
+    ...(saved.diff ? { diff: saved.diff } : {}),
+    ...(reason ? { error: reason } : {}),
+  };
 }
 
 /**
@@ -648,14 +622,16 @@ interface RunnerContext {
 
 interface TaskResult {
   status: TaskStatus;
+  /** 作業のあるコミット。passed なら、タスクのブランチに入っていることを確かめたもの。あるのに undefined なら、分からない */
+  commit?: string | undefined;
   diff?: DiffStat;
   error?: string;
 }
 
 class TaskRunner {
   private readonly c: RunnerContext;
-  /** worktree を作れたタスク */
-  private readonly created = new Set<string>();
+  /** worktree を作れたタスクの、作業を置くブランチ */
+  private readonly branches = new Map<string, TaskBranch>();
   /** どれかのタスクが失敗を投げた。共有の枠を待っていたタスクも、試行を始めない */
   private failed = false;
   /** 失敗したら、共有の枠の待ち行列からこの実行のタスクを外す (ほかの実行の枠が空くのを待たずに返すため) */
@@ -709,16 +685,23 @@ class TaskRunner {
       if (typeof e === "object" && e !== null && storeFailures.has(e)) throw e;
       result = { status: "error", error: (e as Error).message };
     }
-    const commit = this.created.has(task.id)
-      ? await headCommit(worktreePath(this.c.repo, runId, task.id))
-      : undefined;
+    const { commit: work, ...outcome } = result;
+    // 分からないと決めたものを、HEAD で補わない (このタスクの作業ではないコミットを指すことがある)
+    const commit = "commit" in result ? work : await this.branches.get(task.id)?.head();
+    // 成功なら、ブランチに入っていることを確かめてある。ベースのコミットなら、失う作業はない
+    const done = result.status === "passed" || result.status === "no-changes";
+    const offBranch =
+      commit !== undefined &&
+      !done &&
+      commit !== this.c.baseCommit &&
+      !(await this.branches.get(task.id)?.holds(commit));
     store.updateTask(runId, task.id, {
       status: result.status,
-      ...(commit ? { commit } : {}),
+      ...(commit ? { commit, offBranch } : {}),
       ...(result.diff ? { diff: result.diff } : {}),
       ...(result.error ? { error: result.error } : {}),
     });
-    emit({ type: "task.finished", taskId: task.id, ...result });
+    emit({ type: "task.finished", taskId: task.id, ...outcome });
   }
 
   private async attempts(task: TaskSpec): Promise<TaskResult> {
@@ -768,7 +751,8 @@ class TaskRunner {
       storeFailures.add(err);
       throw err;
     }
-    this.created.add(task.id);
+    const work = await TaskBranch.open(repo, worktree, branch, baseCommit);
+    this.branches.set(task.id, work);
 
     // 時間上限は 1 回の試行 (エージェントと検証の合計) にかける
     let deadline = 0;
@@ -858,31 +842,25 @@ class TaskRunner {
         agentRes.spawnError ? `エージェントを起動できません: ${agentRes.spawnError}` : undefined,
         agentIoError,
       );
-      if (agentFailure) {
-        // 再試行なら、git が失敗しても、前の試行で数えた差分を残す
-        const result = await saveAfterFailure(agentFailure, worktree, baseCommit, agentCommit, last.diff);
+      const saved = await work.save(agentCommit, last.diff ? { previous: last.diff } : {});
+      /** 検証をせずに、この試行でタスクを終える */
+      const finish = (status: TaskStatus, error?: string): TaskResult => {
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        return result;
-      }
-      await commitAll(worktree, agentCommit);
-      let diff = await diffStat(worktree, baseCommit);
+        return withSaved(status, error, saved);
+      };
+      if (agentFailure) return finish("error", agentFailure);
       // git の操作を待っている間に中断されることもある
-      if (agentRes.aborted || opts.signal?.aborted) {
-        store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        return { status: "interrupted", diff };
-      }
-      if (agentRes.timedOut) {
-        store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        return { status: "timeout", diff, error: timeLimitReason };
-      }
+      if (agentRes.aborted || opts.signal?.aborted) return finish("interrupted");
+      if (agentRes.timedOut) return finish("timeout", timeLimitReason);
 
       const agentFailed = agentRes.exitCode !== 0 || outcome.error !== undefined;
       const agentError = outcome.error ?? `エージェントが終了コード ${agentRes.exitCode} で終了しました`;
+      // 作業を残せたか分からないまま、検証や再試行に進まない
+      if (saved.problem || !saved.diff) return finish("error", agentFailed ? agentError : undefined);
 
       if (!task.verify) {
-        store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        if (diff.files > 0) return { status: "passed", diff };
-        return agentFailed ? { status: "error", diff, error: agentError } : { status: "no-changes", diff };
+        if (saved.diff.files > 0) return finish("passed");
+        return agentFailed ? finish("error", agentError) : finish("no-changes");
       }
 
       store.updateTask(runId, task.id, { status: "verifying" });
@@ -929,14 +907,20 @@ class TaskRunner {
       // 検証がファイルを書き換えることもある (フォーマッターなど)。
       // 合格した内容とブランチを一致させ、中断や時間切れのときも変更を残すため、ここでもコミットする
       const verifyCommit = `kantoku: ${task.id} (attempt ${attempt}, verify)`;
-      if (verifyIoError) return saveAfterFailure(verifyIoError, worktree, baseCommit, verifyCommit, diff);
-      if (await commitAll(worktree, verifyCommit)) diff = await diffStat(worktree, baseCommit);
+      const verified = await work.save(verifyCommit, {
+        previous: saved.diff,
+        // 検証がブランチを巻き戻すなどすると、合格しても、エージェントの作業がブランチに残っていない
+        ...(saved.commit ? { must: saved.commit } : {}),
+      });
+      if (verifyIoError) return withSaved("error", verifyIoError, verified);
 
       // 検証のあとのコミットや差分の計算を待つ間に中断されることもあるので、いまの状態も読み直す
-      if (verifyAborted || opts.signal?.aborted) return { status: "interrupted", diff };
+      if (verifyAborted || opts.signal?.aborted) return withSaved("interrupted", undefined, verified);
       // 先頭が成功で終わっても、残っていた子を止めたなら、子に任せた検証は最後まで行われていない
       if (!verifyRes.timedOut && verifyRes.exitCode === 0 && !strayFailed) {
-        return diff.files > 0 ? { status: "passed", diff } : { status: "no-changes", diff };
+        // 検証には合格しても、合格した内容がブランチにあると言えない
+        if (verified.problem || !verified.diff) return withSaved("error", undefined, verified);
+        return withSaved(verified.diff.files > 0 ? "passed" : "no-changes", undefined, verified);
       }
 
       const reason = verifyRes.timedOut
@@ -944,7 +928,9 @@ class TaskRunner {
         : verifyRes.exitCode === 0
           ? STRAY_VERIFY
           : `検証コマンドが終了コード ${verifyRes.exitCode} で失敗しました`;
-      last = { status: "failed", diff, error: reason };
+      last = withSaved("failed", reason, verified);
+      // 作業を残せたか分からないまま、再試行しない
+      if (verified.problem) return last;
       feedback = {
         command: task.verify,
         output: verifyRes.tail.slice(-4000),

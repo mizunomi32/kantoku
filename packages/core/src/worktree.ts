@@ -100,7 +100,7 @@ export type WorktreeState =
   | { kind: "foreign"; reason: string };
 
 const codeOf = (e: unknown) => (e as NodeJS.ErrnoException | null)?.code;
-const isMissing = (e: unknown) => codeOf(e) === "ENOENT" || codeOf(e) === "ENOTDIR";
+export const isMissing = (e: unknown) => codeOf(e) === "ENOENT" || codeOf(e) === "ENOTDIR";
 /** UTF-8 として読めなかった文字がある。このままのパスでファイルを探すと、あるものもないように見える */
 const undecodable = (p: string) => p.includes("\uFFFD");
 
@@ -159,7 +159,7 @@ async function registration(where: string, admin?: string, locked?: string): Pro
 }
 
 /** worktree の登録 (.git/worktrees/<名前>) を置くディレクトリの、実体のパス */
-async function adminRoot(repo: string): Promise<string> {
+export async function adminRoot(repo: string): Promise<string> {
   const common = await realpath(path.resolve(repo, await git(repo, ["rev-parse", "--git-common-dir"])));
   return path.join(common, "worktrees");
 }
@@ -220,8 +220,8 @@ export async function refreshRegistrations(before: Registrations): Promise<Regis
   return { ...before, linked: await readAdmins(before.root) };
 }
 
-/** worktree の .git が、このリポジトリの dir の登録を指しているか */
-async function checkLink(
+/** worktree (親までを実体のパスにした場所) の .git が、このリポジトリの dir の登録を指しているか */
+export async function checkLink(
   root: string,
   dir: string,
 ): Promise<{ kind: "ok"; admin: string } | { kind: "broken" | "foreign"; reason: string }> {
@@ -499,6 +499,17 @@ const IN_PROGRESS: readonly (readonly [string, string])[] = [
   ["BISECT_LOG", "bisect"],
 ];
 
+/** names の印のうち、登録 (admin) に残っている途中の操作の名前。なければ undefined */
+export async function operationInProgress(
+  admin: string,
+  names: readonly string[] = IN_PROGRESS.map(([name]) => name),
+): Promise<string | undefined> {
+  for (const [name, what] of IN_PROGRESS) {
+    if (names.includes(name) && (await pathPresent(path.join(admin, name)))) return what;
+  }
+  return undefined;
+}
+
 /**
  * worktree の登録を消すと失う作業。なければ undefined。確かめられなければ例外を投げる。
  * 安く確かめられるものだけなので、消す直前に毎回呼べる (コミットしていない変更は、git worktree remove が確かめる)
@@ -508,9 +519,8 @@ export async function lostWithRegistration(
   state: Extract<WorktreeState, { kind: "normal" | "missing" }>,
 ): Promise<LostWork | undefined> {
   const { admin } = state;
-  for (const [name, what] of IN_PROGRESS) {
-    if (await pathPresent(path.join(admin, name))) return { kind: "in-progress", what };
-  }
+  const what = await operationInProgress(admin);
+  if (what) return { kind: "in-progress", what };
   try {
     if ((await readdir(path.join(admin, "modules"))).length) return { kind: "submodule" };
   } catch (e) {
@@ -526,6 +536,27 @@ export async function lostWithRegistration(
   const refs = ["--branches", "--tags", "--remotes"];
   const commit = await git(repo, [gitDir, "rev-list", "-n", "1", "HEAD", "--not", ...refs]);
   return commit ? { kind: "stranded", commit } : undefined;
+}
+
+/**
+ * 実行の記録にあるコミットが、どのブランチにもタグにもなければ true。もう消えているコミットは、失うものがないので false。
+ * exclude のブランチは、数えない (このあと一緒に消すもの)
+ */
+export async function unreachableCommit(
+  repo: string,
+  commit: string,
+  exclude: readonly string[] = [],
+): Promise<boolean> {
+  if (!/^[0-9a-f]{40,64}$/.test(commit)) return false;
+  const env = { GIT_GRAFT_FILE: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1" };
+  try {
+    await git(repo, ["cat-file", "-e", commit], env);
+  } catch (e) {
+    if (e instanceof GitError && e.exitCode === 1) return false;
+    throw e;
+  }
+  const refs = [...exclude.map((branch) => `--exclude=${branch}`), "--branches", "--tags", "--remotes"];
+  return (await git(repo, ["rev-list", "-n", "1", commit, "--not", ...refs], env)) !== "";
 }
 
 /**

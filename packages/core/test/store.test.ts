@@ -572,6 +572,40 @@ describe("Store", () => {
     }
   });
 
+  describe("getRun の COMMIT が失敗するとき", () => {
+    const failCommit = (store: Store) => {
+      const exec = store.db.exec.bind(store.db);
+      return vi.spyOn(store.db, "exec").mockImplementation((sql) => {
+        if (sql === "COMMIT") throw new Error("COMMIT の失敗");
+        exec(sql);
+      });
+    };
+
+    test("読み取りも失敗していれば、読み取りのエラーを投げる", () => {
+      class BrokenRead extends Store {
+        protected override afterRunRowRead(): void {
+          throw new Error("読み取りの失敗");
+        }
+      }
+      const store = new BrokenRead(":memory:");
+      stores.push(store);
+      seed(store, "run");
+      failCommit(store);
+      expect(() => store.getRun("run")).toThrow("読み取りの失敗");
+      expect(store.db.isTransaction).toBe(false);
+    });
+
+    test("COMMIT のエラーを投げ、トランザクションを残さない (次の操作ができる)", () => {
+      const store = open();
+      seed(store, "run");
+      const spy = failCommit(store);
+      expect(() => store.getRun("run")).toThrow("COMMIT の失敗");
+      expect(store.db.isTransaction).toBe(false);
+      spy.mockRestore();
+      expect(store.getRun("run")?.id).toBe("run");
+    });
+  });
+
   test("新しい DB で別のプロセスが書き込みのロックを持っていても、外れるまで待って開く", async () => {
     const dir = await tempDir("store");
     const file = path.join(dir, "kantoku.db");
@@ -718,6 +752,28 @@ describe("Store", () => {
     expect(attempt()).toEqual({ attempt: 1, startedAt: "x", pid: 111, agentExitCode: null });
     store.updateAttempt("old", "a", 1, { unstopped: "止められません" });
     expect(attempt()?.unstopped).toBe("止められません");
+  });
+
+  test("版 9 の DB を開くと off_branch を足し、前からあるタスクは「分からない」に読む", async () => {
+    const file = path.join(await tempDir("store"), "kantoku.db");
+    const raw = new DatabaseSync(file);
+    for (const sql of MIGRATIONS.slice(0, 9)) raw.exec(sql);
+    raw.exec("PRAGMA user_version = 9");
+    raw.exec(`
+      INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at)
+      VALUES ('old', '/repo', 'main', 'abc', 'k.yaml', 1, 'completed', '2026-12-20T09:00:00.000Z');
+      INSERT INTO tasks (run_id, id, position, agent, status, branch, worktree, commit_sha)
+      VALUES ('old', 'a', 0, 'command', 'error', 'b', '/w', 'c1');
+    `);
+    raw.close();
+    const store = open(file);
+    const task = () => store.getRun("old")?.tasks[0];
+    expect(task()).toMatchObject({ commit: "c1" });
+    expect(task()).not.toHaveProperty("offBranch");
+    store.updateTask("old", "a", { commit: "c2", offBranch: true });
+    expect(task()).toMatchObject({ commit: "c2", offBranch: true });
+    store.updateTask("old", "a", { commit: "c3", offBranch: false });
+    expect(task()).not.toHaveProperty("offBranch");
   });
 
   test("古い DB を複数のプロセスが同時に開いても、移行は 1 度だけ行う", async () => {
