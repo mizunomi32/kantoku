@@ -7,15 +7,19 @@ import {
   GitError,
   git,
   hasUncommittedChanges,
-  loadConfig,
+  MAX_CONCURRENCY,
+  parseConfig,
   processesUsingDirs,
+  type RunRecord,
+  type RunSummary,
+  readTaskFile,
   removeWorktree,
   repoRoot,
   runTasks,
   Store,
   VERSION,
 } from "@kantoku/core";
-import { formatEvent, formatRun, formatRunList, formatTable } from "./format.ts";
+import { formatEvent, formatRun, formatRunList, formatTable, runExitCode } from "./format.ts";
 import type { Io } from "./io.ts";
 import { sanitize } from "./sanitize.ts";
 
@@ -25,7 +29,9 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
 
 使い方:
   kantoku init [file]              タスクファイルの雛形を作る（既定: kantoku.yaml）
-  kantoku run <file>               タスクファイルのタスクを実行する
+  kantoku run <file>               タスクファイルのタスクを実行する。daemon が動いていれば daemon に任せ、進み具合を表示する
+                                   （任せた実行は、Ctrl-C で表示をやめても、端末を閉じても続く）
+  kantoku cancel [runId]           daemon に任せた実行を止める（既定: 実行中の最新のもの）
   kantoku status [runId]           実行の結果を表示する（runId を省略すると最新）
   kantoku status --watch [runId]   実行が終わるまで、状態を表示し続ける（Ctrl-C で終了）
   kantoku logs <taskId>            タスクの試行のログを表示する（既定: 最新の実行の、最新の試行）
@@ -36,9 +42,11 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   kantoku daemon status            daemon が動いているか、接続先、実行中の実行を表示する
 
 オプション:
-  -j, --concurrency <n>   run: 同時に動かすエージェントの数（タスクファイルの値を上書き）
+  -j, --concurrency <n>   run: 同時に動かすエージェントの数（1〜${MAX_CONCURRENCY}。タスクファイルの値を上書き）
   --dry-run               run: 実行せずに計画だけ表示する
-  --repo <dir>            status / logs / list / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
+  -d, --detach            run: daemon に任せたら、実行 ID を表示してすぐ終わる（daemon が動いていなければエラー）
+  --local                 run: daemon が動いていても、この CLI の中で実行する
+  --repo <dir>            status / logs / list / cancel / clean / daemon: 対象のリポジトリ（既定: カレントディレクトリ）
   --json                  status / daemon status: JSON で出力する
   -w, --watch             status: 表示し続ける。端末では画面を描き直し、パイプでは変わった行だけを追記する
   --run <runId>           logs: 対象の実行（既定: 最新）
@@ -62,7 +70,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   0  成功（run はすべてのタスクが成功）
   1  エラー（設定の誤り、git の失敗など）。daemon status は daemon が動いていないとき
   2  run で成功しなかったタスクがある
-  130  Ctrl-C で中断した
+  130  Ctrl-C で中断した。daemon に任せた run では、表示をやめただけで、実行の結果は表さない
 `;
 
 export const TEMPLATE = `# kantoku のタスクファイル
@@ -114,6 +122,16 @@ function positiveInt(value: string | undefined, name: string): number | undefine
   return n;
 }
 
+/** タスクファイルの concurrency と同じ範囲だけを受け付ける (daemon に任せても、CLI の中で実行しても同じ) */
+function concurrencyNumber(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_CONCURRENCY) {
+    throw new UsageError(`--concurrency (-j) は 1〜${MAX_CONCURRENCY} の整数で指定してください`);
+  }
+  return n;
+}
+
 function portNumber(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   const n = Number(value);
@@ -160,6 +178,8 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       version: { type: "boolean", short: "v" },
       concurrency: { type: "string", short: "j" },
       "dry-run": { type: "boolean" },
+      detach: { type: "boolean", short: "d" },
+      local: { type: "boolean" },
       repo: { type: "string" },
       json: { type: "boolean" },
       limit: { type: "string", short: "n" },
@@ -209,9 +229,12 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
 
     case "run": {
       if (!arg) throw new UsageError("タスクファイルを指定してください: kantoku run <file>");
-      const concurrency = positiveInt(values.concurrency, "--concurrency");
+      const concurrency = concurrencyNumber(values.concurrency);
+      if (values.detach && values.local) throw new UsageError("--detach と --local は一緒に使えません");
       const file = resolve(arg);
-      const config = await loadConfig(file);
+      // daemon に送る中身と、ここで検証する中身が食い違わないよう、1 度だけ読む
+      const text = await readTaskFile(file);
+      const config = parseConfig(text, path.dirname(file));
       if (concurrency) config.concurrency = concurrency;
 
       if (values["dry-run"]) {
@@ -222,6 +245,27 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         out(`リポジトリ: ${config.repo}\nベース: ${config.base}\n並列数: ${config.concurrency}\n\n`);
         out(`${formatTable(rows)}\n`);
         return 0;
+      }
+
+      if (!values.local) {
+        const { runThroughDaemon } = await import("./run.ts");
+        // 任せるのは、タスクファイルの repo を担当する daemon。カレントディレクトリのものではない
+        const code = await runThroughDaemon({
+          repo: await repoRoot(config.repo),
+          taskFile: file,
+          text,
+          ...(concurrency !== undefined ? { concurrency } : {}),
+          detach: values.detach === true,
+          io,
+        });
+        if (code !== undefined) return code;
+        if (values.detach) {
+          err(
+            "エラー: daemon が動いていないので、--detach では実行できません。\n" +
+              "  kantoku daemon start で起動するか、--detach を外してこの CLI の中で実行してください\n",
+          );
+          return 1;
+        }
       }
 
       // Ctrl-C のときだけ、止めていることを伝える (止まるまで少しかかるため)
@@ -240,11 +284,34 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         },
       }).finally(() => io.signal?.removeEventListener("abort", onAbort));
       out(`\n${formatRun(record)}\n`);
-      return record.tasks.every((t) => t.status === "passed") ? 0 : 2;
+      return runExitCode(record);
+    }
+
+    case "cancel": {
+      if (arg === "") throw new UsageError("実行 ID を指定してください");
+      const repo = await targetRepo();
+      const store = await openStore(repo);
+      try {
+        const { cancelRun } = await import("./cancel.ts");
+        return await cancelRun({ repo, store, ...(arg !== undefined ? { runId: arg } : {}), io });
+      } finally {
+        store?.close();
+      }
     }
 
     case "status": {
       const repo = await targetRepo();
+      // --json は機械向けなので、そのまま出す
+      const show = (record: RunRecord) => {
+        if (values.json) io.stdout(`${JSON.stringify(record, null, 2)}\n`);
+        else out(`${formatRun(record)}\n`);
+        return 0;
+      };
+      if (!values.watch) {
+        const { fetchRun } = await import("./records.ts");
+        const record = await fetchRun(repo, arg, io);
+        if (record) return show(record);
+      }
       const store = await openStore(repo);
       try {
         const runId = arg ?? store?.latestRunId();
@@ -258,10 +325,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           const { watchStatus } = await import("./watch.ts");
           return await watchStatus({ repo, store, runId: record.id, io });
         }
-        // --json は機械向けなので、そのまま出す
-        if (values.json) io.stdout(`${JSON.stringify(record, null, 2)}\n`);
-        else out(`${formatRun(record)}\n`);
-        return 0;
+        return show(record);
       } finally {
         store?.close();
       }
@@ -297,11 +361,17 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
 
     case "list": {
       const limit = positiveInt(values.limit, "--limit") ?? 20;
-      const store = await openStore(await targetRepo());
-      try {
-        const runs = store?.listRuns(limit) ?? [];
+      const repo = await targetRepo();
+      const show = (runs: RunSummary[]) => {
         out(runs.length ? `${formatRunList(runs)}\n` : "実行の履歴がありません\n");
         return 0;
+      };
+      const { fetchRuns } = await import("./records.ts");
+      const fetched = await fetchRuns(repo, limit, io);
+      if (fetched) return show(fetched);
+      const store = await openStore(repo);
+      try {
+        return show(store?.listRuns(limit) ?? []);
       } finally {
         store?.close();
       }

@@ -69,7 +69,7 @@ describe("ヘルプと引数", () => {
     [["run"], /タスクファイルを指定してください/],
     [["clean"], /実行 ID を指定してください/],
     [["run", "a.yaml", "extra"], /余分な引数があります: extra/],
-    [["run", "a.yaml", "-j", "0"], /--concurrency は 1 以上の整数/],
+    [["run", "a.yaml", "-j", "0"], /--concurrency \(-j\) は 1〜32 の整数/],
     [["status", "--no-such-option"], /no-such-option/],
   ])("%j は使い方の誤りとして終了コード 1", async (argv, message) => {
     const res = await cli(repo, ...argv);

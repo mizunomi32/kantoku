@@ -3,7 +3,15 @@ import { once } from "node:events";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { MAX_LOG_REASON_CHARS, MIGRATIONS, normalizeLogReason, PID_SPAWNING, Store } from "../src/store.ts";
+import {
+  MAX_LOG_REASON_CHARS,
+  MIGRATIONS,
+  normalizeLogReason,
+  PID_SPAWNING,
+  Store,
+  type Submission,
+  SubmissionExistsError,
+} from "../src/store.ts";
 import { tempDir } from "./helpers.ts";
 
 const stores: Store[] = [];
@@ -17,22 +25,43 @@ function open(file = ":memory:"): Store {
   return s;
 }
 
-function seed(store: Store, id = "run-1", startedAt = "2026-12-20T10:00:00.000Z", pid?: number) {
-  store.createRun({
-    ...(pid !== undefined ? { pid } : {}),
-    id,
-    repo: "/repo",
-    baseRef: "main",
-    baseCommit: "abc123",
-    taskFile: "/repo/kantoku.yaml",
-    concurrency: 2,
-    status: "running",
-    startedAt,
-    tasks: [
-      { id: "b-task", agent: "codex", status: "pending", branch: `kantoku/${id}/b-task`, worktree: "/wt/b" },
-      { id: "a-task", agent: "claude", status: "pending", branch: `kantoku/${id}/a-task`, worktree: "/wt/a" },
-    ],
-  });
+function seed(
+  store: Store,
+  id = "run-1",
+  startedAt = "2026-12-20T10:00:00.000Z",
+  pid?: number,
+  submission?: Submission,
+) {
+  store.createRun(
+    {
+      ...(pid !== undefined ? { pid } : {}),
+      id,
+      repo: "/repo",
+      baseRef: "main",
+      baseCommit: "abc123",
+      taskFile: "/repo/kantoku.yaml",
+      concurrency: 2,
+      status: "running",
+      startedAt,
+      tasks: [
+        {
+          id: "b-task",
+          agent: "codex",
+          status: "pending",
+          branch: `kantoku/${id}/b-task`,
+          worktree: "/wt/b",
+        },
+        {
+          id: "a-task",
+          agent: "claude",
+          status: "pending",
+          branch: `kantoku/${id}/a-task`,
+          worktree: "/wt/a",
+        },
+      ],
+    },
+    submission,
+  );
 }
 
 describe("Store", () => {
@@ -479,6 +508,50 @@ describe("Store", () => {
     expect(store.getRun("run-1")).toMatchObject({ concurrency: 9 });
     const [code] = await once(child, "exit");
     expect(code).toBe(0);
+  });
+
+  test("投入の印を実行と一緒に記録し、同じ key の 2 つ目は何も書かずに断る。別の接続からでも同じ", async () => {
+    const file = path.join(await tempDir("store"), "kantoku.db");
+    const store = open(file);
+    const at = "2026-12-20T10:00:00.000Z";
+    seed(store, "run-1", at, undefined, { key: "key-a", digest: "d1" });
+    expect(store.findSubmission("key-a")).toEqual({ runId: "run-1", digest: "d1" });
+    expect(store.findSubmission("key-b")).toBeUndefined();
+    // 記録としては見せない
+    expect(JSON.stringify(store.getRun("run-1"))).not.toContain("key-a");
+
+    const other = open(file);
+    let error: unknown;
+    try {
+      seed(other, "run-2", at, undefined, { key: "key-a", digest: "d2" });
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(SubmissionExistsError);
+    expect(error).toMatchObject({ runId: "run-1", digest: "d1" });
+    expect(store.listRuns().map((r) => r.id)).toEqual(["run-1"]);
+
+    // 印のない実行は、いくつでも登録できる
+    seed(other, "run-3");
+    seed(other, "run-4");
+    expect(store.listRuns()).toHaveLength(3);
+  });
+
+  test("版 5 の DB を開くと投入の印の列を足し、前からある実行はそのまま読める", async () => {
+    const file = path.join(await tempDir("store"), "kantoku.db");
+    const raw = new DatabaseSync(file);
+    for (const sql of MIGRATIONS.slice(0, 5)) raw.exec(sql);
+    raw.exec("PRAGMA user_version = 5");
+    raw.exec(`
+      INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at)
+      VALUES ('old-1', '/repo', 'main', 'abc', 'k.yaml', 1, 'completed', '2026-12-20T09:00:00.000Z'),
+             ('old-2', '/repo', 'main', 'abc', 'k.yaml', 1, 'completed', '2026-12-20T09:10:00.000Z');
+    `);
+    raw.close();
+    const store = open(file);
+    expect(store.listRuns().map((r) => r.id)).toEqual(["old-2", "old-1"]);
+    seed(store, "run-1", "2026-12-20T10:00:00.000Z", undefined, { key: "key-a", digest: "d1" });
+    expect(store.findSubmission("key-a")?.runId).toBe("run-1");
   });
 
   test("getRun は、読み取りの途中でトランザクションが終わっていても、元のエラーを投げる", async () => {

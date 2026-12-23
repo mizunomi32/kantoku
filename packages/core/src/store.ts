@@ -121,6 +121,25 @@ export interface RunSummary {
   passedCount: number;
 }
 
+/** 投入ごとの印 (POST /api/runs の Idempotency-Key)。実行と一緒に記録し、送り直しを見分けるのに使う */
+export interface Submission {
+  key: string;
+  /** 投入の内容のハッシュ。同じ key で違う内容が送られたことを見分ける */
+  digest: string;
+}
+
+/** 同じ key の投入が、もう登録されている。digest は、登録されているほうの内容のハッシュ */
+export class SubmissionExistsError extends Error {
+  override name = "SubmissionExistsError";
+  readonly runId: string;
+  readonly digest: string;
+  constructor(runId: string, digest: string) {
+    super(`同じ投入が、実行 ${runId} として登録されています`);
+    this.runId = runId;
+    this.digest = digest;
+  }
+}
+
 /** スキーマのバージョンごとの変更。追加するときは末尾に足す */
 export const MIGRATIONS: readonly string[] = [
   `
@@ -188,6 +207,12 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE attempts ADD COLUMN agent_log_reason TEXT;
   ALTER TABLE attempts ADD COLUMN verify_log_state TEXT;
   ALTER TABLE attempts ADD COLUMN verify_log_reason TEXT;
+  `,
+  // 投入ごとの印。印のない実行 (NULL) は、いくつあってもよい (UNIQUE の索引は NULL どうしを同じとみなさない)
+  `
+  ALTER TABLE runs ADD COLUMN submission_key TEXT;
+  ALTER TABLE runs ADD COLUMN submission_digest TEXT;
+  CREATE UNIQUE INDEX runs_submission_key ON runs(submission_key);
   `,
 ];
 
@@ -359,13 +384,23 @@ export class Store {
     }
   }
 
-  /** 実行とそのタスクをまとめて登録する */
-  createRun(run: Omit<RunRecord, "endedAt" | "tasks"> & { tasks: Omit<TaskRecord, "attempts">[] }): void {
+  /**
+   * 実行とそのタスクをまとめて登録する。submission を渡すと、同じ key の実行がないことの確認と登録を
+   * 1 つのトランザクションで行い、もうあれば何も書かずに SubmissionExistsError を投げる
+   */
+  createRun(
+    run: Omit<RunRecord, "endedAt" | "tasks"> & { tasks: Omit<TaskRecord, "attempts">[] },
+    submission?: Submission,
+  ): void {
     this.transaction(() => {
+      const existing = submission && this.findSubmission(submission.key);
+      if (existing) throw new SubmissionExistsError(existing.runId, existing.digest);
       this.db
         .prepare(
-          `INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at, pid)
-           VALUES (:id, :repo, :baseRef, :baseCommit, :taskFile, :concurrency, :status, :startedAt, :pid)`,
+          `INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at, pid,
+                             submission_key, submission_digest)
+           VALUES (:id, :repo, :baseRef, :baseCommit, :taskFile, :concurrency, :status, :startedAt, :pid,
+                   :submissionKey, :submissionDigest)`,
         )
         .run({
           id: run.id,
@@ -377,6 +412,8 @@ export class Store {
           status: run.status,
           startedAt: run.startedAt,
           pid: run.pid ?? null,
+          submissionKey: submission?.key ?? null,
+          submissionDigest: submission?.digest ?? null,
         });
       const insertTask = this.db.prepare(
         `INSERT INTO tasks (run_id, id, position, agent, status, branch, worktree)
@@ -394,6 +431,14 @@ export class Store {
         });
       });
     });
+  }
+
+  /** その key で投入された実行。なければ undefined */
+  findSubmission(key: string): { runId: string; digest: string } | undefined {
+    const row = this.db.prepare("SELECT id, submission_digest FROM runs WHERE submission_key = ?").get(key) as
+      | Row
+      | undefined;
+    return row && { runId: str(row.id) as string, digest: str(row.submission_digest) ?? "" };
   }
 
   /** 実行を終える。途中の失敗で閉じ損ねた試行が残っていれば、あわせて閉じる */

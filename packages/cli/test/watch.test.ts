@@ -505,6 +505,29 @@ describe("status --watch（daemon あり）", () => {
     expect(await proc.done).toMatchObject({ code: 0, stderr: "" });
   });
 
+  test("繋がっても何も届かないまま切れ続けたら、決まった回数であきらめて記録を読み直す", {
+    timeout: 5000,
+  }, async () => {
+    let connections = 0;
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (req.path === STATE) return state();
+      if (req.path !== EVENTS) return undefined;
+      connections++;
+      const sse = fakeSse(req.signal);
+      queueMicrotask(() => sse.drop());
+      return sse.response;
+    });
+    const proc = startCli(repo, ["status", "--watch"], {
+      fetch: daemon.fetch,
+      timing: { pollMs: 5, reconnectMs: 5, maxFailures: 3 },
+    });
+    await vi.waitFor(() => expect(proc.stderr).not.toBe(""), { interval: 5 });
+    expect(proc.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
+    expect(connections).toBe(3);
+    finishRun();
+    expect(await proc.done).toMatchObject({ code: 0 });
+  });
+
   test("何も届かなくなった接続は、切れたものとして繋ぎ直す。接続を保つ行が届いている間は繋いだままにする", {
     timeout: 5000,
   }, async () => {

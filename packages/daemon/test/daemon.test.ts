@@ -79,6 +79,7 @@ describe("startDaemon", () => {
     expect(await health.json()).toEqual({
       ok: true,
       scope: "full",
+      idempotencyKey: true,
       version: d.info.version,
       repo,
       pid: process.pid,

@@ -24,7 +24,14 @@ import {
   type ProcessResult,
   runProcess,
 } from "./process.ts";
-import { type LogStatus, PID_SPAWNING, type RunRecord, Store, type TaskStatus } from "./store.ts";
+import {
+  type LogStatus,
+  PID_SPAWNING,
+  type RunRecord,
+  Store,
+  type Submission,
+  type TaskStatus,
+} from "./store.ts";
 
 /** イベントの中身。送るときに runId と時刻を付ける */
 export type OrchestratorEventData =
@@ -118,6 +125,8 @@ export interface PrepareOptions {
   store: Store;
   /** 呼び出し側で解決済みのベースのコミット。渡すと、ベースを解決し直さずにこれを使う */
   baseCommit?: string;
+  /** 投入ごとの印。同じ key の実行がもうあれば、登録せずに SubmissionExistsError を投げる */
+  submission?: Submission;
 }
 
 export interface ExecuteOptions {
@@ -379,14 +388,14 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
   // 登録した内容と動かす内容がずれないよう、呼び出し側の設定から切り離して凍結した写しを使う
   const snapshot = deepFreeze(structuredClone(config));
   await ensureExcluded(repo, ".kantoku/");
-  opts.store.createRun({
+  const run = {
     id: runId,
     repo,
     baseRef: snapshot.base,
     baseCommit,
     taskFile: path.resolve(opts.taskFile),
     concurrency: snapshot.concurrency,
-    status: "running",
+    status: "running" as const,
     startedAt: now(),
     pid: process.pid,
     tasks: snapshot.tasks.map((t) => ({
@@ -396,7 +405,8 @@ export async function prepareRun(config: RunConfig, opts: PrepareOptions): Promi
       branch: `kantoku/${runId}/${t.id}`,
       worktree: worktreePath(repo, runId, t.id),
     })),
-  });
+  };
+  opts.store.createRun(run, opts.submission);
   const prepared: PreparedRun = Object.freeze({ runId, repo, baseCommit, config: snapshot });
   issuedRuns.add(prepared);
   return prepared;

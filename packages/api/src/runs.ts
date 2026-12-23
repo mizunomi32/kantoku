@@ -1,4 +1,6 @@
-import type { OrchestratorEvent, RunConfig } from "@kantoku/core";
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { MAX_CONCURRENCY, type OrchestratorEvent, type RunConfig, type Submission } from "@kantoku/core";
 import { z } from "zod";
 
 /** 実行の投入と取り消し。daemon は RunManager をそのまま渡す */
@@ -8,8 +10,14 @@ export interface RunControl {
    * - DaemonClosedError: daemon が停止中 (503)
    * - RepoMismatchError: 担当と違うリポジトリ (400)
    * - GitError: ベースのコミットやリポジトリを git が解決できない (400)
+   * - SubmissionConflictError: submission の key が、違う内容の投入に使われている (422)
+   *
+   * submission の key が前の投入と同じで内容も同じなら、新しく登録せずに、前の実行 ID と replayed: true を返す
    */
-  submit(config: RunConfig, opts: { taskFile: string }): Promise<{ runId: string }>;
+  submit(
+    config: RunConfig,
+    opts: { taskFile: string; submission?: Submission },
+  ): Promise<{ runId: string; replayed?: boolean }>;
   /** 実行を止める。この daemon が動かしていなければ false */
   cancel(runId: string): boolean;
   /** この daemon が、その実行をいま動かしているか。動かしている実行のイベントだけが EventFeed に流れる */
@@ -45,10 +53,35 @@ export const SubmitBody = z.strictObject({
   config: z.string().min(1, "config にタスクファイルの YAML を指定してください"),
   /** 履歴に残す表示用のパス。相対パスは担当リポジトリを基準にする */
   taskFile: z.string().min(1).max(4096).optional(),
+  /**
+   * タスクファイルの repo の相対パスの基準 (絶対パス)。省略すると担当リポジトリ。
+   * CLI は、手元で実行するときと同じ意味になるよう、タスクファイルのあるディレクトリを入れる
+   */
+  baseDir: z
+    .string()
+    .max(4096)
+    .refine((p) => path.isAbsolute(p), "baseDir は絶対パスにしてください")
+    .optional(),
   /** タスクファイルの concurrency を上書きする */
-  concurrency: z.int().min(1).max(32).optional(),
+  concurrency: z.int().min(1).max(MAX_CONCURRENCY).optional(),
 });
 export type SubmitBody = z.infer<typeof SubmitBody>;
+
+/**
+ * Idempotency-Key に使える形。短いキーは、別の投入とたまたま同じになりやすいので 16 文字以上にする (UUID は 36 文字)。
+ * 文字は英数字と - _ だけ (ヘッダーが 2 つ付いて ", " でつながったものも、これで断る)
+ */
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{16,128}$/;
+export const isIdempotencyKey = (key: string): boolean => IDEMPOTENCY_KEY.test(key);
+
+/**
+ * 投入の内容のハッシュ。同じキーが違う内容に使われたことを見分ける。
+ * 届いた内容だけから作る (ベースの HEAD などは、送り直すまでに動くことがあるので含めない)
+ */
+export function submissionDigest(body: SubmitBody): string {
+  const content = [body.config, body.taskFile ?? null, body.baseDir ?? null, body.concurrency ?? null];
+  return createHash("sha256").update(JSON.stringify(content)).digest("hex");
+}
 
 const jaLocale = z.locales.ja();
 
@@ -62,7 +95,7 @@ export function parseSubmitBody(raw: unknown): { data: SubmitBody } | { error: s
 /** submit が投げたエラーのうち、利用者に理由を返すもの */
 export function submitRejection(
   e: unknown,
-): { status: 400 | 503; code: string; message: string } | undefined {
+): { status: 400 | 422 | 503; code: string; message: string } | undefined {
   if (!(e instanceof Error)) return undefined;
   switch (e.name) {
     case "ConfigError":
@@ -71,6 +104,8 @@ export function submitRejection(
       return { status: 400, code: "invalid_config", message: e.message };
     case "RepoMismatchError":
       return { status: 400, code: "repo_mismatch", message: e.message };
+    case "SubmissionConflictError":
+      return { status: 422, code: "idempotency_key_reused", message: e.message };
     case "DaemonClosedError":
       return { status: 503, code: "daemon_stopping", message: e.message };
     default:

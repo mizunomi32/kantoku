@@ -5,8 +5,8 @@ import type { Io } from "./io.ts";
 import { sanitizeLine } from "./sanitize.ts";
 
 /**
- * daemon の API を呼ぶクライアント。.kantoku/daemon.json を読み、HTTP の要求だけを送る
- * (daemon.json の pid には何もしない)。トークンは Authorization ヘッダーにだけ入れ、表示しない
+ * daemon の API を読むクライアント。.kantoku/daemon.json を読み、HTTP の要求だけを送る。
+ * 参照用のトークンを使う。トークンは Authorization ヘッダーにだけ入れ、表示しない
  */
 export interface DaemonClient {
   /** 接続先 (例: http://127.0.0.1:4310)。表示してよい */
@@ -14,6 +14,28 @@ export interface DaemonClient {
   /** /api/... を GET する。応答の状態は呼び出し側で確かめる */
   get(path: string, opts?: { headers?: Record<string, string>; signal?: AbortSignal }): Promise<Response>;
 }
+
+/**
+ * 実行の投入と取り消しもできるクライアント。すべての操作を許すトークンを送るのは post だけ。
+ * 相手が daemon であることを確かめてから作る (openDaemon)
+ */
+export interface ControlClient extends DaemonClient {
+  /** /api/... に POST する。body は JSON にして送る。応答の状態は呼び出し側で確かめる */
+  post(
+    path: string,
+    opts: { body?: unknown; headers?: Record<string, string>; signal: AbortSignal },
+  ): Promise<Response>;
+}
+
+/** 実行を任せる daemon を探した結果 */
+export type DaemonAccess =
+  /** daemon は動いていない。note があれば利用者に伝える */
+  | { kind: "none"; note?: string }
+  | { kind: "aborted" }
+  /** daemon があるかもしれないが、使えない。reason は利用者に見せる文 (改行で終わる) */
+  | { kind: "unusable"; reason: string }
+  /** idempotencyKey は、投入の Idempotency-Key を扱う daemon か (扱わない前の版には、送り直せない) */
+  | { kind: "usable"; client: ControlClient; idempotencyKey: boolean };
 
 /** 見つかった daemon。使えないときは client がなく、利用者に伝えることがあれば note に入る */
 export interface DaemonLookup {
@@ -97,7 +119,7 @@ export function withTimeout(ms: number, signal?: AbortSignal): AbortSignal {
 const directAgent = new http.Agent({ keepAlive: false });
 
 /**
- * プロキシを通さずに、http の GET を送る。fetch と同じ形で呼べる (使うのは headers と signal だけ)。
+ * プロキシを通さずに、http の要求を送る。fetch と同じ形で呼べる (使うのは method・headers・文字列の body・signal だけ)。
  * 転送 (3xx) には従わず、その応答をそのまま返す
  */
 export const directFetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
@@ -113,7 +135,7 @@ export const directFetch = ((input: Parameters<typeof fetch>[0], init?: RequestI
     const req = http.request(
       url,
       {
-        method: "GET",
+        method: init?.method ?? "GET",
         agent: directAgent,
         headers: Object.fromEntries(new Headers(init?.headers)),
         ...(init?.signal ? { signal: init.signal } : {}),
@@ -138,8 +160,62 @@ export const directFetch = ((input: Parameters<typeof fetch>[0], init?: RequestI
       },
     );
     req.on("error", reject);
-    req.end();
+    req.end(typeof init?.body === "string" ? init.body : undefined);
   })) as typeof fetch;
+
+/** token を付けて origin に要求を送る関数を作る */
+function sender(origin: string, token: string, io: Io) {
+  const doFetch = io.fetch ?? directFetch;
+  return (path: string, init: RequestInit & { headers?: Record<string, string> | undefined }) =>
+    doFetch(`${origin}${path}`, {
+      ...init,
+      headers: { ...init.headers, Authorization: `Bearer ${token}` },
+      // 転送には従わない (fetch を差し替えたときも、ループバックの外へトークンが付いていかないように)
+      redirect: "error",
+    });
+}
+
+function readClient(origin: string, token: string, io: Io): DaemonClient {
+  const send = sender(origin, token, io);
+  return {
+    origin,
+    get: (path, opts = {}) =>
+      send(path, {
+        ...(opts.headers ? { headers: opts.headers } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      }),
+  };
+}
+
+/**
+ * 実行の投入と取り消しに使う daemon を探す。findDaemon と違い、使えない理由を黙って捨てない
+ * (daemon があるのに気づかずに手元で実行すると、上限を超えて動かしたり、同じタスクを二重に動かしたりするため)。
+ * 相手が daemon かどうかの判断は、daemon のコマンドと同じもの (sight など) を使う
+ */
+export async function openDaemon(repo: string, io: Io): Promise<DaemonAccess> {
+  const { resolveDaemon } = await import("./daemon.ts");
+  const found = await resolveDaemon(repo, io);
+  if (found.kind !== "usable") return found;
+  const { info, url, idempotencyKey } = found;
+  const full = sender(url, info.token, io);
+  return {
+    kind: "usable",
+    idempotencyKey,
+    client: {
+      ...readClient(url, info.readToken ?? info.token, io),
+      post: (path, opts) =>
+        full(path, {
+          method: "POST",
+          headers: {
+            ...opts.headers,
+            ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+          signal: opts.signal,
+        }),
+    },
+  };
+}
 
 /**
  * リポジトリの daemon を探す。daemon.json があり、/api/health が応答したときだけ client を返す。
@@ -161,24 +237,12 @@ export async function findDaemon(repo: string, io: Io): Promise<DaemonLookup> {
       note: `daemon.json の接続先（${sanitizeLine(info.host)}）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます`,
     };
   }
-  // この CLI が送るのは GET だけなので、参照用のトークンがあればそれを使う (すべての操作を許すトークンは送らない)。
+  // ここで作るクライアントが送るのは GET だけなので、参照用のトークンがあればそれを使う (すべての操作を許すトークンは送らない)。
   // 参照用のトークンを書かない古い daemon には、これまでのトークンを使う
   const token = info.readToken ?? info.token;
   if (info.port < 1 || info.port > 65535 || !token) return {};
 
-  const doFetch = io.fetch ?? directFetch;
-  const origin = originOf(host, info.port);
-  const authorization = `Bearer ${token}`;
-  const client: DaemonClient = {
-    origin,
-    get: (path, opts = {}) =>
-      doFetch(`${origin}${path}`, {
-        headers: { ...opts.headers, Authorization: authorization },
-        // 転送には従わない (fetch を差し替えたときも、ループバックの外へトークンが付いていかないように)
-        redirect: "error",
-        ...(opts.signal ? { signal: opts.signal } : {}),
-      }),
-  };
+  const client = readClient(originOf(host, info.port), token, io);
   try {
     const res = await client.get("/api/health", {
       signal: withTimeout(io.timing?.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS, io.signal),

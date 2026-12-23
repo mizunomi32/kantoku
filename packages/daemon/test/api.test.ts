@@ -19,10 +19,10 @@ afterEach(async () => {
 const yaml = (run: string, extra = "") =>
   `${extra}tasks:\n  - id: a\n    prompt: やって\n    agent: command\n    retries: 0\nagents:\n  command:\n    run: ${JSON.stringify(run)}\n`;
 
-const submit = (body: unknown) =>
+const submit = (body: unknown, headers: Record<string, string> = {}) =>
   fetch(`${daemon.url}/api/runs`, {
     method: "POST",
-    headers: { ...auth, "Content-Type": "application/json" },
+    headers: { ...auth, "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
 
@@ -68,6 +68,33 @@ describe("daemon の API", () => {
 
     const run = await (await fetch(`${daemon.url}/api/runs/${runId}`, { headers: auth })).json();
     expect(run).toMatchObject({ run: { id: runId, status: "completed", taskFile: `${repo}/k.yaml` } });
+  });
+
+  test("同じ Idempotency-Key で送り直すと、daemon を再起動したあとでも前の実行 ID を返し、違う内容は断る", async () => {
+    const key = { "Idempotency-Key": "0b0e7a52-6d0c-4d43-8a57-0c8f3a3c2f10" };
+    const body = { config: yaml("echo a > a.txt"), taskFile: "k.yaml" };
+    // 2 つ同時に届いても、登録は 1 つ
+    const both = await Promise.all([submit(body, key), submit(body, key)]);
+    expect(both.map((r) => r.status)).toEqual([202, 202]);
+    const ids = await Promise.all(both.map(async (r) => ((await r.json()) as { runId: string }).runId));
+    expect(ids[0]).toBe(ids[1]);
+    expect(both.filter((r) => r.headers.get("Idempotency-Replayed") === "true")).toHaveLength(1);
+    await daemon.manager.wait(ids[0] ?? "");
+
+    await daemon.stop();
+    daemon = await startDaemon({ repo, killGraceMs: 200, log: () => {} });
+    auth = { Authorization: `Bearer ${daemon.info.token}` };
+    const again = await submit(body, key);
+    expect(again.status).toBe(202);
+    expect(again.headers.get("Idempotency-Replayed")).toBe("true");
+    expect(await again.json()).toEqual({ runId: ids[0] });
+
+    const different = await submit({ ...body, config: yaml("echo b > b.txt") }, key);
+    expect(different.status).toBe(422);
+    expect(await different.json()).toMatchObject({
+      error: { code: "idempotency_key_reused", message: expect.stringContaining(ids[0] ?? "") },
+    });
+    expect(daemon.store.listRuns()).toHaveLength(1);
   });
 
   test("動いている実行を runId で購読でき、run.finished まで届く", async () => {
