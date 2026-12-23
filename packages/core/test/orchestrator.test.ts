@@ -1947,3 +1947,33 @@ describe("ログの欠け", () => {
     }
   });
 });
+
+test("worktree を作れなければ、先に作ったブランチを消し、印も残さない", async () => {
+  // 作る場所に、ほかの人のものがある
+  const mine = path.join(worktreePath(repo, "run-occupied", "a"), "mine.txt");
+  await mkdir(path.dirname(mine), { recursive: true });
+  await writeFile(mine, "mine");
+  const run = await runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-occupied" });
+  expect(run.tasks[0]).toMatchObject({ status: "error", created: false });
+  expect(run.tasks[0]?.creationMark).toBeUndefined();
+  expect(await git(repo, ["branch", "--list", "kantoku/run-occupied/a"])).toBe("");
+  expect(await readFile(mine, "utf8")).toBe("mine");
+});
+
+test("作り始める印を記録できなければ、何も作らずに失敗を返す", async () => {
+  class FailingStore extends Store {
+    override updateTask(...args: Parameters<Store["updateTask"]>): void {
+      if (args[2].creationMark) throw new Error("disk full");
+      super.updateTask(...args);
+    }
+  }
+  const store = new FailingStore(path.join(repo, ".kantoku", "kantoku.db"));
+  try {
+    const failure = runTasks(config([task("a", "true")]), { taskFile: "k.yaml", runId: "run-mark", store });
+    await expect(failure).rejects.toThrow("disk full");
+    expect(existsSync(worktreePath(repo, "run-mark", "a"))).toBe(false);
+    expect(await git(repo, ["branch", "--list", "kantoku/run-mark/a"])).toBe("");
+  } finally {
+    store.close();
+  }
+});

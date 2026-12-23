@@ -5,6 +5,7 @@ import { setTimeout } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   addWorktree,
+  branchHasMark,
   commitAll,
   deleteBranch,
   diffStat,
@@ -217,5 +218,29 @@ describe("git", () => {
     const calls = await wrapGit("");
     await expect(addWorktree(repo, wt, "kantoku/r/commondir", base)).rejects.toThrow("already exists");
     expect(await calls("worktree add")).toHaveLength(1);
+  });
+
+  test("印を渡すと、作ったブランチだけに残る。reflog を切った設定でも残す", async () => {
+    await git(repo, ["config", "core.logAllRefUpdates", "false"]);
+    const base = await resolveCommit(repo, "HEAD");
+    const wt = path.join(repo, ".kantoku", "worktrees", "r", "marked");
+    await addWorktree(repo, wt, "kantoku/r/marked", base, "mark-1");
+    expect(await git(wt, ["symbolic-ref", "HEAD"])).toBe("refs/heads/kantoku/r/marked");
+    expect(await branchHasMark(repo, "kantoku/r/marked", "mark-1")).toBe(true);
+    expect(await branchHasMark(repo, "kantoku/r/marked", "mark")).toBe(false);
+
+    // もうあるブランチには残さない
+    await git(repo, ["branch", "kantoku/r/theirs"]);
+    await expect(addWorktree(repo, `${wt}2`, "kantoku/r/theirs", base, "mark-2")).rejects.toThrow(
+      "already exists",
+    );
+    expect(await branchHasMark(repo, "kantoku/r/theirs", "mark-2")).toBe(false);
+
+    // 同じ名前で作り直したブランチは、別のもの
+    await removeWorktree(repo, wt);
+    await deleteBranch(repo, "kantoku/r/marked");
+    expect(await branchHasMark(repo, "kantoku/r/marked", "mark-1")).toBe(false);
+    await git(repo, ["branch", "--create-reflog", "kantoku/r/marked"]);
+    expect(await branchHasMark(repo, "kantoku/r/marked", "mark-1")).toBe(false);
   });
 });

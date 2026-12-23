@@ -3,6 +3,7 @@ import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import {
   branchExists,
+  branchHasMark,
   branchName,
   deleteBranch,
   type ExecutorSight,
@@ -13,6 +14,7 @@ import {
   isTaskId,
   listWorktrees,
   lostWithRegistration,
+  madeByKantoku,
   nestedRepository,
   pathPresent,
   processesUsingDirs,
@@ -39,6 +41,8 @@ export interface CleanOptions {
   processesUsingDirs?: (dirs: string[]) => Map<string, number[]> | undefined;
   /** ディレクトリを中身ごと消す。省略すると fs の rm (テストで失敗を起こすのに使う) */
   removeDir?: (dir: string) => Promise<void>;
+  /** created の記録がないタスクの残りが、kantoku の作ったものだと確かめられたときに呼ぶ (created を記録する) */
+  onAdopt?: (taskId: string) => void;
   out: (text: string) => void;
   err: (text: string) => void;
 }
@@ -231,12 +235,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
           reason: "記録にある実行かタスクの ID が、kantoku の付ける形ではありません",
         };
       }
-      return await inspectWorktree(await regs(), {
-        runId: record.id,
-        taskId: t.id,
-        recorded: t.worktree,
-        recordedRepo: record.repo,
-      });
+      return await inspectWorktree(await regs(), place(t));
     } catch (e) {
       return { kind: "foreign", reason: `状態を確かめられません: ${messageOf(e)}` };
     }
@@ -245,6 +244,30 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   const inspectNow = (t: TaskRecord) => inspect(t, () => refreshRegistrations(registrations));
 
   const seen = sightExecutor(record);
+  // 作り始めてから created を記録するまでに落ちたタスク。残ったものが kantoku の作ったものだと確かめられたら、created と同じに扱う。
+  // 動いている実行 (と、何も消さないとき) は、作っている途中かもしれないので、確かめない
+  const place = (t: TaskRecord) => ({
+    runId: record.id,
+    taskId: t.id,
+    recorded: t.worktree,
+    recordedRepo: record.repo,
+  });
+  const interrupted = (t: TaskRecord): t is TaskRecord & { creationMark: string } =>
+    !t.created && t.creationMark !== undefined && isTaskId(record.id) && isTaskId(t.id);
+  const creating = record.status === "running" && (!force || seen.state === "alive");
+  for (const t of creating ? [] : record.tasks) {
+    if (!interrupted(t)) continue;
+    if (!(await madeByKantoku(registrations, place(t), branchName(record.id, t.id), t.creationMark)))
+      continue;
+    t.created = true;
+    try {
+      // 途中までしか消せなかったときに、残りを次の clean で消せるように記録する
+      opts.onAdopt?.(t.id);
+    } catch {
+      // 記録できなくても (ディスクの不足など)、確かめてあるので片付ける
+    }
+  }
+
   // 既存のブランチや worktree と衝突して作れなかったタスクは、他人のものなので、調べも消しもしない
   const states = new Map<TaskRecord, WorktreeState>();
   for (const t of record.tasks) if (t.created) states.set(t, await inspect(t, async () => registrations));
@@ -523,6 +546,17 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   for (const t of record.tasks) {
     const state = states.get(t);
     if (!state) {
+      if (interrupted(t) && (record.status !== "running" || force)) {
+        const branch = branchName(record.id, t.id);
+        const ours = await branchHasMark(repo, branch, t.creationMark).catch(() => false);
+        const rests = [...((await pathPresent(t.worktree)) ? [relOf(t)] : []), ...(ours ? [branch] : [])];
+        if (rests.length) {
+          keep(
+            `worktree を作っている途中で止まった実行の残りのようですが、kantoku が作ったものだと確かめられないので残します: ${rests.join("、")}（--force でも消しません。中を確かめて、手で片付けてください）`,
+          );
+        }
+        continue;
+      }
       if (await pathPresent(t.worktree)) {
         out(`kantoku が作ったものではないので残します: ${relOf(t)}\n`);
       }

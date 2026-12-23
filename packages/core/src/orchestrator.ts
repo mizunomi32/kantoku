@@ -1,10 +1,11 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type AgentAdapter, adapters as defaultAdapters } from "./agents.ts";
 import type { AgentKind, RunConfig, TaskSpec } from "./config.ts";
 import {
   addWorktree,
+  branchHasMark,
   commitAll,
   type DiffStat,
   deleteBranch,
@@ -724,21 +725,35 @@ class TaskRunner {
     await mkdir(taskDir, { recursive: true }).catch(() => {});
     const openTaskLog = opts.openLog ?? openLogFileInNewDir;
     const branch = branchName(runId, task.id);
-    await addWorktree(repo, worktree, branch, baseCommit);
+    // 作り始めることを、先に印と一緒に記録する。created を記録する前に落ちても、clean が、同じ印の付いたブランチを見つけて
+    // 片付けられる。印だけでは kantoku のものとはみなさないので、衝突した既存のものが clean の対象になることはない
+    const creationMark = randomUUID();
+    store.updateTask(runId, task.id, { creationMark });
+    try {
+      await addWorktree(repo, worktree, branch, baseCommit, creationMark);
+    } catch (e) {
+      // 作れなかった。ブランチだけができていれば消す。消せないもの (フックの失敗などで worktree は残ったとき) は、印を残して clean に任せる
+      try {
+        if (await branchHasMark(repo, branch, creationMark)) await deleteBranch(repo, branch);
+        store.updateTask(runId, task.id, { creationMark: null });
+      } catch {
+        // 伝えるのは、作れなかった理由。印が残っても、clean が確かめ直す
+      }
+      throw e;
+    }
     // 既存のブランチや worktree と衝突して作れなかったものは、clean で消さない
     try {
-      store.updateTask(runId, task.id, { created: true });
+      store.updateTask(runId, task.id, { created: true, creationMark: null });
     } catch (e) {
-      // 作ったことを記録できなければ clean で消せないので、いま作ったものをここで消してから失敗を返す
-      // (作る前に記録すると、衝突した既存のものまで clean の対象になる)
+      // 作ったことを記録できなければ、いま作ったものをここで消してから失敗を返す (残っても、印があるので clean で消せる)
       const left: string[] = [];
       await removeWorktree(repo, worktree, { force: true }).catch(() => left.push(`worktree ${worktree}`));
       await deleteBranch(repo, branch).catch(() => left.push(`ブランチ ${branch}`));
       if (left.length === 0) throw e;
-      // 消せなかったものは clean でも見つからないので、何が残ったかを失敗に含めて返す
+      // 何が残ったかを失敗に含めて返す
       const reason = messageOf(e);
       const err = new Error(
-        `${reason} (作った ${left.join(" と ")} を消せませんでした。手で消してください)`,
+        `${reason} (作った ${left.join(" と ")} を消せませんでした。kantoku clean ${runId} --delete-branches で片付けられます)`,
         {
           cause: e,
         },

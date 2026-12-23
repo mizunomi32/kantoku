@@ -1,7 +1,7 @@
 import type { Dirent } from "node:fs";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { GitError, git, type RetryBudget, readingWorktrees } from "./git.ts";
+import { branchHasMark, GitError, git, type RetryBudget, readingWorktrees } from "./git.ts";
 import { worktreePath } from "./orchestrator.ts";
 
 /** `git worktree list` の 1 件 */
@@ -96,7 +96,7 @@ export type WorktreeState =
   | { kind: "missing" | "normal"; dir: string; path: string; admin: string }
   | { kind: "broken"; dir: string; path: string; admin: string; reason: string }
   | { kind: "unregistered"; dir: string }
-  | { kind: "locked"; reason: string }
+  | { kind: "locked"; reason: string; admin?: string }
   | { kind: "foreign"; reason: string };
 
 const codeOf = (e: unknown) => (e as NodeJS.ErrnoException | null)?.code;
@@ -329,8 +329,11 @@ export async function inspectWorktree(regs: Registrations, w: RecordedWorktree):
   }
 
   const own = regs.linked.filter((r) => r.at === dir);
-  const locked = own.find((r) => r.locked !== undefined)?.locked;
-  if (locked !== undefined) return { kind: "locked", reason: locked };
+  const locked = own.find((r) => r.locked !== undefined);
+  if (locked?.locked !== undefined) {
+    const { admin } = locked;
+    return { kind: "locked", reason: locked.locked, ...(admin !== undefined ? { admin } : {}) };
+  }
   if (own.length > 1) return { kind: "foreign", reason: "同じ場所の登録が、2 つ以上あります" };
   const entry = own[0];
   if (entry && entry.admin === undefined) return { kind: "foreign", reason: "worktree の登録を読めません" };
@@ -353,6 +356,36 @@ export async function inspectWorktree(regs: Registrations, w: RecordedWorktree):
     return { kind: "unregistered", dir };
   }
   return link.kind === "ok" ? { kind: "normal", ...mine } : { kind: "broken", ...mine, reason: link.reason };
+}
+
+/**
+ * created を記録する前に落ちたタスクの、残ったブランチと worktree が、kantoku の作ったものか。何も変えない。
+ * 確かめられないものは、すべて false にする (作っている間に、ほかの人が同じ名前のものを作ったのかもしれない)。
+ *
+ * - ブランチ: 作り始める前に記録した乱数の印が、reflog にある。kantoku は「同じ名前のブランチがないこと」を条件に、
+ *   印を付けて作るので、印があるのは kantoku の作ったものだけ
+ * - worktree: この実行の場所に登録があり、そのブランチをチェックアウトしている。kantoku の作ったブランチの worktree は、
+ *   kantoku が git worktree add で作ったものと言える (Git は、空でない既存のディレクトリには作らない)
+ * - 登録のないディレクトリは、ほかの人が置いたものかもしれないので false
+ * - 何もなければ true (ブランチだけが残った)
+ */
+export async function madeByKantoku(
+  regs: Registrations,
+  w: RecordedWorktree,
+  branch: string,
+  mark: string,
+): Promise<boolean> {
+  try {
+    const state = await inspectWorktree(regs, w);
+    if (state.kind === "foreign" || state.kind === "unregistered") return false;
+    if (!(await branchHasMark(regs.repo, branch, mark))) return false;
+    if (state.kind === "absent") return true;
+    if (state.admin === undefined) return false;
+    const head = await git(regs.repo, [`--git-dir=${state.admin}`, "symbolic-ref", "--quiet", "HEAD"]);
+    return head === `refs/heads/${branch}`;
+  } catch {
+    return false;
+  }
 }
 
 /** worktree を消すと失う作業。登録 (admin) を消すだけでも失う */

@@ -1,7 +1,12 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { ownExecutorMark, PID_SPAWNING } from "@kantoku/core";
 import { startDaemon } from "@kantoku/daemon";
 import { beforeEach, describe, expect, test } from "vitest";
-import { cli, deadPid, initRepo, openStore, seedRun } from "./helpers.ts";
+import { cli, deadPid, git, initRepo, openStore, seedRun, tempDir } from "./helpers.ts";
 
 const RUN = "20261221-100000-left";
 let repo: string;
@@ -133,5 +138,89 @@ describe("kantoku close", () => {
   test("ない実行と、ID のない呼び出しは失敗する", async () => {
     expect((await cli(repo, "close", "nope")).code).toBe(1);
     expect((await cli(repo, "close")).stderr).toContain("kantoku close <runId>");
+  });
+});
+
+describe("worktree を作ってから記録するまでに落ちた実行", () => {
+  /** created を記録する直前に、動かしているプロセスが落ちる */
+  async function crash(): Promise<string> {
+    const script = path.join(await tempDir("crash"), "crash.mts");
+    const core = (name: string) =>
+      JSON.stringify(fileURLToPath(new URL(`../../core/src/${name}.ts`, import.meta.url)));
+    await writeFile(
+      script,
+      `import { runTasks } from ${core("orchestrator")};
+import { Store } from ${core("store")};
+class Crashing extends Store {
+  updateTask(run, task, patch) {
+    if (patch.created) process.kill(process.pid, "SIGKILL");
+    super.updateTask(run, task, patch);
+  }
+}
+const repo = ${JSON.stringify(repo)};
+const store = new Crashing(repo + "/.kantoku/kantoku.db");
+const task = { id: "a", prompt: "p", agent: "command", retries: 0, dependsOn: [], verify: [],
+  agents: { command: { run: "true" } } };
+await runTasks({ version: 1, repo, base: "HEAD", concurrency: 1, tasks: [task] },
+  { taskFile: "k.yaml", runId: ${JSON.stringify(RUN)}, store });
+`,
+    );
+    const child = spawnSync(process.execPath, [script], { encoding: "utf8" });
+    expect(child).toMatchObject({ signal: "SIGKILL", stderr: "" });
+    return path.join(repo, ".kantoku", "worktrees", RUN, "a");
+  }
+  const branch = `kantoku/${RUN}/a`;
+  const branches = () => git(repo, ["branch", "--list", branch]);
+
+  test("kantoku が作ったものだと確かめて、clean で片付ける", async () => {
+    const worktree = await crash();
+    expect(existsSync(worktree)).toBe(true);
+    expect(record().tasks[0]?.created).toBe(false);
+    expect((await cli(repo, "close", RUN)).code).toBe(0);
+
+    // 変更があれば、ほかの worktree と同じに残す
+    await writeFile(path.join(worktree, "work.txt"), "work");
+    const kept = await cli(repo, "clean", RUN, "--delete-branches");
+    expect(kept.code).toBe(1);
+    expect(existsSync(path.join(worktree, "work.txt"))).toBe(true);
+
+    const res = await cli(repo, "clean", RUN, "--delete-branches", "--force");
+    expect(res.code).toBe(0);
+    expect(existsSync(worktree)).toBe(false);
+    expect(await branches()).toBe("");
+  });
+
+  test("ブランチだけが残ったときも片付ける", async () => {
+    const worktree = await crash();
+    await git(repo, ["worktree", "remove", worktree]);
+    await cli(repo, "close", RUN);
+    const res = await cli(repo, "clean", RUN, "--delete-branches");
+    expect(res.stdout).toContain(`ブランチを削除: ${branch}`);
+    expect(await branches()).toBe("");
+  });
+
+  test("同じ名前でも、ほかの人が作ったブランチと worktree は、--force でも消さない", async () => {
+    const worktree = await crash();
+    await cli(repo, "close", RUN);
+    // 残ったものを片付けた人が、同じ名前と場所で自分のものを作った
+    await git(repo, ["worktree", "remove", worktree]);
+    await git(repo, ["branch", "-D", branch]);
+    await git(repo, ["worktree", "add", "-q", "-b", branch, worktree]);
+    const res = await cli(repo, "clean", RUN, "--delete-branches", "--force");
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("kantoku が作ったものだと確かめられないので残します");
+    expect(existsSync(worktree)).toBe(true);
+    expect(await branches()).not.toBe("");
+  });
+
+  test("ブランチは kantoku のものでも、その場所にほかの人のものがあれば消さない", async () => {
+    const worktree = await crash();
+    await cli(repo, "close", RUN);
+    await git(repo, ["worktree", "remove", worktree]);
+    await git(repo, ["worktree", "add", "-q", "--detach", worktree]);
+    const res = await cli(repo, "clean", RUN, "--delete-branches", "--force");
+    expect(res.code).toBe(1);
+    expect(existsSync(worktree)).toBe(true);
+    expect(await branches()).not.toBe("");
   });
 });

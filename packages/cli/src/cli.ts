@@ -403,6 +403,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           record,
           force: values.force === true,
           deleteBranches: values["delete-branches"] === true,
+          onAdopt: (taskId) => store?.updateTask(arg, taskId, { created: true, creationMark: null }),
           ...(io.processesUsingDirs ? { processesUsingDirs: io.processesUsingDirs } : {}),
           out,
           err,

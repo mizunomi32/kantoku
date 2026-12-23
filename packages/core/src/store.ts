@@ -97,6 +97,11 @@ export interface TaskRecord {
   worktree: string;
   /** worktree とブランチを kantoku が作ったか。clean はこれが true のものだけを消す */
   created?: boolean;
+  /**
+   * worktree を作り始める前に記録した印 (created になるまでの間だけある)。ブランチを作るときの reflog に同じ印を残すので、
+   * 作ってから created を記録するまでに落ちても、残ったものが kantoku の作ったものかを確かめられる (madeByKantoku)
+   */
+  creationMark?: string;
   /** 最後に記録したコミット。passed なら検証に合格した内容のコミット */
   commit?: string;
   diff?: DiffStat;
@@ -243,6 +248,10 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE runs ADD COLUMN boot_id TEXT;
   ALTER TABLE runs ADD COLUMN time_ns TEXT;
   ALTER TABLE runs ADD COLUMN daemon_lock TEXT;
+  `,
+  // worktree を作り始める印 (TaskRecord.creationMark)
+  `
+  ALTER TABLE tasks ADD COLUMN creation_mark TEXT;
   `,
 ];
 
@@ -671,6 +680,7 @@ export class Store {
       diff?: DiffStat;
       error?: string | null;
       created?: boolean;
+      creationMark?: string | null;
       commit?: string;
     },
   ): void {
@@ -679,6 +689,10 @@ export class Store {
     if (patch.created !== undefined) {
       sets.push("created = :created");
       params.created = Number(patch.created);
+    }
+    if (patch.creationMark !== undefined) {
+      sets.push("creation_mark = :creationMark");
+      params.creationMark = patch.creationMark;
     }
     if (patch.commit !== undefined) {
       sets.push("commit_sha = :commit");
@@ -798,6 +812,7 @@ export class Store {
         branch: str(t.branch) as string,
         worktree: str(t.worktree) as string,
         created: num(t.created) === 1,
+        creationMark: str(t.creation_mark),
         commit: str(t.commit_sha),
         diff:
           files === undefined
