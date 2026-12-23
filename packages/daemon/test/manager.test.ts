@@ -88,6 +88,34 @@ describe("RunManager", () => {
     }
   });
 
+  test("登録の途中を待っている同じ印の投入も、ほかの接続が先に登録していたら、その実行 ID を受け取る", async () => {
+    const submission = { key: "k".repeat(16), digest: "d1" };
+    const cfg = config(repo, [task("a", "echo a > a.txt")]);
+    const other = Store.forRepo(repo);
+    const elsewhere = new RunManager({ repo, store: other, killGraceMs: 200 });
+    try {
+      const { runId } = await elsewhere.submit(cfg, { taskFile: "k.yaml", submission });
+      await elsewhere.wait(runId);
+      const find = store.findSubmission.bind(store);
+      const race = (digest: string) => {
+        let calls = 0;
+        store.findSubmission = (key) => (++calls === 1 ? undefined : find(key));
+        const submit = () =>
+          manager.submit(cfg, { taskFile: "k.yaml", submission: { ...submission, digest } });
+        return Promise.allSettled([submit(), submit()]);
+      };
+      const same = { status: "fulfilled", value: { runId, replayed: true } };
+      expect(await race("d1")).toEqual([same, same]);
+      // 内容が違えば、待っていたほうも同じく断る
+      const conflict = { status: "rejected", reason: expect.any(SubmissionConflictError) };
+      expect(await race("d2")).toEqual([conflict, conflict]);
+      expect(store.listRuns()).toHaveLength(1);
+    } finally {
+      await elsewhere.shutdown();
+      other.close();
+    }
+  });
+
   test("submit は実行 ID をすぐ返し、裏で動かす", async () => {
     const { runId } = await manager.submit(config(repo, [task("a", "sleep 0.5; echo a > a.txt")]), {
       taskFile: "kantoku.yaml",

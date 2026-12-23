@@ -66,6 +66,8 @@ function replay(existing: { runId: string; digest: string }, submission: Submiss
   return { runId: existing.runId, replayed: true };
 }
 
+type Submitted = { runId: string; replayed?: boolean };
+
 /** daemon の中で実行を管理する。実行はバックグラウンドで動かし、ID をすぐ返す */
 export class RunManager {
   readonly repo: string;
@@ -76,7 +78,7 @@ export class RunManager {
   /** 登録している途中の submit。停止のときに待つ */
   private readonly preparing = new Set<Promise<unknown>>();
   /** 登録している途中の投入のうち、Idempotency-Key の付いたもの。同じキーの投入は、この結果を待つ */
-  private readonly submitting = new Map<string, { digest: string; step: Promise<string> }>();
+  private readonly submitting = new Map<string, { digest: string; step: Promise<Submitted> }>();
   private closing = false;
 
   constructor(opts: RunManagerOptions) {
@@ -94,30 +96,33 @@ export class RunManager {
   async submit(
     config: RunConfig,
     opts: { taskFile: string; runId?: string; submission?: Submission },
-  ): Promise<{ runId: string; replayed?: boolean }> {
+  ): Promise<Submitted> {
     const { submission } = opts;
     if (submission) {
       // 停止中かどうかより先に確かめる。応答を受け取れなかった相手が送り直したときに、もう登録されていることを伝えられる
       const current = this.submitting.get(submission.key);
       if (current) {
         if (current.digest !== submission.digest) throw new SubmissionConflictError();
-        return { runId: await current.step, replayed: true };
+        return { runId: (await current.step).runId, replayed: true };
       }
       const existing = this.opts.store.findSubmission(submission.key);
       if (existing) return replay(existing, submission);
     }
     if (this.closing) throw new DaemonClosedError();
     // 登録から runs への追加までを 1 つにまとめ、停止のときはこれが終わるのを待つ
-    const step = this.start(config, opts);
+    const step = this.start(config, opts).then(
+      (runId): Submitted => ({ runId }),
+      (e: unknown) => {
+        // 同じ DB を使うほかのプロセスが、先に同じキーで登録していた。この結果を待っている投入にも同じものを返す
+        if (submission && e instanceof SubmissionExistsError) return replay(e, submission);
+        throw e;
+      },
+    );
     this.preparing.add(step);
     // 上の確認からここまで待ち合わせがないので、同じキーの投入が 2 つともここに来ることはない
     if (submission) this.submitting.set(submission.key, { digest: submission.digest, step });
     try {
-      return { runId: await step };
-    } catch (e) {
-      // 同じ DB を使うほかのプロセスが、先に同じキーで登録していた
-      if (submission && e instanceof SubmissionExistsError) return replay(e, submission);
-      throw e;
+      return await step;
     } finally {
       this.preparing.delete(step);
       if (submission) this.submitting.delete(submission.key);
