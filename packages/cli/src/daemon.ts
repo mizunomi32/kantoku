@@ -244,17 +244,26 @@ async function probe(target: Target, io: DaemonIo, timeoutMs = HEALTH_TIMEOUT_MS
 
 /**
  * つないではいけない相手のポートで、何かが待ち受けているか。TCP でつないで、何も送らずに (トークンも) 切る。
- * 誰が待ち受けているかは分からないので、「そこにいない」("no") と言うためにだけ使う
+ * 誰が待ち受けているかは分からないので、「そこにいない」("no") と言うためにだけ使う。
+ * 中断されたら、待たずに "unknown"
  */
-async function listening(target: Target, timeoutMs = HEALTH_TIMEOUT_MS): Promise<"yes" | "no" | "unknown"> {
+async function listening(
+  target: Target,
+  signal?: AbortSignal,
+  timeoutMs = HEALTH_TIMEOUT_MS,
+): Promise<"yes" | "no" | "unknown"> {
   const ask = (url: string) =>
     new Promise<"yes" | "no" | "missing" | "unknown">((resolve) => {
+      if (signal?.aborted) return resolve("unknown");
       const { hostname, port } = new URL(url);
       const socket = connectTcp({ host: hostname.replace(/^\[|\]$/g, ""), port: Number(port || 80) });
       const done = (answer: "yes" | "no" | "missing" | "unknown") => {
+        signal?.removeEventListener("abort", onAbort);
         socket.destroy();
         resolve(answer);
       };
+      const onAbort = () => done("unknown");
+      signal?.addEventListener("abort", onAbort, { once: true });
       socket.setTimeout(timeoutMs, () => done("unknown"));
       socket.once("connect", () => done("yes"));
       socket.on("error", (e) => done(addressMissing(e) ? "missing" : refused(e) ? "no" : "unknown"));
@@ -1113,7 +1122,7 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
     // そのポートで誰も待ち受けていないときだけ「そこにいない」とする。誰かがいれば、その daemon かもしれないので片付けない
     // (下の clearForStart が、確かめられない daemon として断る)
     const answer = ownSight?.otherBoot
-      ? await listening(ownTarget)
+      ? await listening(ownTarget, io.signal)
       : ownSight?.connect === false
         ? "no"
         : await probe(ownTarget, io);

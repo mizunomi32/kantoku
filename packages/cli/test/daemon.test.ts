@@ -24,7 +24,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -3552,6 +3552,30 @@ describe.skipIf(process.platform !== "linux")("別のコンテナで動いてい
       expect(res.stderr).toContain("起動しません");
       expect(gets).toEqual([]);
       expect(await raw()).toEqual(info);
+    });
+
+    test("起動 ID が違うファイルのポートが、断りも受け付けもしないときも、中断されたら待たずに終わる", async () => {
+      const port = await closedPort();
+      await putFile({
+        ...fakeInfo(process.pid, port),
+        startTime: "1",
+        pidNs: "pid:[1]",
+        bootId: "00000000-0000-0000-0000-000000000000",
+      });
+      // 接続の結果も時間切れも届かない相手。つなぎ始めたところで中断する (待つなら、いつまでも終わらない)
+      const controller = new AbortController();
+      const connect = vi.spyOn(Socket.prototype, "connect").mockImplementation(function (this: Socket) {
+        setImmediate(() => controller.abort("SIGTERM"));
+        return this;
+      });
+      vi.spyOn(Socket.prototype, "setTimeout").mockImplementation(function (this: Socket) {
+        return this;
+      });
+      const res = await daemonCli(["start", "--foreground"], {}, controller.signal);
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(res.code).toBe(0);
+      expect(res.stderr).toContain("起動せずに終わります");
+      expect(await exists(daemonFilePath(repo))).toBe(true);
     });
 
     test("起動 ID も pid の名前空間も違っても、そのポートで誰も待ち受けていなければ、片付けて起動する (マシンごと再起動したコンテナ)", async () => {
