@@ -2,6 +2,7 @@ import type { AppType } from "@kantoku/api";
 import { queryOptions } from "@tanstack/react-query";
 import { type ClientResponse, hc } from "hono/client";
 import type { SuccessStatusCode } from "hono/utils/http-status";
+import { isObject, isRun, isRunSummary } from "./records.ts";
 import { invalidResponse, readJson, timedFetch } from "./request.ts";
 
 /**
@@ -33,9 +34,6 @@ export async function call<R extends ClientResponse<unknown>>(
   return body as SuccessBody<R>;
 }
 
-export const isObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
 /** daemon の情報と、このトークンで許される範囲 (scope) */
 export const healthQuery = queryOptions({
   queryKey: ["health"],
@@ -49,3 +47,27 @@ export const healthQuery = queryOptions({
         (h.scope === "full" || h.scope === "read"),
     ),
 });
+
+/** 一覧に出す実行の数。API が 1 回に返す上限 */
+export const RUN_LIMIT = 200;
+
+/** 実行の一覧。新しいものから RUN_LIMIT 件 */
+export const runsQuery = queryOptions({
+  queryKey: ["runs"],
+  queryFn: ({ signal }) =>
+    call(
+      api.runs.$get({ query: { limit: String(RUN_LIMIT) } }, { init: { signal } }),
+      (b) => Array.isArray(b.runs) && b.runs.every(isRunSummary),
+    ),
+});
+
+/** 1 つの実行の記録 */
+export const runQuery = (runId: string) =>
+  queryOptions({
+    queryKey: ["runs", runId],
+    queryFn: ({ signal }) =>
+      call(
+        api.runs[":runId"].$get({ param: { runId: encodeURIComponent(runId) } }, { init: { signal } }),
+        (b) => isRun(b.run),
+      ),
+  });
