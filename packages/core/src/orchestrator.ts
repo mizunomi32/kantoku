@@ -947,13 +947,18 @@ class TaskRunner {
 
       const agentFailed = agentRes.exitCode !== 0 || outcome.error !== undefined;
       const agentError = outcome.error ?? `エージェントが終了コード ${agentRes.exitCode} で終了しました`;
-      // 競合が残っているのは、検証の不合格と同じく、エージェントがやり直せば直せる。検証は、解決してコミットできてから動かす
-      if (saved.conflict && attempt <= task.retries) {
-        store.updateAttempt(runId, task.id, attempt, { error: saved.conflict, endedAt: now() });
-        last = withSaved("error", agentFailed ? agentError : undefined, saved);
-        feedback = { conflict: saved.conflict };
-        emit({ type: "task.retry", taskId: task.id, attempt, reason: saved.conflict });
-        continue;
+      if (saved.conflict) {
+        const error = joinReasons(agentFailed ? agentError : undefined, saved.conflict);
+        store.updateAttempt(runId, task.id, attempt, { error });
+        // 競合が残っているのは、検証の不合格と同じく、エージェントがやり直せば直せる。検証は、解決してコミットできてから動かす。
+        // エージェントが失敗していたら、同じ失敗 (予算の上限、ログイン切れなど) に費用をかけないよう、やり直させない
+        if (!agentFailed && attempt <= task.retries) {
+          store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
+          last = withSaved("error", undefined, saved);
+          feedback = { conflict: saved.conflict };
+          emit({ type: "task.retry", taskId: task.id, attempt, reason: saved.conflict });
+          continue;
+        }
       }
       // 作業を残せたか分からないまま、検証や再試行に進まない
       if (saved.problem || !saved.diff) return finish("error", agentFailed ? agentError : undefined);

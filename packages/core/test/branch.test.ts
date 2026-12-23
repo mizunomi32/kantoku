@@ -658,6 +658,16 @@ describe("merge がぶつかったまま終わったとき", () => {
     });
   });
 
+  test("エージェントが失敗していたら、競合が残っていてもやり直させず、両方の理由を試行に残す", async () => {
+    const t = await merge("exit 3", undefined, { retries: 1 });
+    expect(t.status).toBe("error");
+    expect(t.attempts).toHaveLength(1);
+    for (const error of [t.error, t.attempts[0]?.error]) {
+      expect(error).toContain("エージェントが終了コード 3 で終了しました");
+      expect(error).toContain("解決していない競合の印");
+    }
+  });
+
   test("ファイルを消して解決してもよい", async () => {
     expect(await merge("rm f")).toMatchObject({ status: "passed" });
     expect(await files(BRANCH)).toEqual([]);

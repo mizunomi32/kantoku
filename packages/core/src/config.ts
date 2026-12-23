@@ -62,7 +62,7 @@ const TaskEntry = z.strictObject({
   agent: AgentKind.optional(),
   /** 作業後に worktree で実行する検証コマンド。終了コード 0 で合格 */
   verify: z.string().min(1).optional(),
-  /** 検証に失敗したときの再試行回数 */
+  /** 検証に失敗したとき、または競合を解決しないまま終わったときの再試行回数 */
   retries: z.int().min(0).max(10).optional(),
   timeoutMinutes: TimeoutMinutes.optional(),
   /** このタスクだけのエージェント設定 */
