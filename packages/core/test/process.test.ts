@@ -320,6 +320,18 @@ describe("runProcess", () => {
     }
   });
 
+  test("止まったログをあきらめる知らせが例外を投げても、ログを閉じて結果を返す", async () => {
+    const log = Object.assign(new Writable({ write() {} }), {
+      bytesWritten: 0,
+      onStalled: () => {
+        throw new Error("知らせられません");
+      },
+    });
+    const res = await runProcess(sh("echo hi"), opts({ closeGraceMs: 100, openLog: () => log }));
+    expect(res.logError).toContain("進みません");
+    expect(log.destroyed).toBe(true);
+  });
+
   test("ログの書き込みが進まないまま止まったら、待ち続けずにログのエラーとして返す", async () => {
     // 読み手のいない FIFO は、開く段階で止まったままになる (止まったファイルシステムにあたる)
     const fifo = path.join(dir, "stuck.fifo");
@@ -1490,7 +1502,8 @@ describe("シグナルを送れないプロセス", () => {
     "先頭が終わったあとも、残った子が出力を書くとき",
     () => {
       /** 1 回の書き込みに 10 ミリ秒かかるログ。bytesWritten は、大きな書き込みが終わったときだけ進む */
-      const slowLog = () => {
+      const slowLog = (firstWriteMs = 10) => {
+        let ms = firstWriteMs;
         const log = Object.assign(
           new Writable({
             write(chunk: Buffer, _encoding, callback) {
@@ -1498,7 +1511,8 @@ describe("シグナルを送れないプロセス", () => {
               setTimeout(() => {
                 log.bytesWritten += chunk.length;
                 callback();
-              }, 10);
+              }, ms);
+              ms = 10;
             },
           }),
           { bytesWritten: 0 },
@@ -1508,16 +1522,26 @@ describe("シグナルを送れないプロセス", () => {
 
       test("書き続けて終わらなくても、期限の何回分かで、読むのをやめて返す", async () => {
         const pidFile = path.join(dir, "endless.pid");
+        const log = slowLog();
+        // 書き込みを待つ間に、メモリーに溜めた量の最大
+        let most = 0;
+        const write = log.write.bind(log) as (chunk: Buffer) => boolean;
+        log.write = ((chunk: Buffer) => {
+          const ok = write(chunk);
+          most = Math.max(most, log.writableLength);
+          return ok;
+        }) as typeof log.write;
         try {
           const res = await runProcess(
             sh(
               `setsid timeout 25 sh -c 'echo $$ > ${pidFile}; exec yes' & while [ ! -s ${pidFile} ]; do sleep 0.02; done`,
             ),
-            opts({ closeGraceMs: 300, openLog: slowLog }),
+            opts({ closeGraceMs: 300, openLog: () => log }),
           );
           expect(res).toMatchObject({ exitCode: 0, outputCut: true, outputCutReason: OUTPUT_CUT_REASON });
           // ログは進んでいるので、止まったことにはしない
           expect(res.logError).toBeUndefined();
+          expect(most).toBeLessThan(2 * 1024 * 1024);
         } finally {
           // 空のファイルを pid 0 (自分のグループ) と読まない
           const writer = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
@@ -1525,29 +1549,69 @@ describe("シグナルを送れないプロセス", () => {
         }
       }, 30_000);
 
-      test("イベントループが止まっている間に届いた出力を、多くても最後まで読む", async () => {
-        const flag = path.join(dir, "arrived");
-        const ready = path.join(dir, "ready");
-        const child = `while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; echo "{}"; sleep 0.1; head -c 60000 /dev/zero; echo > ${flag}; head -c 90000 /dev/zero; echo last`;
-        const res = await runProcess(
-          sh(`setsid sh -c 'echo > ${ready}; ${child}' sh $$ & while [ ! -e ${ready} ]; do sleep 0.02; done`),
-          opts({
-            closeGraceMs: 2_000,
-            openLog: slowLog,
-            // 期限を過ぎ、出力がもう届いているところまで、イベントループを止める
-            onEvent: () => {
-              const started = Date.now();
-              const cell = new Int32Array(new SharedArrayBuffer(4));
-              while (Date.now() - started < 2_100 || (!existsSync(flag) && Date.now() - started < 20_000)) {
-                Atomics.wait(cell, 0, 0, 10);
-              }
+      test("ログの書き込みが遅いだけなら、残った出力を最後まで読む", async () => {
+        // 600 KB を書くのに 4 秒ほどかかるログ。どの 1 秒の間にも、書き込みは進む
+        const log = Object.assign(
+          new Writable({
+            write(chunk: Buffer, _encoding, callback) {
+              setTimeout(() => {
+                log.bytesWritten += chunk.length;
+                callback();
+              }, chunk.length / 150);
             },
           }),
+          { bytesWritten: 0 },
+        );
+        const ready = path.join(dir, "ready");
+        const res = await runProcess(
+          sh(
+            `setsid sh -c 'echo > ${ready}; while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; head -c 600000 /dev/zero; echo last' sh $$ & while [ ! -e ${ready} ]; do sleep 0.02; done`,
+          ),
+          opts({ closeGraceMs: 1_000, openLog: () => log }),
         );
         expect(res.outputCut).toBeUndefined();
         expect(res.logError).toBeUndefined();
         expect(res.tail).toContain("last");
       }, 30_000);
+
+      test.each([
+        { name: "出力が多い", head: "", pause: "", firstWriteMs: 10 },
+        // 先頭が終わる前に始まった書き込みが、期限が来てもまだ戻らない
+        {
+          name: "ログの最初の書き込みがまだ戻らない",
+          head: "head -c 100000 /dev/zero; echo; sleep 0.3; ",
+          pause: "sleep 0.5; ",
+          firstWriteMs: 3_500,
+        },
+      ])(
+        "イベントループが止まっている間に届いた出力を、最後まで読む ($name)",
+        async ({ head, pause, firstWriteMs }) => {
+          const flag = path.join(dir, "arrived");
+          const ready = path.join(dir, "ready");
+          const child = `while kill -0 "$1" 2> /dev/null; do sleep 0.02; done; echo "{}"; sleep 0.1; head -c 60000 /dev/zero; echo > ${flag}; head -c 90000 /dev/zero; ${pause}echo last`;
+          const res = await runProcess(
+            sh(
+              `setsid sh -c 'echo > ${ready}; ${child}' sh $$ & while [ ! -e ${ready} ]; do sleep 0.02; done; ${head}`,
+            ),
+            opts({
+              closeGraceMs: 2_000,
+              openLog: () => slowLog(firstWriteMs),
+              // 期限を過ぎ、出力がもう届いているところまで、イベントループを止める
+              onEvent: () => {
+                const started = Date.now();
+                const cell = new Int32Array(new SharedArrayBuffer(4));
+                while (Date.now() - started < 2_100 || (!existsSync(flag) && Date.now() - started < 20_000)) {
+                  Atomics.wait(cell, 0, 0, 10);
+                }
+              },
+            }),
+          );
+          expect(res.outputCut).toBeUndefined();
+          expect(res.logError).toBeUndefined();
+          expect(res.tail).toContain("last");
+        },
+        30_000,
+      );
     },
   );
 

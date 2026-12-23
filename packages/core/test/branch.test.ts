@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
-import { chmod, readFile, symlink, writeFile } from "node:fs/promises";
+import { chmod, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { TaskBranch } from "../src/branch.ts";
@@ -550,8 +550,9 @@ describe("利用者の作業ツリーに触れない", () => {
   });
 
   test("worktree の索引を利用者の索引へのリンクに替えても、書き換えない", async () => {
+    // 中身は同じで日時だけが違うと、git status は、ついでに索引を書き直そうとする
     const t = await run(
-      `echo x > x; D=$(git rev-parse --git-dir); rm "$D/index"; ln -s ${q(path.join(repo, ".git", "index"))} "$D/index"`,
+      `touch -d 2001-01-01 ${q(path.join(repo, "README.md"))} README.md; echo x > x; D=$(git rev-parse --git-dir); rm "$D/index"; ln -s ${q(path.join(repo, ".git", "index"))} "$D/index"`,
     );
     await expectUntouched();
     expect(t.status).toBe("error");
@@ -639,6 +640,20 @@ describe("merge がぶつかったまま終わったとき", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  test("索引を分ける設定でも、確かめるのに使った索引のファイルを残さない", async () => {
+    // 本物の索引も分けておく。その分は、エージェントが終わる前からある
+    const before = "git config core.splitIndex true; git update-index --split-index;";
+    const list = path.join(shared, "list");
+    const t = await merge(`ls "$(git rev-parse --absolute-git-dir)" > ${q(list)}`, undefined, { before });
+    expect(t.status).toBe("error");
+    const had = (await readFile(list, "utf8")).split("\n");
+    expect(had.some((name) => name.startsWith("sharedindex."))).toBe(true);
+    const now = await readdir(await git(worktree(), ["rev-parse", "--absolute-git-dir"]));
+    expect(now.filter((name) => /^(sharedindex|kantoku-index)/.test(name) && !had.includes(name))).toEqual(
+      [],
+    );
   });
 
   describe("sparse-checkout の範囲の外でぶつかったとき", () => {
@@ -793,15 +808,78 @@ describe("merge がぶつかったまま終わったとき", () => {
   });
 });
 
-test("submodule の中だけを変えたら、コミットできない理由を書いてエラーにする", async () => {
-  const sub = await initRepo();
-  await git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub"]);
-  await git(repo, ["commit", "-qm", "add sub"]);
-  const t = await run(
-    "git -c protocol.file.allow=always submodule --quiet update --init; echo changed > sub/README.md",
-  );
-  expect(t.status).toBe("error");
-  expect(t.error).toContain("変更をコミットに入れられません (submodule の中だけの変更など)");
+describe("submodule の中を変えたとき", () => {
+  const init = "git -c protocol.file.allow=always submodule --quiet update --init";
+  const LEFT = "submodule (sub) の中に、コミットしていない変更が残っています";
+  /** sub を submodule に持たせる。prepare で、sub にするリポジトリを変えておける */
+  const addSub = async (prepare?: (sub: string) => Promise<unknown>) => {
+    const sub = await initRepo();
+    await prepare?.(sub);
+    await git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub"]);
+    await git(repo, ["commit", "-qm", "add sub"]);
+  };
+
+  test("その中だけなら、コミットできない理由を書いてエラーにする", async () => {
+    await addSub();
+    const t = await run(`${init}; echo changed > sub/README.md`);
+    expect(t.status).toBe("error");
+    expect(t.error).toContain(LEFT);
+  });
+
+  test.each([
+    ["追跡しているファイル", "README.md"],
+    ["新しいファイル", "new"],
+  ])("ほかの変更もあれば、それはコミットして、検証も再試行もせずにエラーにする (%s)", async (_, name) => {
+    await addSub();
+    const verified = path.join(shared, "verified");
+    const t = await run(`${init}; echo a > a; echo changed > sub/${name}`, {
+      verify: `touch ${q(verified)}`,
+      retries: 1,
+    });
+    expect(t.status).toBe("error");
+    expect(t.error).toContain(LEFT);
+    expect(t.error).toContain(worktree());
+    expect(t.attempts).toHaveLength(1);
+    expect(existsSync(verified)).toBe(false);
+    expect(await git(repo, ["show", `${BRANCH}:a`])).toBe("a");
+  });
+
+  test("リンクの先を変えたことも、先のファイルの中身が元のリンクと同じ形でも、見落とさない", async () => {
+    await addSub(async (sub) => {
+      await symlink("a", path.join(sub, "l"));
+      await writeFile(path.join(sub, "t"), "a");
+      await git(sub, ["add", "-A"]);
+      await git(sub, ["commit", "-qm", "link"]);
+    });
+    const t = await run(`${init}; ln -sfn t sub/l`);
+    expect(t.status).toBe("error");
+    expect(t.error).toContain(LEFT);
+  });
+
+  test.each([
+    ["初期化していない", "true"],
+    ["初期化しただけ", init],
+    ["無視するファイルだけができた", `${init}; echo x > sub/x.o`],
+    [
+      "中でコミットした",
+      `${init}; cd sub; git config user.name t; git config user.email t@example.com; ${commit("s")}; cd ..`,
+    ],
+    [
+      "取り出しただけで変更とみなされるファイルがある",
+      `${init}; touch -d 2001-01-01 sub/crlf; git -C sub status --short | grep -q crlf`,
+    ],
+  ])("残した変更がなければ、これまでどおり成功にする (%s)", async (_, agent) => {
+    await addSub(async (sub) => {
+      await writeFile(path.join(sub, ".gitignore"), "*.o\n");
+      await writeFile(path.join(sub, "crlf"), "a\r\n");
+      await git(sub, ["add", "-A"]);
+      await git(sub, ["commit", "-qm", "files"]);
+      await writeFile(path.join(sub, ".gitattributes"), "crlf text\n");
+      await git(sub, ["add", ".gitattributes"]);
+      await git(sub, ["commit", "-qm", "attributes"]);
+    });
+    expect(await run(`echo a > a; ${agent}`, { verify: "true" })).toMatchObject({ status: "passed" });
+  });
 });
 
 describe("確かめている間に、ほかのプロセスが動かしたとき", () => {
