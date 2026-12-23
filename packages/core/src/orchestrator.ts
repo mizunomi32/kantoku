@@ -334,6 +334,28 @@ async function skippedVerify(
   };
 }
 
+/**
+ * 試行をエラーにする理由 (error) がもう決まっているときに、それまでの変更をコミットして結果を作る。
+ * ここで git が失敗しても、先に起きたこと (止められないプロセスの pid など) を隠さないよう、理由に続けて書く。
+ * diff は、これより前に数えた差分。数え直せなければ、これをそのまま使う
+ */
+async function saveAfterFailure(
+  error: string,
+  worktree: string,
+  baseCommit: string,
+  message: string,
+  diff?: DiffStat,
+): Promise<TaskResult> {
+  let latest = diff;
+  let reason = error;
+  try {
+    if ((await commitAll(worktree, message)) || !latest) latest = await diffStat(worktree, baseCommit);
+  } catch (e) {
+    reason = `${error}。変更のコミットか差分の集計に失敗しました: ${messageOf(e)}`;
+  }
+  return { status: "error", ...(latest ? { diff: latest } : {}), error: reason };
+}
+
 /** worktree の HEAD。worktree がなければ undefined */
 async function headCommit(worktree: string): Promise<string | undefined> {
   try {
@@ -388,7 +410,8 @@ function joinReasons(...reasons: (string | undefined)[]): string | undefined {
 }
 
 /**
- * プロセスの結果をそのまま信じられないときのエラー。プロセスを記録できなかったとき、出力を最後まで読めなかったとき、
+ * プロセスの結果をそのまま信じられないときのエラー。プロセスを記録できなかったとき、
+ * 止めたことを確かめられないプロセスが残ったとき、出力を最後まで読めなかったとき、
  * ログが欠けたことを記録できなかったとき。
  * ログの書き込みに失敗しただけ (logError) で、そのことを記録できていれば、出力は読めているので結果はそのまま使い、
  * ここには含めない。
@@ -402,6 +425,8 @@ function ioFailure(res: ProcessResult): string | undefined {
   const unrecorded = res.logRecordError !== undefined;
   return joinReasons(
     res.recordError ? `プロセスを記録できません: ${res.recordError}` : undefined,
+    // まだ動いていて、worktree への書き込みを続けているかもしれない
+    res.unstopped ? `プロセスを止められません: ${res.unstopped}` : undefined,
     // 読むのをやめた原因 (出力を開いたまま残った子) を書く
     cause ? `出力を最後まで読めません: ${cause}` : undefined,
     // ログの書き込みの失敗は、それだけで記録もできていれば試行の結果を変えないので、ここには出てこない。
@@ -799,13 +824,14 @@ class TaskRunner {
       }
 
       // 時間切れや中断のときも、途中までの変更は残しておく
-      await commitAll(worktree, `kantoku: ${task.id} (attempt ${attempt})`);
-      let diff = await diffStat(worktree, baseCommit);
-
+      const agentCommit = `kantoku: ${task.id} (attempt ${attempt})`;
       if (agentIoError) {
+        const result = await saveAfterFailure(agentIoError, worktree, baseCommit, agentCommit);
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
-        return { status: "error", diff, error: agentIoError };
+        return result;
       }
+      await commitAll(worktree, agentCommit);
+      let diff = await diffStat(worktree, baseCommit);
       // git の操作を待っている間に中断されることもある
       if (agentRes.aborted || opts.signal?.aborted) {
         store.updateAttempt(runId, task.id, attempt, { endedAt: now() });
@@ -837,16 +863,18 @@ class TaskRunner {
             )
           : await runProcess({ command: task.verify, args: [], shell: true }, procOpts(attempt, "verify"));
       // 失敗の理由はここで一度だけ決め、試行の履歴と最終の結果に同じものを使う。
-      // 記録の失敗と、出力を最後まで読めなかったことがいちばん優先で、次が中断、その次が残った子による不合格
+      // 起動や記録の失敗、止められないプロセス、出力を最後まで読めなかったことがいちばん優先で、次が中断、その次が残った子による不合格
       // 時間切れ (締切を過ぎて起動しなかったときを含む) と重なったら、その理由も残す
-      // 起動の失敗と重なったら、エージェントのときと同じく、それも残す
-      const verifyIoError = ioFailure(verifyRes)
-        ? joinReasons(
-            verifyRes.timedOut ? verifyTimeLimitReason : undefined,
-            verifyRes.spawnError ? `検証コマンドを起動できません: ${verifyRes.spawnError}` : undefined,
-            ioFailure(verifyRes),
-          )
-        : undefined;
+      // 起動できなかったときは検証していないので、エージェントのときと同じくエラーにする (不合格として再試行しない)
+      const verifyIoFailure = ioFailure(verifyRes);
+      const verifyIoError =
+        verifyIoFailure || verifyRes.spawnError
+          ? joinReasons(
+              verifyRes.timedOut ? verifyTimeLimitReason : undefined,
+              verifyRes.spawnError ? `検証コマンドを起動できません: ${verifyRes.spawnError}` : undefined,
+              verifyIoFailure,
+            )
+          : undefined;
       const verifyAborted = verifyRes.aborted || opts.signal?.aborted === true;
       const strayFailed =
         !verifyIoError &&
@@ -865,11 +893,10 @@ class TaskRunner {
       });
       // 検証がファイルを書き換えることもある (フォーマッターなど)。
       // 合格した内容とブランチを一致させ、中断や時間切れのときも変更を残すため、ここでもコミットする
-      if (await commitAll(worktree, `kantoku: ${task.id} (attempt ${attempt}, verify)`)) {
-        diff = await diffStat(worktree, baseCommit);
-      }
+      const verifyCommit = `kantoku: ${task.id} (attempt ${attempt}, verify)`;
+      if (verifyIoError) return saveAfterFailure(verifyIoError, worktree, baseCommit, verifyCommit, diff);
+      if (await commitAll(worktree, verifyCommit)) diff = await diffStat(worktree, baseCommit);
 
-      if (verifyIoError) return { status: "error", diff, error: verifyIoError };
       // 検証のあとのコミットや差分の計算を待つ間に中断されることもあるので、いまの状態も読み直す
       if (verifyAborted || opts.signal?.aborted) return { status: "interrupted", diff };
       // 先頭が成功で終わっても、残っていた子を止めたなら、子に任せた検証は最後まで行われていない
