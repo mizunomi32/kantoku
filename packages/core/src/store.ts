@@ -317,7 +317,7 @@ export class Store {
     const childPids = this.db.prepare(
       "SELECT pid FROM attempts WHERE run_id = ? AND ended_at IS NULL AND pid IS NOT NULL",
     );
-    const closed: string[] = [];
+    const stopped: string[] = [];
     for (const r of running) {
       const runId = str(r.id) as string;
       const pid = num(r.pid);
@@ -325,8 +325,14 @@ export class Store {
       const children = (childPids.all(runId) as Row[]).map((a) => num(a.pid) as number);
       // 起動しかけで pid が分からないものは、動いているかもしれないので残す
       if (children.some((pgid) => pgid === PID_SPAWNING || isGroupAlive(pgid))) continue;
-      if (this.closeRun(runId, endedAt, { recovered: true })) closed.push(runId);
+      stopped.push(runId);
     }
+    if (!stopped.length) return [];
+    // まとめて閉じる。途中で失敗したときに一部だけを閉じると、閉じた実行の ID を呼び出し側に返せない
+    let closed: string[] = [];
+    this.transaction(() => {
+      closed = stopped.filter((runId) => this.closeRunRows(runId, endedAt, true));
+    });
     return closed;
   }
 
@@ -360,24 +366,29 @@ export class Store {
   closeRun(runId: string, endedAt: string, opts: { recovered?: boolean } = {}): boolean {
     let closed = false;
     this.transaction(() => {
-      const run = this.db
-        .prepare(
-          `UPDATE runs SET status = 'interrupted', ended_at = :endedAt, recovered_at = :recoveredAt
-           WHERE id = :runId AND status = 'running'`,
-        )
-        .run({ runId, endedAt, recoveredAt: opts.recovered ? endedAt : null });
-      closed = Number(run.changes) > 0;
-      if (!closed) return;
-      this.db
-        .prepare("UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL")
-        .run({ runId, endedAt });
-      this.db
-        .prepare(
-          "UPDATE tasks SET status = 'interrupted' WHERE run_id = :runId AND status IN ('pending', 'running', 'verifying')",
-        )
-        .run({ runId });
+      closed = this.closeRunRows(runId, endedAt, opts.recovered === true);
     });
     return closed;
+  }
+
+  /** closeRun の本体。トランザクションの中で呼ぶ */
+  private closeRunRows(runId: string, endedAt: string, recovered: boolean): boolean {
+    const run = this.db
+      .prepare(
+        `UPDATE runs SET status = 'interrupted', ended_at = :endedAt, recovered_at = :recoveredAt
+         WHERE id = :runId AND status = 'running'`,
+      )
+      .run({ runId, endedAt, recoveredAt: recovered ? endedAt : null });
+    if (Number(run.changes) === 0) return false;
+    this.db
+      .prepare("UPDATE attempts SET ended_at = :endedAt WHERE run_id = :runId AND ended_at IS NULL")
+      .run({ runId, endedAt });
+    this.db
+      .prepare(
+        "UPDATE tasks SET status = 'interrupted' WHERE run_id = :runId AND status IN ('pending', 'running', 'verifying')",
+      )
+      .run({ runId });
+    return true;
   }
 
   updateTask(

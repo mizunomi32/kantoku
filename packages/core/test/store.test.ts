@@ -253,6 +253,27 @@ describe("Store", () => {
       expect(store.getRun("done")?.recoveredAt).toBeUndefined();
     });
 
+    test("途中で失敗したら、どの実行も片付けない", () => {
+      const store = open();
+      seed(store, "first", "2026-12-20T10:00:00.000Z", 111);
+      seed(store, "second", "2026-12-20T10:00:00.000Z", 111);
+      store.db.exec(`
+        CREATE TRIGGER fail_second BEFORE UPDATE ON runs WHEN OLD.id = 'second'
+        BEGIN SELECT RAISE(ABORT, 'disk full'); END
+      `);
+      const recover = () =>
+        store.recoverInterrupted(
+          endedAt,
+          () => false,
+          () => false,
+        );
+      expect(recover).toThrow("disk full");
+      expect(store.getRun("first")?.status).toBe("running");
+      // 書けるようになれば、すべてまとめて片付け、すべて返す
+      store.db.exec("DROP TRIGGER fail_second");
+      expect(recover().sort()).toEqual(["first", "second"]);
+    });
+
     test("プロセスがもう動いていない実行と、その終わっていないタスク・試行を interrupted にする", () => {
       const store = open();
       seed(store, "dead", "2026-12-20T10:00:00.000Z", 111);

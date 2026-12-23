@@ -2,6 +2,7 @@ import { Store } from "@kantoku/core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { type Daemon, startDaemon } from "../src/daemon.ts";
 import { type DaemonInfo, readDaemonFile } from "../src/daemon-file.ts";
+import { RunManager } from "../src/manager.ts";
 import { deadPid, initRepo } from "./helpers.ts";
 
 /** daemon.json を書いたあと、起動処理を先に進めずに待たせる。ふだんは一瞬の、公開から復旧までの間を広げる */
@@ -85,7 +86,8 @@ describe("公開してから復旧が終わるまで", () => {
     const recover = vi.spyOn(Store.prototype, "recoverInterrupted").mockImplementation(() => {
       throw new Error("db broken");
     });
-    const create = vi.spyOn(Store.prototype, "createRun");
+    // 実行の記録 (createRun) は投入のあとで遅れて行われるので、投入そのものを見る
+    const submit = vi.spyOn(RunManager.prototype, "submit");
     try {
       const { url, auth } = await published();
       const res = fetch(`${url}/api/runs`, {
@@ -109,10 +111,10 @@ describe("公開してから復旧が終わるまで", () => {
           body: { error: { code: "daemon_start_failed", message: expect.any(String) } },
         });
       }
-      expect(create).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
     } finally {
       recover.mockRestore();
-      create.mockRestore();
+      submit.mockRestore();
     }
   });
 });
