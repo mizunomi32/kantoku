@@ -73,11 +73,11 @@ export function daemonLockPath(repo: string): string {
   return path.join(kantokuDir(repo), DAEMON_LOCK);
 }
 
-/** daemon.lock だけに問題があるときの直し方 */
+/** daemon.lock だけに問題があるときの直し方。ほかのプロセスがロックしていると分かっているときは、使わない */
 export const DAEMON_LOCK_ADVICE =
   "  このファイルを開いているプロセスがなければ、.kantoku/daemon.lock を消してかまいません（次の起動が作り直します）。\n" +
   "  消す前に、sudo fuser .kantoku/daemon.lock などで、daemon が動いていないことを確かめてください" +
-  "（ほかの利用者のプロセスは、root でないと見えません）";
+  "（ほかの利用者のプロセスは、root でないと見えません。別のコンテナのプロセスは、その中かホストでないと見えません）";
 
 /**
  * daemon.lock をロックできなかった (ほかが持っているのではなく、開けない・書けない・SQLite のファイルではない)。

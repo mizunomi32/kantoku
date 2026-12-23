@@ -163,11 +163,15 @@ describe("kantoku close", () => {
       const lock = await seedDaemon(OTHER);
       try {
         await rm(daemonFilePath(repo));
-        expect(await force()).toMatchObject({
+        const res = await force();
+        expect(res).toMatchObject({
           code: 1,
           status: "running",
           stderr: expect.stringContaining("まだ動いているかもしれないので、閉じません"),
         });
+        // 持っているものがいると分かっているので、ロックを消すようには言わない (消すと、二重に起動できてしまう)
+        expect(res.stderr).toContain(".kantoku/daemon.lock は消さないでください");
+        expect(res.stderr).not.toContain("消してかまいません");
         // daemon が動かしていた実行でなければ、ロックは関係がない
         openStore(repo).db.prepare("UPDATE runs SET daemon_lock = NULL").run();
         expect(await force()).toMatchObject({ code: 0, status: "interrupted" });
@@ -186,7 +190,7 @@ describe("kantoku close", () => {
       expect(await force()).toMatchObject({
         code: 1,
         status: "running",
-        stderr: expect.stringContaining("sudo fuser .kantoku/daemon.lock"),
+        stderr: expect.stringContaining(".kantoku/daemon.lock を消してかまいません"),
       });
       await rm(daemonLockPath(repo));
       expect(await force()).toMatchObject({ code: 0, status: "interrupted" });

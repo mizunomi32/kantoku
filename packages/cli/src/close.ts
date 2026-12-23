@@ -31,21 +31,29 @@ function sameProcess(run: ProcessMark = {}, daemon: ProcessMark): "yes" | "no" |
  * - "yes": 動かしている。daemon.json の pid が同じで、その daemon のプロセスの実行で、daemon が動いている。
  *   プロセスを見分ける値がそろっていれば、それだけで決める。そろっていなければ、daemon の起動より後に登録されたものとする
  *   (daemon は、自分より前に登録された実行を動かしていることはない。pid が同じでも、前の代のもの)
- * - "unsure": daemon.lock から、動いている daemon がいないとは言えず、この実行を動かしているかもしれない
+ * - "held": daemon.lock を持つものがいて、この実行を動かしているかもしれないが、daemon.json がないので分からない
+ * - "unreadable": daemon.lock を読めないので、この実行を動かしている daemon がいるかもしれない
  * - "no": そうは言えない。前の代の daemon のものか、daemon ではないものが動かしていた (動いていないという意味ではない)
  *
  * つながらないことは、動いていない証拠にしない。起動 ID やネットワークの名前空間が違う、アドレスがこのマシンのものと
  * 確かめられない、応答しない daemon も、動いていれば daemon.lock を持っている。マシンの再起動の前のものなら、ロックは外れている。
  * つないで確かめるのは、ロックを持たない前の版の daemon のため
  */
-async function daemonRuns(repo: string, run: RunRecord, io: Io): Promise<"yes" | "no" | "unsure"> {
+async function daemonRuns(
+  repo: string,
+  run: RunRecord,
+  io: Io,
+): Promise<"yes" | "no" | "held" | "unreadable"> {
   const { daemonLockHeld, daemonLockPath, readDaemonFile } = await import("@kantoku/daemon");
   const info = await readDaemonFile(repo).catch(() => undefined);
   const held = daemonLockHeld(repo);
   // ファイルがなければ、ロックしているものもいない (または、消されていて分からない)。あるのに読めないなら、持ち主がいるかもしれない
-  const maybeHeld = held ?? existsSync(daemonLockPath(repo));
+  const unreadable = held === undefined && existsSync(daemonLockPath(repo));
   // daemon.json が消えたか読めない。ロックの持ち主が、この実行を動かした daemon か、そのあとのものかは分からない
-  if (!info) return maybeHeld && run.executor?.daemonLock !== undefined ? "unsure" : "no";
+  if (!info) {
+    if (run.executor?.daemonLock === undefined) return "no";
+    return held ? "held" : unreadable ? "unreadable" : "no";
+  }
   if (info.pid !== run.pid) return "no";
   const same = sameProcess(run.executor, info);
   // 別のコンテナの、同じ pid のものが動かしていた (kantoku run --local など)
@@ -57,7 +65,7 @@ async function daemonRuns(repo: string, run: RunRecord, io: Io): Promise<"yes" |
   const healthTimeoutMs = io.timing?.healthTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const { client } = await findDaemon(repo, { ...io, timing: { ...io.timing, healthTimeoutMs } });
   if (client) return "yes";
-  return maybeHeld ? "unsure" : "no";
+  return unreadable ? "unreadable" : "no";
 }
 
 /** 確かめられなかったこと。空なら、もう何も動いていないと言える */
@@ -121,11 +129,21 @@ export async function closeRun(opts: {
     );
     return 1;
   }
-  if (daemon === "unsure") {
+  if (daemon === "held") {
+    // 持っているものがいるので、ファイルを消すようには決して言わない (消すと、二重に起動でき、動いている実行も閉じられる)
+    err(
+      `実行 ${shown} を動かしている daemon が、まだ動いているかもしれないので、閉じません（--force でも閉じません）。\n` +
+        "  .kantoku/daemon.lock をほかのプロセスがロックしていますが、.kantoku/daemon.json がないか読み取れないので、どの daemon かを確かめられません。\n" +
+        "  sudo fuser .kantoku/daemon.lock などで、このファイルを開いているプロセスを探し、daemon であることを確かめて止めてから、やり直してください。\n" +
+        "  見つからなければ、別のコンテナで動いています（ここからは見えません）。.kantoku/daemon.lock は消さないでください\n",
+    );
+    return 1;
+  }
+  if (daemon === "unreadable") {
     const { DAEMON_LOCK_ADVICE } = await import("@kantoku/daemon");
     err(
       `実行 ${shown} を動かしている daemon が、まだ動いているかもしれないので、閉じません（--force でも閉じません）。\n` +
-        "  .kantoku/daemon.lock をほかのプロセスがロックしているか、このファイルを読めないので、確かめられません。\n" +
+        "  .kantoku/daemon.lock を読めないので、確かめられません。\n" +
         "  kantoku daemon status で確かめ、daemon を止めるか、.kantoku/daemon.lock を直してから、やり直してください。\n" +
         `${DAEMON_LOCK_ADVICE}\n`,
     );
