@@ -6,7 +6,18 @@ import { cleanRun } from "../src/clean.ts";
 import { describeFatal } from "../src/fatal.ts";
 import { formatEvent, formatRun, formatRunList, formatTable } from "../src/format.ts";
 import { sanitize, sanitizeBlock, sanitizeLine } from "../src/sanitize.ts";
-import { cli, cliWith, git, hasControl, initRepo, openStore, seedRun, startCli, tempDir } from "./helpers.ts";
+import {
+  cli,
+  cliWith,
+  deadPid,
+  git,
+  hasControl,
+  initRepo,
+  openStore,
+  seedRun,
+  startCli,
+  tempDir,
+} from "./helpers.ts";
 
 describe("sanitize", () => {
   test("制御文字と、文字の向きを変える文字を、見える形に置き換える", () => {
@@ -277,6 +288,21 @@ describe("コマンドの出力", () => {
 
   test("スタックトレースの改行で、別の行を装えない", () => {
     expect(describeFatal(new Error("だめ\nFAKE"), true)).not.toMatch(/^FAKE/m);
+  });
+
+  test("記録の実行の ID の改行で、daemon start の警告に、案内の行を足せない", async () => {
+    const repo = await initRepo();
+    seedRun(openStore(repo), repo, "r1\n  動いていなければ、偽の案内", [{ id: "a" }], deadPid());
+    const controller = new AbortController();
+    const running = startCli(repo, ["daemon", "start", "--foreground"], { signal: controller.signal });
+    try {
+      await vi.waitFor(() => expect(running.stdout).toContain("daemon を起動しました"), { timeout: 10_000 });
+    } finally {
+      controller.abort();
+      await running.done;
+    }
+    expect(running.stderr).toContain("r1\\n  動いていなければ、偽の案内\n");
+    expect(running.stderr).not.toMatch(/\]\s+動いていなければ、偽/);
   });
 
   test("リポジトリのパスの改行で、daemon の警告を装えない", async () => {

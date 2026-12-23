@@ -42,6 +42,9 @@ export interface DaemonOptions {
   killGraceMs?: number;
 }
 
+/** 値の改行を見える形にする。伝える文の中で、daemon の別の行を装えないように */
+const oneLine = (value: unknown) => String(value).replaceAll("\n", "\\n");
+
 /**
  * daemon は止めたが、記録を閉じられなかった実行がある (DB がロックされたまま、ディスクの不足など)。
  * プロセスは止め終えていて、残ったのは「実行中」の記録だけ。次に起動した daemon が閉じる (もう動いていないと確かめられれば) か、kantoku close で閉じる
@@ -50,7 +53,7 @@ export class RunsNotClosedError extends Error {
   readonly runIds: readonly string[];
   constructor(runIds: readonly string[]) {
     super(
-      `次の実行の記録を閉じられませんでした（「実行中」のまま残っています）: ${runIds.join(", ")}\n` +
+      `次の実行の記録を閉じられませんでした（「実行中」のまま残っています）: ${oneLine(runIds.join(", "))}\n` +
         "  次に起動した daemon が、もう動いていないと確かめられれば片付けます。残ったときは、kantoku close <runId> で閉じてください",
     );
     this.name = "RunsNotClosedError";
@@ -187,7 +190,8 @@ async function startOwned(
       maxAgents,
       executor: ownExecutorMark(lock.id),
       onEvent: (e) => hub.publish(e),
-      onError: (runId, e) => log(`実行 ${runId} がエラーで終わりました: ${(e as Error)?.message ?? e}`),
+      onError: (runId, e) =>
+        log(`実行 ${oneLine(runId)} がエラーで終わりました: ${oneLine((e as Error)?.message ?? e)}`),
       ...(opts.adapters ? { adapters: opts.adapters } : {}),
       ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
     });
@@ -203,7 +207,9 @@ async function startOwned(
       events: hub,
       info: { version: VERSION, repo, pid: process.pid },
       ...(opts.streamLimits ? { streamLimits: opts.streamLimits } : {}),
-      logError: (e) => log(`API でエラーが起きました: ${(e as Error)?.stack ?? e}`),
+      // スタックトレースは複数行。daemon の案内 (2 文字の字下げ) と見分けられるよう、続きの行を深く下げる
+      logError: (e) =>
+        log(`API でエラーが起きました: ${String((e as Error)?.stack ?? e).replaceAll("\n", "\n      ")}`),
     });
     const httpServer = createAdaptorServer({
       fetch: async (req, env) =>
@@ -237,7 +243,7 @@ async function startOwned(
     const recovered = store.recoverInterrupted(new Date().toISOString(), undefined, undefined, view);
     if (recovered.length) {
       log(
-        `前の daemon が止まったままだった実行を interrupted にしました: ${recovered.join(", ")}\n` +
+        `前の daemon が止まったままだった実行を interrupted にしました: ${oneLine(recovered.join(", "))}\n` +
           "  エージェントのプロセスが残っていることがあります。必要なら確かめて止めてください" +
           "（kantoku clean は、worktree を使っているプロセスが見つかるか、いないことを確かめられないときは、--force なしでは消しません）",
       );
@@ -246,7 +252,7 @@ async function startOwned(
     const doubtful = store.runningRuns().filter((run) => sightExecutor(run, view).state !== "alive");
     if (doubtful.length) {
       log(
-        `「実行中」と記録されていて、もう動いていないとは確かめられない実行が残っています: ${doubtful.map((r) => r.id).join(", ")}\n` +
+        `「実行中」と記録されていて、もう動いていないとは確かめられない実行が残っています: ${oneLine(doubtful.map((r) => r.id).join(", "))}\n` +
           "  エージェントのプロセスが残っているか、別のコンテナなど、ここからは見えない場所で動いているかもしれないので、そのままにしました。\n" +
           "  動いていなければ、kantoku close <runId> で閉じられます（確かめられなかったことを表示します）",
       );
@@ -279,7 +285,7 @@ async function startOwned(
           if (left.length) throw new RunsNotClosedError(left);
         } catch (e) {
           // 伝えるのは実行の停止の失敗 (記録を閉じられなかったことを含む)。daemon.json も消せなければ、それはログに残す
-          await withdraw().catch((failed: Error) => log(failed.message));
+          await withdraw().catch((failed: Error) => log(oneLine(failed.message)));
           throw e;
         }
         await withdraw();
@@ -294,7 +300,8 @@ async function startOwned(
     if (server?.listening) await closeServer(server);
     store.close();
     // 公開したあとの失敗 (復旧の書き込みなど) では、自分の daemon.json を残さない
-    if (published) await removeDaemonFile(repo, published).catch((failed: Error) => log(failed.message));
+    if (published)
+      await removeDaemonFile(repo, published).catch((failed: Error) => log(oneLine(failed.message)));
     throw e;
   }
 }

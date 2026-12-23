@@ -1176,8 +1176,7 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
     ...(opts.host !== undefined ? { host: opts.host } : {}),
     ...(opts.port !== undefined ? { port: opts.port } : {}),
     ...(opts.maxAgents !== undefined ? { maxAgents: opts.maxAgents } : {}),
-    // エラーの文の改行で、別の警告を装えないよう、続きの行は必ず字下げする
-    log: (m) => io.stderr(logLine(m.replace(/\n(?=\S)/g, "\n    "))),
+    log: (m) => io.stderr(logLine(m)),
   });
   // 止める合図は、起動の途中から daemon が自分で受ける (1 度目で実行を止めて終わり、2 度目でエージェントを強制終了する)。
   // 呼び出し側の処理を外すのは、付け終えてから。処理のない間があると、PID 1 ではシグナルが失われ、それ以外では既定の動作で落ちる
