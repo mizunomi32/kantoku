@@ -1,11 +1,12 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
-import { parseConfig, type RunConfig, type RunRecord, type RunSummary } from "@kantoku/core";
+import { parseConfig, type RunRecord, type RunSummary } from "@kantoku/core";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { bearerAuth } from "hono/bearer-auth";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
+import type { z } from "zod";
 import { apiError } from "./errors.ts";
 import {
   attemptFinished,
@@ -28,10 +29,12 @@ import {
   isIdempotencyKey,
   MAX_PENDING_EVENTS,
   MAX_SUBMIT_BYTES,
+  parseBody,
   parseLastEventId,
-  parseSubmitBody,
+  RerunBody,
   type RunControl,
-  type SubmitBody,
+  rerunDigest,
+  SubmitBody,
   submissionDigest,
   submitRejection,
 } from "./runs.ts";
@@ -40,7 +43,8 @@ import { type StreamLimits, StreamSlots, watchConnection } from "./streams.ts";
 /** 実行の記録のうち、API が読むもの。daemon は core の Store をそのまま渡す */
 export interface RunReader {
   listRuns(limit?: number): RunSummary[];
-  getRun(runId: string): RunRecord | undefined;
+  /** details なら、再実行できるかと、タスクごとのプロンプトと検証コマンドも入れる */
+  getRun(runId: string, opts?: { details?: boolean }): RunRecord | undefined;
 }
 
 /** daemon が API に渡すもの。api は daemon の実装には依存しない */
@@ -86,25 +90,65 @@ type AppEnv = { Variables: { authenticated: true; scope: TokenScope } };
 const READ_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD"]);
 
 /**
- * POST /api/runs の本文を読んで検証する。hono の validator は JSON として読めない本文で HTTPException を
- * 投げるので使わず、ここで 400 にする。型は validator と同じ形で付け、hc から型付きで呼べるようにする
+ * POST の本文を読んで検証する。hono の validator は JSON として読めない本文で HTTPException を
+ * 投げるので使わず、ここで 400 にする。型は validator と同じ形で付け、hc から型付きで呼べるようにする。
+ * empty は、本文がないときに使う値
  */
-const submitBody: MiddlewareHandler<
-  AppEnv,
-  string,
-  { in: { json: SubmitBody }; out: { json: SubmitBody } }
-> = async (c, next) => {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(await c.req.text());
-  } catch {
-    return c.json(apiError("invalid_request", "本文を JSON として読めません"), 400);
+const jsonBody =
+  <T>(
+    schema: z.ZodType<T>,
+    empty?: T,
+  ): MiddlewareHandler<AppEnv, string, { in: { json: T }; out: { json: T } }> =>
+  async (c, next) => {
+    let raw: unknown;
+    try {
+      const text = await c.req.text();
+      raw = text === "" && empty !== undefined ? empty : JSON.parse(text);
+    } catch {
+      return c.json(apiError("invalid_request", "本文を JSON として読めません"), 400);
+    }
+    const parsed = parseBody(schema, raw);
+    if ("error" in parsed) return c.json(apiError("invalid_request", parsed.error), 400);
+    c.req.addValidatedData("json", parsed.data as object);
+    return next();
+  };
+
+const submitLimit = bodyLimit({
+  maxSize: MAX_SUBMIT_BYTES,
+  onError: (c) =>
+    c.json(apiError("payload_too_large", `本文は ${MAX_SUBMIT_BYTES} バイト以内にしてください`), 413),
+});
+
+/**
+ * Idempotency-Key を確かめる。
+ * 空のヘッダーも「付いていない」とは扱わない (付けたつもりの相手に、二重の登録をさせないため)
+ */
+const idempotencyKey: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const key = c.req.header("Idempotency-Key");
+  if (key !== undefined && !isIdempotencyKey(key)) {
+    return c.json(
+      apiError("invalid_request", "Idempotency-Key は、英数字と - _ の 16〜128 文字にしてください"),
+      400,
+    );
   }
-  const parsed = parseSubmitBody(raw);
-  if ("error" in parsed) return c.json(apiError("invalid_request", parsed.error), 400);
-  c.req.addValidatedData("json", parsed.data);
   return next();
 };
+
+/** 登録した結果の応答。投入と再実行で同じ */
+async function registered(
+  c: Context<AppEnv>,
+  register: () => Promise<{ runId: string; replayed?: boolean }>,
+) {
+  try {
+    const { runId, replayed } = await register();
+    if (replayed) c.header("Idempotency-Replayed", "true");
+    return c.json({ runId }, 202);
+  } catch (e) {
+    const rejection = submitRejection(e);
+    if (!rejection) throw e;
+    return c.json(apiError(rejection.code, rejection.message), rejection.status);
+  }
+}
 
 /** SSE を返すルートを GET 以外で呼ばれたときの説明 */
 const SSE_GET_ONLY = "イベントの流れは GET で受け取ってください";
@@ -256,57 +300,39 @@ export function createApp(deps: ApiDeps) {
     })
     .get("/runs/:runId", (c) => {
       const runId = c.req.param("runId");
-      const run = deps.store.getRun(runId);
+      const run = deps.store.getRun(runId, { details: true });
       if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
       return c.json({ run }, 200);
     })
     // 実行を投入する。記録を作った時点で実行 ID を返し、実行は裏で進む。
     // Idempotency-Key が前の投入と同じなら、新しく登録せずに前の実行 ID を返す (Idempotency-Replayed: true を付ける)
-    .post(
-      "/runs",
-      bodyLimit({
-        maxSize: MAX_SUBMIT_BYTES,
-        onError: (c) =>
-          c.json(apiError("payload_too_large", `本文は ${MAX_SUBMIT_BYTES} バイト以内にしてください`), 413),
-      }),
-      submitBody,
-      async (c) => {
-        const body = c.req.valid("json");
-        // 空のヘッダーも「付いていない」とは扱わない (付けたつもりの相手に、二重の登録をさせないため)
-        const key = c.req.header("Idempotency-Key");
-        if (key !== undefined && !isIdempotencyKey(key)) {
-          return c.json(
-            apiError("invalid_request", "Idempotency-Key は、英数字と - _ の 16〜128 文字にしてください"),
-            400,
-          );
-        }
-        const repo = deps.info.repo;
-        let config: RunConfig;
-        try {
-          // タスクファイルの中の相対パス (repo) は、baseDir か、なければ担当リポジトリを基準に解決する。
-          // 解決した先が担当と違うリポジトリなら、submit が断る
-          config = parseConfig(body.config, body.baseDir ?? repo);
-        } catch (e) {
-          const rejection = submitRejection(e);
-          if (!rejection) throw e;
-          return c.json(apiError(rejection.code, rejection.message), rejection.status);
-        }
+    .post("/runs", submitLimit, jsonBody(SubmitBody), idempotencyKey, (c) => {
+      const body = c.req.valid("json");
+      const key = c.req.header("Idempotency-Key");
+      const repo = deps.info.repo;
+      return registered(c, async () => {
+        // タスクファイルの中の相対パス (repo) は、baseDir か、なければ担当リポジトリを基準に解決する。
+        // 解決した先が担当と違うリポジトリなら、submit が断る
+        let config = parseConfig(body.config, body.baseDir ?? repo);
         if (body.concurrency !== undefined) config = { ...config, concurrency: body.concurrency };
-        const taskFile = path.resolve(repo, body.taskFile ?? "(api)");
-        try {
-          const { runId, replayed } = await deps.runs.submit(config, {
-            taskFile,
-            ...(key !== undefined ? { submission: { key, digest: submissionDigest(body) } } : {}),
-          });
-          if (replayed) c.header("Idempotency-Replayed", "true");
-          return c.json({ runId }, 202);
-        } catch (e) {
-          const rejection = submitRejection(e);
-          if (!rejection) throw e;
-          return c.json(apiError(rejection.code, rejection.message), rejection.status);
-        }
-      },
-    )
+        return deps.runs.submit(config, {
+          taskFile: path.resolve(repo, body.taskFile ?? "(api)"),
+          ...(key !== undefined ? { submission: { key, digest: submissionDigest(body) } } : {}),
+        });
+      });
+    })
+    // 終わった実行を、記録に残した設定でもう一度動かす。元の実行は変えない。応答と Idempotency-Key の扱いは、投入と同じ
+    .post("/runs/:runId/rerun", submitLimit, jsonBody<RerunBody>(RerunBody, {}), idempotencyKey, (c) => {
+      const runId = c.req.param("runId");
+      const body = c.req.valid("json");
+      const key = c.req.header("Idempotency-Key");
+      return registered(c, () =>
+        deps.runs.rerun(runId, {
+          ...(body.tasks ? { tasks: body.tasks } : {}),
+          ...(key !== undefined ? { submission: { key, digest: rerunDigest(runId, body) } } : {}),
+        }),
+      );
+    })
     // 実行を取り消す。止まるのを待たずに返す。進み具合は /api/events か /api/runs/:runId で見る
     .post("/runs/:runId/cancel", (c) => {
       const runId = c.req.param("runId");

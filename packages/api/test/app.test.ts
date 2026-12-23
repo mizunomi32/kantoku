@@ -108,7 +108,7 @@ describe("ルート", () => {
   test("GET /api/runs/:runId は詳細を返し、なければ 404", async () => {
     const res = await app().request("/api/runs/run-1", { headers: auth });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ run: store.getRun("run-1") });
+    expect(await res.json()).toEqual({ run: store.getRun("run-1", { details: true }) });
 
     const missing = await app().request("/api/runs/nope", { headers: auth });
     expect(missing.status).toBe(404);

@@ -49,6 +49,85 @@ async function untilFinished(sse: ReturnType<typeof sseReader>, runId: string) {
   }
 }
 
+describe("再実行", () => {
+  const KEY = "rerun-key-0123456789";
+  const rerun = (runId: string, body: unknown = {}, headers: Record<string, string> = {}) =>
+    fetch(`${daemon.url}/api/runs/${runId}/rerun`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+  const idOf = async (res: Response) => ((await res.json()) as { runId: string }).runId;
+  const codeOf = async (res: Response) => [
+    res.status,
+    ((await res.json()) as { error: { code: string } }).error.code,
+  ];
+  const finished = (runId: string) =>
+    vi.waitFor(() => expect(daemon.store.getRun(runId)?.status).not.toBe("running"), { timeout: 10_000 });
+
+  test("終わった実行を動かし直し、参照用のトークンでは断る", async () => {
+    const first = await idOf(await submit({ config: yaml("echo a > a.txt") }));
+    await finished(first);
+    const read = { Authorization: `Bearer ${daemon.info.readToken}` };
+    expect(await codeOf(await rerun(first, {}, read))).toEqual([403, "forbidden"]);
+    expect(await codeOf(await rerun("nope"))).toEqual([404, "run_not_found"]);
+    expect(await codeOf(await rerun(first, { tasks: ["nope"] }))).toEqual([400, "unknown_task"]);
+    expect(daemon.store.listRuns()).toHaveLength(1);
+
+    const again = await idOf(await rerun(first, { tasks: ["a"] }));
+    await finished(again);
+    const res = await fetch(`${daemon.url}/api/runs/${again}`, { headers: read });
+    const { run } = (await res.json()) as { run: Record<string, unknown> };
+    expect(run).toMatchObject({
+      id: again,
+      rerunOf: first,
+      rerunnable: true,
+      tasks: [{ id: "a", status: "passed", prompt: "やって" }],
+    });
+    // 残した設定そのものは出さない
+    expect(JSON.stringify(run)).not.toContain("echo a > a.txt");
+  });
+
+  test("動いている実行は 409", async () => {
+    const running = await idOf(await submit({ config: yaml("exec sleep 30") }));
+    expect(await codeOf(await rerun(running))).toEqual([409, "run_not_finished"]);
+  });
+
+  test("同じキーでは 1 つだけ動かし、元の実行を再実行できなくなっていても、前の実行 ID を返す", async () => {
+    const first = await idOf(await submit({ config: yaml("echo a > a.txt") }));
+    await finished(first);
+    const key = { "Idempotency-Key": KEY };
+    const both = await Promise.all([rerun(first, {}, key), rerun(first, {}, key)]);
+    expect(both.map((r) => r.status)).toEqual([202, 202]);
+    const [one, two] = await Promise.all(both.map(idOf));
+    expect(two).toBe(one);
+    daemon.store.db.prepare("UPDATE runs SET config = NULL WHERE id = ?").run(first);
+    const replayed = await rerun(first, {}, key);
+    expect(replayed.headers.get("Idempotency-Replayed")).toBe("true");
+    expect(await idOf(replayed)).toBe(one);
+    expect(daemon.store.listRuns()).toHaveLength(2);
+  });
+
+  test("再実行に使ったキーを、投入や、違う再実行に使い回せない。逆も同じ", async () => {
+    const config = yaml("echo a > a.txt");
+    const submitKey = { "Idempotency-Key": "submit-key-0123456789" };
+    const first = await idOf(await submit({ config }, submitKey));
+    await finished(first);
+    const key = { "Idempotency-Key": KEY };
+    const again = await idOf(await rerun(first, {}, key));
+    await finished(again);
+    for (const res of [
+      await submit({ config }, key),
+      await rerun(again, {}, key),
+      await rerun(first, { tasks: ["a"] }, key),
+      await rerun(first, {}, submitKey),
+    ]) {
+      expect(await codeOf(res)).toEqual([422, "idempotency_key_reused"]);
+    }
+    expect(daemon.store.listRuns()).toHaveLength(2);
+  });
+});
+
 describe("daemon の API", () => {
   test("投入した実行のイベントが、run.finished まで SSE で届く", async () => {
     const sse = await events();

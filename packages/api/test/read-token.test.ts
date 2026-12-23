@@ -47,6 +47,10 @@ beforeEach(async () => {
       calls.push("submit");
       return { runId: "run-new" };
     },
+    rerun: async (runId) => {
+      calls.push(`rerun ${runId}`);
+      return { runId: "run-new" };
+    },
     cancel: (runId) => {
       calls.push(`cancel ${runId}`);
       return true;
@@ -102,7 +106,7 @@ describe("参照用のトークン", () => {
 
     const one = await app().request("/api/runs/run-1", { headers: read });
     expect(one.status).toBe(200);
-    expect(await one.json()).toEqual({ run: store.getRun("run-1") });
+    expect(await one.json()).toEqual({ run: store.getRun("run-1", { details: true }) });
   });
 
   test("試行のログを読める", async () => {
@@ -153,7 +157,11 @@ describe("参照用のトークン", () => {
     const target = app();
     const writes = target.routes.filter((r) => r.method !== "GET");
     expect(writes.map((r) => `${r.method} ${r.path}`)).toEqual(
-      expect.arrayContaining(["POST /api/runs", "POST /api/runs/:runId/cancel"]),
+      expect.arrayContaining([
+        "POST /api/runs",
+        "POST /api/runs/:runId/rerun",
+        "POST /api/runs/:runId/cancel",
+      ]),
     );
     for (const route of writes) {
       // app.all で登録したルート (ミドルウェアも ALL として並ぶ) は、どのメソッドでも呼べるので POST で確かめる

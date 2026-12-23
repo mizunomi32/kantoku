@@ -6,6 +6,8 @@ import {
   type ExpectedRun,
   executeRun,
   type OrchestratorEvent,
+  type PrepareOptions,
+  planRerun,
   prepareRun,
   RunAlreadyStartedError,
   type RunConfig,
@@ -85,6 +87,8 @@ function replay(existing: { runId: string; digest: string }, submission: Submiss
   return { runId: existing.runId, replayed: true };
 }
 
+type StartOptions = Pick<PrepareOptions, "taskFile" | "runId" | "submission" | "baseCommit" | "rerunOf">;
+
 type Submitted = { runId: string; replayed?: boolean };
 
 /** daemon の中で実行を管理する。実行はバックグラウンドで動かし、ID をすぐ返す */
@@ -121,7 +125,29 @@ export class RunManager {
     config: RunConfig,
     opts: { taskFile: string; runId?: string; submission?: Submission },
   ): Promise<Submitted> {
+    return this.register(opts.submission, () => this.start(config, opts));
+  }
+
+  /**
+   * 終わった実行を、記録に残した設定でもう一度動かす (planRerun)。tasks を省略すると全部。できなければ RerunError。
+   * submission の扱いは submit と同じ。送り直しには、元の実行をいまも再実行できるかによらず、前の実行 ID を返す
+   */
+  async rerun(
+    runId: string,
+    opts: { tasks?: readonly string[]; submission?: Submission } = {},
+  ): Promise<Submitted> {
     const { submission } = opts;
+    return this.register(submission, async () => {
+      const { config, ...plan } = await planRerun(this.opts.store, this.repo, runId, opts.tasks);
+      return this.start(config, { ...plan, ...(submission ? { submission } : {}) });
+    });
+  }
+
+  /** start で実行を登録して動かし始める。同じ key の登録がもうあるか、いま行っていれば、start を呼ばずにその結果を返す */
+  private async register(
+    submission: Submission | undefined,
+    start: () => Promise<string>,
+  ): Promise<Submitted> {
     if (submission) {
       // 停止中かどうかより先に確かめる。応答を受け取れなかった相手が送り直したときに、もう登録されていることを伝えられる
       const current = this.submitting.get(submission.key);
@@ -134,7 +160,7 @@ export class RunManager {
     }
     if (this.closing) throw new DaemonClosedError();
     // 登録から runs への追加までを 1 つにまとめ、停止のときはこれが終わるのを待つ
-    const step = this.start(config, opts).then(
+    const step = start().then(
       (runId): Submitted => ({ runId }),
       (e: unknown) => {
         // 同じ DB を使うほかのプロセスが、先に同じキーで登録していた。この結果を待っている投入にも同じものを返す
@@ -153,10 +179,7 @@ export class RunManager {
     }
   }
 
-  private async start(
-    config: RunConfig,
-    opts: { taskFile: string; runId?: string; submission?: Submission },
-  ): Promise<string> {
+  private async start(config: RunConfig, opts: StartOptions): Promise<string> {
     const repo = await repoRoot(config.repo);
     if (repo !== this.repo) throw new RepoMismatchError(this.repo, repo);
     if (this.closing) throw new DaemonClosedError();
@@ -165,10 +188,8 @@ export class RunManager {
     const prepared = await prepareRun(
       { ...config, repo },
       {
-        taskFile: opts.taskFile,
+        ...opts,
         store,
-        ...(opts.runId ? { runId: opts.runId } : {}),
-        ...(opts.submission ? { submission: opts.submission } : {}),
         ...(this.opts.executor ? { executor: this.opts.executor } : {}),
       },
     );
