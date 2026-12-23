@@ -1,4 +1,5 @@
 import type { DaemonHooks } from "./daemon.ts";
+import type { UserView } from "./root.ts";
 
 /** 待ち時間と回数。テストで短くできるようにまとめてある (単位はミリ秒) */
 export interface Timing {
@@ -69,6 +70,10 @@ export interface Io {
    * runProcess の外で起動した子プロセスを残さないためのもの
    */
   onForceExit?: (fn: () => void) => () => void;
+  /** 残った daemon.json を片付けない (ロックのファイルも作らない)。何も作らずに daemon を探すとき */
+  keepStale?: boolean;
+  /** 実効 uid とファイルの所有者。省略すると本物を使う (テストで差し替える) */
+  user?: UserView;
   /** daemon のコマンドの待ち時間などの調整。テストや組み込みのためのもの */
   daemon?: DaemonHooks;
 }

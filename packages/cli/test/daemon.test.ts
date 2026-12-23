@@ -733,6 +733,27 @@ describe("本物のプロセスとシグナル", () => {
     expect(res.stderr).toContain("daemon に実行");
     expect(res.code).toBe(0);
   });
+
+  test("--allow-root は、バックグラウンドの daemon にも伝える", async () => {
+    const user = { euid: () => 0, ownerOf: async () => 1000 };
+    let args: string | undefined;
+    let err = "";
+    const io: Io = {
+      cwd: repo,
+      stdout: () => {},
+      stderr: (s) => (err += s),
+      user,
+      daemon: {
+        onSpawn: (pid) => {
+          pids.add(pid);
+          if (process.platform === "linux") args = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+        },
+      },
+    };
+    expect(await main(["daemon", "start", "--allow-root"], io)).toBe(0);
+    expect(err).toBe("");
+    if (process.platform === "linux") expect(args?.split("\0")).toContain("--allow-root");
+  });
 });
 
 describe("応答しない daemon のログの案内", () => {
@@ -2054,7 +2075,7 @@ describe("引数", () => {
     for (const s of ["kantoku daemon start", "kantoku daemon stop", "kantoku daemon status"]) {
       expect(stdout).toContain(s);
     }
-    for (const s of ["--foreground", "--host <address>", "--port <n>", "--max-agents <n>"]) {
+    for (const s of ["--foreground", "--host <address>", "--port <n>", "--max-agents <n>", "--allow-root"]) {
       expect(stdout).toContain(s);
     }
   });

@@ -39,6 +39,8 @@ export interface DaemonIo {
   releaseSignals?: () => void;
   /** 後始末を待たない強制終了の直前に、すぐにすることを登録する。返り値で登録を外す */
   onForceExit?: (fn: () => void) => () => void;
+  /** 残った daemon.json を片付けない (ロックのファイルも作らない)。何も作らずに daemon を探すとき */
+  keepStale?: boolean;
   /** 待ち時間などの調整。テストや組み込みのためのもの */
   daemon?: DaemonHooks;
 }
@@ -75,6 +77,8 @@ export interface DaemonStartOptions {
   host?: string;
   port?: number;
   maxAgents?: number;
+  /** root のまま続けることを許した (--allow-root)。バックグラウンドの daemon にも伝える */
+  allowRoot?: boolean;
 }
 
 /** `kantoku daemon status --json` の出力 */
@@ -543,7 +547,7 @@ async function locate(repo: string, io: DaemonIo): Promise<Located> {
     if (found.kind !== "none" && found.kind !== "stale" && found.kind !== "invalid") return found;
     const { busy, changed, left } = found.kind === "none" ? {} : found;
     // 自分で消せたのなら、そのときロックを持っていたのは自分で、daemon はいない
-    if (found.kind !== "none" && !busy && !changed && !left) return found;
+    if (found.kind !== "none" && !io.keepStale && !busy && !changed && !left) return found;
     if (!busy && !changed && daemonLockHeld(repo) !== true) {
       // 確かめる直前に、daemon が公開したか、止まり終えたかもしれない。none なら、もう一度だけ読む
       const appeared = found.kind === "none" && (await readInfo(repo)) !== undefined;
@@ -565,14 +569,13 @@ async function locate(repo: string, io: DaemonIo): Promise<Located> {
 async function locateOnce(repo: string, io: DaemonIo): Promise<Located> {
   const info = await readInfo(repo);
   if (!info) return { kind: "none" };
-  if (impossiblePid(info.pid)) {
-    return { kind: "invalid", pid: info.pid, ...(await removeInfo(repo, info, 0)) };
-  }
+  // ロックは待たない (locate が見直す)
+  const clear = async () => (io.keepStale ? {} : await removeInfo(repo, info, 0));
+  if (impossiblePid(info.pid)) return { kind: "invalid", pid: info.pid, ...(await clear()) };
   const stale = async (): Promise<Located> => ({
     kind: "stale",
     pid: info.pid,
-    // ロックは待たない (locate が見直す)
-    ...(await removeInfo(repo, info, 0)),
+    ...(await clear()),
   });
   const host = checkHost(info.host, io);
   const see = sight(io, info);
@@ -741,7 +744,7 @@ export async function resolveDaemon(repo: string, io: DaemonIo): Promise<Resolve
     case "stale":
       return { kind: "none" };
     case "invalid":
-      return { kind: "none", note: invalidNote(found.pid, found.left) };
+      return { kind: "none", ...(io.keepStale ? {} : { note: invalidNote(found.pid, found.left) }) };
     case "remote":
       return { kind: "unusable", reason: remoteNote(found.info, found.reason) };
     case "unsure":
@@ -1092,6 +1095,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
     ...(opts.host !== undefined ? ["--host", opts.host] : []),
     ...(opts.port !== undefined ? ["--port", String(opts.port)] : []),
     ...(opts.maxAgents !== undefined ? ["--max-agents", String(opts.maxAgents)] : []),
+    ...(opts.allowRoot ? ["--allow-root"] : []),
   ];
   const [file, ...args] = command;
   if (!file) throw new Error("daemon を起動するコマンドが空です");
