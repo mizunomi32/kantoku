@@ -403,9 +403,10 @@ describe("runTasks", () => {
     expect(verify?.attempts[0]).toMatchObject({ error: verify?.error, verifyLog: { state: "complete" } });
   });
 
-  /** エージェントにシグナルを送れない (EPERM) ようにして、時間切れになるまで動かす */
-  const runUnstoppable = async (script: string) => {
+  /** エージェント (verify を渡したら検証) にシグナルを送れない (EPERM) ようにして、時間切れになるまで動かす */
+  const runUnstoppable = async (agent: string, verify?: string) => {
     let pid = 0;
+    let started = 0;
     const real = process.kill.bind(process);
     const eperm = () => Object.assign(new Error("kill EPERM"), { code: "EPERM" });
     const group = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
@@ -418,15 +419,17 @@ describe("runTasks", () => {
     });
     class PidStore extends Store {
       override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
-        if (args[3].pid && args[3].pid > 1) pid = args[3].pid;
+        if (args[3].pid && args[3].pid > 1 && ++started === (verify ? 2 : 1)) pid = args[3].pid;
         super.updateAttempt(...args);
       }
     }
     const store = new PidStore(path.join(await tempDir("db"), "kantoku.db"));
     try {
       const { record } = await run(
-        config([task("a", `${script}; sleep 30`, { timeoutMinutes: 0.01, verify: "true", retries: 1 })]),
-        { store },
+        config([task("a", agent, { timeoutMinutes: 0.01, verify: verify ?? "true", retries: 1 })]),
+        {
+          store,
+        },
       );
       expect(pid).toBeGreaterThan(1);
       const t = record.tasks[0];
@@ -434,6 +437,7 @@ describe("runTasks", () => {
       expect(t?.attempts).toHaveLength(1);
       return {
         t,
+        unstopped: `プロセス (pid ${pid}) に SIGKILL を送れず (EPERM)、終わったことを確かめられません`,
         error: `0.01 分以内に終わりませんでした。プロセスを止められません: プロセス (pid ${pid}) に SIGKILL を送れず (EPERM)、終わったことを確かめられません。出力を最後まで読めません: ${UNSTOPPED_CUT_REASON}`,
       };
     } finally {
@@ -445,18 +449,24 @@ describe("runTasks", () => {
   };
 
   test("止められないまま時間切れになったエージェントは error にし、理由とログの状態を残す", async () => {
-    const { t, error } = await runUnstoppable("echo a > a.txt");
+    const { t, error, unstopped } = await runUnstoppable("echo a > a.txt; sleep 30");
     expect(t).toMatchObject({ error, diff: { files: 1 } });
     expect(t?.attempts[0]).toMatchObject({
       timedOut: true,
       error,
       agentLog: { state: "cut", reason: UNSTOPPED_CUT_REASON },
+      unstopped,
     });
+  });
+
+  test("検証のプロセスを止められなかったことも、試行に記録する", async () => {
+    const { t, unstopped } = await runUnstoppable("echo a > a.txt", "sleep 30");
+    expect(t?.attempts[0]).toMatchObject({ unstopped, agentLog: { state: "complete" } });
   });
 
   test("エージェントを止められず、変更のコミットにも失敗したら、止められなかった理由に続けて書く", async () => {
     // worktree の .git を壊し、git を失敗させる
-    const { t, error } = await runUnstoppable("echo a > a.txt; echo broken > .git");
+    const { t, error } = await runUnstoppable("echo a > a.txt; echo broken > .git; sleep 30");
     expect(t?.error?.startsWith(`${error}。変更のコミットか差分の集計に失敗しました: git status `)).toBe(
       true,
     );
