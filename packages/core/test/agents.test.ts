@@ -197,6 +197,13 @@ describe("codex", () => {
     expect(codexAdapter.command(ctx("codex")).args).toContain("workspace-write");
   });
 
+  test("ログの置き場を使えないときは、最終メッセージのファイルを使わず、イベントから読む", async () => {
+    const context = { ...ctx("codex"), taskDir: undefined };
+    expect(codexAdapter.command(context).args).not.toContain("--output-last-message");
+    const message = { type: "item.completed", item: { type: "agent_message", text: "イベントのメッセージ" } };
+    expect((await codexAdapter.outcome(context, result([message]))).summary).toBe("イベントのメッセージ");
+  });
+
   test("スレッド ID とエラーをイベントから読み、最終メッセージはファイルから読む", async () => {
     await writeFile(path.join(dir, "attempt-2.last-message.txt"), "ファイルの最終メッセージ");
     const out = await codexAdapter.outcome(

@@ -10,8 +10,8 @@ export interface AgentContext {
   prompt: string;
   /** 作業用の worktree */
   worktree: string;
-  /** ログなどを置くディレクトリ (worktree の外) */
-  taskDir: string;
+  /** ログなどを置くディレクトリ (worktree の外)。応答しないマウントにあって使えなければ undefined */
+  taskDir: string | undefined;
   /** 1 から始まる試行番号 */
   attempt: number;
 }
@@ -103,8 +103,7 @@ export const codexAdapter: AgentAdapter = {
       o.sandbox ?? "workspace-write",
       "--cd",
       worktree,
-      "--output-last-message",
-      lastMessageFile(taskDir, attempt),
+      ...(taskDir === undefined ? [] : ["--output-last-message", lastMessageFile(taskDir, attempt)]),
     ];
     if (o.model) args.push("--model", o.model);
     if (o.extraArgs) args.push(...o.extraArgs);
@@ -134,6 +133,7 @@ export const codexAdapter: AgentAdapter = {
       }
     }
     try {
+      if (taskDir === undefined) throw new Error("最終メッセージのファイルを書かせていない");
       out.summary = await readFile(lastMessageFile(taskDir, attempt), "utf8");
     } catch {
       // 途中で失敗するとファイルができないので、イベントの最後のメッセージを使う

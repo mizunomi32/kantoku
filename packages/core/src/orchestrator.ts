@@ -324,19 +324,61 @@ function combineFailures(errors: unknown[]): AggregateError {
 
 const now = () => new Date().toISOString();
 
-/** operation が (失敗も含めて) 終わるのを、ms まで待つ。signal で中断されたら、そこで待つのをやめる */
-async function settledWithin(operation: Promise<unknown>, ms: number, signal?: AbortSignal): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  const stop = () => resolve();
-  const timer = setTimeout(stop, ms);
+/**
+ * operation が (失敗も含めて) 終わるのを待つ。ms を渡せばその時間まで、signal で中断されたらそこまで。
+ * 終わったら true、待つのをやめたら false
+ */
+async function settledWithin(
+  operation: Promise<unknown>,
+  { ms, signal }: { ms?: number | undefined; signal?: AbortSignal | undefined },
+): Promise<boolean> {
+  const { promise, resolve } = Promise.withResolvers<boolean>();
+  const stop = () => resolve(false);
+  const timer = ms === undefined ? undefined : setTimeout(stop, ms);
   signal?.addEventListener("abort", stop, { once: true });
   if (signal?.aborted) stop();
-  operation.then(stop, stop);
+  const settled = () => resolve(true);
+  operation.then(settled, settled);
   try {
-    await promise;
+    return await promise;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", stop);
+  }
+}
+
+/**
+ * リポジトリごとの、ログの置き場 (.kantoku/runs) の様子。
+ * 応答しないマウントでのファイル操作は、終わるまで Node のスレッド (既定で 4 つ) を 1 つずつ塞ぎ、なくなると、ほかのファイル操作も
+ * すべて止まる。同時に始まるタスクやほかの実行が 1 つずつ塞がないよう、置き場は 1 つずつ作り、終わらないものが残っている間は、
+ * 置き場でほかの操作を始めない。残った操作が終われば (マウントが戻れば)、また使う
+ */
+class LogPlace {
+  private static readonly places = new Map<string, LogPlace>();
+  private queue: Promise<unknown> = Promise.resolve();
+  /** 終わらない操作が残っている間の、置き場を使わない理由 */
+  stuck: string | undefined;
+
+  static of(repo: string): LogPlace {
+    const place = LogPlace.places.get(repo) ?? new LogPlace();
+    LogPlace.places.set(repo, place);
+    return place;
+  }
+
+  /** dir を作り、終わるのを ms まで待つ。作れなくても失敗にしない。中断されたら、順番と終わりを待つのをやめる */
+  async prepare(dir: string, ms: number, signal: AbortSignal | undefined): Promise<void> {
+    const step = this.queue.then(async () => {
+      if (this.stuck !== undefined || signal?.aborted) return;
+      const making = mkdir(dir, { recursive: true }).catch(() => {});
+      // 中断されても、ここでは待つ。終わらないまま次へ進めると、もう 1 つスレッドを塞ぐ
+      if (await settledWithin(making, { ms })) return;
+      this.stuck = `ログの置き場を作る処理が ${ms} ミリ秒たっても終わらないため、ログを書きません`;
+      making.then(() => {
+        this.stuck = undefined;
+      });
+    });
+    this.queue = step;
+    await settledWithin(step, { signal });
   }
 }
 
@@ -748,9 +790,15 @@ class TaskRunner {
     const worktree = worktreePath(repo, runId, task.id);
     const taskDir = taskLogDir(repo, runId, task.id);
     // ログの置き場を作れなくても、タスクは動かす。作れなかった理由は、ログを開くとき (openLogFileInNewDir) に作り直して確かめ、
-    // 試行ごとに、ログが欠けた理由として記録する。応答しないマウントでは終わらないので、待つのはログの書き込みと同じ時間まで
-    await settledWithin(mkdir(taskDir, { recursive: true }), opts.logStallMs ?? LOG_STALL_MS, opts.signal);
-    const openTaskLog = opts.openLog ?? openLogFileInNewDir;
+    // 試行ごとに、ログが欠けた理由として記録する。応答しないマウントでは終わらないので、待つのはログの書き込みと同じ時間までにし、
+    // 終わらなければ、ログを開かずに、欠けたものとして進む
+    const place = LogPlace.of(repo);
+    await place.prepare(taskDir, opts.logStallMs ?? LOG_STALL_MS, opts.signal);
+    if (opts.signal?.aborted || this.failed) return { status: "interrupted" };
+    const openTaskLog: OpenLog = (file) => {
+      if (place.stuck !== undefined) throw new Error(place.stuck);
+      return (opts.openLog ?? openLogFileInNewDir)(file);
+    };
     const branch = branchName(runId, task.id);
     // 作り始めることを、先に印と一緒に記録する。created を記録する前に落ちても、clean が、同じ印の付いたブランチを見つけて
     // 片付けられる。印だけでは kantoku のものとはみなさないので、衝突した既存のものが clean の対象になることはない
@@ -853,7 +901,13 @@ class TaskRunner {
       emit({ type: "task.attempt", taskId: task.id, attempt, agent: task.agent });
 
       deadline = Date.now() + task.timeoutMinutes * 60_000;
-      const ctx = { task, prompt: buildPrompt(task, feedback), worktree, taskDir, attempt };
+      const ctx = {
+        task,
+        prompt: buildPrompt(task, feedback),
+        worktree,
+        taskDir: place.stuck === undefined ? taskDir : undefined,
+        attempt,
+      };
       const agentRes = await runProcess(adapter.command(ctx), procOpts(attempt, "agent"));
       const outcome = await adapter.outcome(ctx, agentRes);
       // 時間切れと重なったら、その理由も残す
@@ -893,6 +947,14 @@ class TaskRunner {
 
       const agentFailed = agentRes.exitCode !== 0 || outcome.error !== undefined;
       const agentError = outcome.error ?? `エージェントが終了コード ${agentRes.exitCode} で終了しました`;
+      // 競合が残っているのは、検証の不合格と同じく、エージェントがやり直せば直せる。検証は、解決してコミットできてから動かす
+      if (saved.conflict && attempt <= task.retries) {
+        store.updateAttempt(runId, task.id, attempt, { error: saved.conflict, endedAt: now() });
+        last = withSaved("error", agentFailed ? agentError : undefined, saved);
+        feedback = { conflict: saved.conflict };
+        emit({ type: "task.retry", taskId: task.id, attempt, reason: saved.conflict });
+        continue;
+      }
       // 作業を残せたか分からないまま、検証や再試行に進まない
       if (saved.problem || !saved.diff) return finish("error", agentFailed ? agentError : undefined);
 
@@ -947,14 +1009,6 @@ class TaskRunner {
       const verifyCommit = `kantoku: ${task.id} (attempt ${attempt}, verify)`;
       const verified = await work.save(verifyCommit, {
         previous: saved.diff,
-      // 競合が残っているのは、検証の不合格と同じく、エージェントがやり直せば直せる。検証は、解決してコミットできてから動かす
-      if (saved.conflict && attempt <= task.retries) {
-        store.updateAttempt(runId, task.id, attempt, { error: saved.conflict, endedAt: now() });
-        last = withSaved("error", agentFailed ? agentError : undefined, saved);
-        feedback = { conflict: saved.conflict };
-        emit({ type: "task.retry", taskId: task.id, attempt, reason: saved.conflict });
-        continue;
-      }
         // 検証がブランチを巻き戻すなどすると、合格しても、エージェントの作業がブランチに残っていない
         ...(saved.commit ? { must: saved.commit } : {}),
       });

@@ -22,7 +22,7 @@ import {
   worktreePath,
 } from "../src/orchestrator.ts";
 import { type OpenLog, UNSTOPPED_CUT_REASON } from "../src/process.ts";
-import { Store } from "../src/store.ts";
+import { type RunRecord, Store } from "../src/store.ts";
 import { escapedChild, faultyLog, hasSetsid, initRepo, tempDir } from "./helpers.ts";
 
 let repo: string;
@@ -1901,7 +1901,79 @@ describe("ログの欠け", () => {
         return done.finally(() => clearInterval(poll));
       });
       expect(record.tasks[0]?.status).toBe("interrupted");
+      // 始めていないので、worktree もブランチも作らない
+      expect(existsSync(worktreePath(repo, "run-1", "a"))).toBe(false);
+      expect(await git(repo, ["branch", "--list", "kantoku/*"])).toBe("");
     });
+
+    test.skipIf(process.platform !== "linux")(
+      "Node のスレッドを塞ぐのは 1 つだけで、いくつものタスクを同時に動かしても、すべて終わる",
+      async () => {
+        // 書き手のいない FIFO を開く処理は、応答しないマウントと同じく、終わるまで本当にスレッドを 1 つ塞ぐ
+        const fifo = path.join(shared, "fifo");
+        expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+        const runs = path.join(repo, ".kantoku", "runs") + path.sep;
+        const { open, close, mkdir: make } = fs;
+        const makeAsync = fs.promises.mkdir;
+        let released = false;
+        let blocked = 0;
+        const block = (then: () => void) => {
+          blocked++;
+          open(fifo, "r", (_, fd) => (fd === undefined ? then() : close(fd, then)));
+        };
+        const hangs = (dir: unknown) => !released && String(dir).startsWith(runs);
+        const spies = [
+          vi
+            .spyOn(fs, "mkdir")
+            .mockImplementation(((...args: Parameters<typeof make>) =>
+              hangs(args[0]) ? block(() => make(...args)) : make(...args)) as typeof make),
+          vi.spyOn(fs.promises, "mkdir").mockImplementation((async (
+            ...args: Parameters<typeof makeAsync>
+          ) => {
+            if (hangs(args[0])) await new Promise<void>(block);
+            return makeAsync(...args);
+          }) as typeof makeAsync),
+        ];
+        syncBuiltinESMExports();
+        const ids = ["a", "b", "c", "d", "e", "f"];
+        let deadline: NodeJS.Timeout | undefined;
+        let done: Promise<RunRecord> | undefined;
+        try {
+          done = runTasks(
+            config(
+              ids.map((id) => task(id, "echo a > a.txt", { verify: "true" })),
+              ids.length,
+            ),
+            { taskFile: "k.yaml", runId: "run-1", logStallMs: 200 },
+          );
+          const record = await Promise.race([
+            done,
+            new Promise<undefined>((resolve) => {
+              deadline = setTimeout(() => resolve(undefined), 30_000);
+            }),
+          ]);
+          expect(record?.tasks.map((t) => t.status)).toEqual(ids.map(() => "passed"));
+          expect(blocked).toBe(1);
+          for (const t of record?.tasks ?? []) {
+            const log = {
+              state: "incomplete",
+              reason: expect.stringContaining("ログの置き場を作る処理が 200 ミリ秒"),
+            };
+            expect(t.attempts[0]).toMatchObject({ agentLog: log, verifyLog: log });
+          }
+        } finally {
+          clearTimeout(deadline);
+          released = true;
+          // 塞がったスレッドを戻す。スレッドが残っていないこともあるので、同期で開く
+          const fd = fs.openSync(fifo, "r+");
+          await done?.catch(() => {});
+          fs.closeSync(fd);
+          for (const spy of spies) spy.mockRestore();
+          syncBuiltinESMExports();
+        }
+      },
+      60_000,
+    );
   });
 
   test("ログの置き場を作る処理が止まっても、ほかの処理を止めず、動いている間に知らせてタスクを終える", async () => {
