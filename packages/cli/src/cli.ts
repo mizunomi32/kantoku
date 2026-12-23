@@ -325,6 +325,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           const port = portNumber(values.port);
           const maxAgents = positiveInt(values["max-agents"], "--max-agents");
           if (values.host === "") throw new UsageError("--host を指定してください");
+          // ゾーン付きのアドレス (fe80::1%eth0 など) は、あとで daemon につなぐ URL にできない
+          if (values.host?.includes("%")) {
+            throw new UsageError("--host にゾーン（%）付きのアドレスは指定できません");
+          }
           return daemonStart(
             await targetRepo(),
             {
