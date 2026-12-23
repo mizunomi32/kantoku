@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync, readlinkSync } from "node:fs";
 import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { kantokuDir } from "@kantoku/core";
+
+export { ownIdentity, ownStartTime, type ProcessIdentity, parseStartTime } from "@kantoku/core";
 
 /** .kantoku/daemon.json の中身。CLI はこれを読んで daemon につなぐ */
 export interface DaemonInfo {
@@ -31,69 +32,6 @@ export interface DaemonInfo {
   /** daemon の時刻の名前空間 (/proc/self/ns/time)。これが読む側と違えば、開始時刻の数え方が違い、startTime は比べられない */
   timeNs?: string;
   version: string;
-}
-
-/** プロセスを見分けるための、そのプロセス自身の情報。読めなかったものは入らない */
-export interface ProcessIdentity {
-  startTime?: string;
-  pidNs?: string;
-  bootId?: string;
-  netNs?: string;
-  timeNs?: string;
-  /**
-   * /proc が、このプロセスの pid の名前空間のものか (/proc/self がこのプロセスの pid を指すか)。
-   * false なら、/proc/<pid> は別の名前空間のプロセスを指すので、ほかのプロセスの確認には使えない
-   */
-  procTrusted: boolean;
-}
-
-function attempt<T>(read: () => T): T | undefined {
-  try {
-    return read();
-  } catch {
-    return undefined;
-  }
-}
-
-/** このプロセスの開始時刻・pid の名前空間・マシンの起動 ID。/proc がなければどれも入らない */
-export function ownIdentity(): ProcessIdentity {
-  const startTime = ownStartTime();
-  // /proc/self は、/proc が別の名前空間のものでも、読んでいるプロセス自身を指す。その ns/pid は本当の名前空間
-  const pidNs = attempt(() => readlinkSync("/proc/self/ns/pid"));
-  const netNs = attempt(() => readlinkSync("/proc/self/ns/net"));
-  const timeNs = attempt(() => readlinkSync("/proc/self/ns/time"));
-  const bootId = attempt(() => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()) || undefined;
-  return {
-    ...(startTime !== undefined ? { startTime } : {}),
-    ...(pidNs !== undefined ? { pidNs } : {}),
-    ...(bootId !== undefined ? { bootId } : {}),
-    ...(netNs !== undefined ? { netNs } : {}),
-    ...(timeNs !== undefined ? { timeNs } : {}),
-    procTrusted: attempt(() => readlinkSync("/proc/self")) === String(process.pid),
-  };
-}
-
-/** /proc/<pid>/stat の中身から、プロセスの開始時刻 (22 番目の欄) を取り出す。読み取れなければ undefined */
-export function parseStartTime(stat: string): string | undefined {
-  // 2 番目の欄 (コマンド名) は括弧で囲まれ、空白や括弧を含み得るので、最後の ")" より後ろを数える。その直後が 3 番目の欄
-  const close = stat.lastIndexOf(")");
-  if (close < 0) return undefined;
-  const value = stat
-    .slice(close + 1)
-    .trim()
-    .split(/\s+/)[19];
-  return value !== undefined && /^\d+$/.test(value) ? value : undefined;
-}
-
-/** このプロセスの開始時刻。/proc がない、または読めなければ undefined */
-export function ownStartTime(
-  read: () => string = () => readFileSync("/proc/self/stat", "utf8"),
-): string | undefined {
-  try {
-    return parseStartTime(read());
-  } catch {
-    return undefined;
-  }
 }
 
 export class DaemonAlreadyRunningError extends Error {
