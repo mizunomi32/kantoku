@@ -2488,15 +2488,22 @@ describe("daemon ではない相手が、前のポートで待ち受けている
 });
 
 describe("Ctrl-C を受けたときの文", () => {
-  test("daemon のコマンドでは、エージェントを止めているとは言わない", () => {
+  test("run のほかのコマンドでは、エージェントを止めているとは言わない", () => {
     for (const args of [
       ["daemon", "status"],
       ["daemon", "stop", "--repo", "x"],
       ["daemon", "start"],
+      ["--repo", "x", "daemon", "status"],
+      ["status"],
     ]) {
       expect(interruptNote(args)).not.toContain("エージェント");
       expect(interruptNote(args)).toContain("中断します");
     }
-    expect(interruptNote(["run", "kantoku.yaml"])).toContain("実行中のエージェントを止めています");
+    for (const args of [
+      ["run", "kantoku.yaml"],
+      ["--repo", "x", "run", "kantoku.yaml"],
+    ]) {
+      expect(interruptNote(args)).toContain("実行中のエージェントを止めています");
+    }
   });
 });
