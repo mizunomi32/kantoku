@@ -11,6 +11,7 @@ import { ErrorNotice, Loading } from "../components/feedback.tsx";
 import { LiveStatus } from "../components/live-status.tsx";
 import { Page } from "../components/page.tsx";
 import { RunStatusLabel, TaskStatusLabel } from "../components/record-status.tsx";
+import { RunActions } from "../components/run-actions.tsx";
 import { RunUnavailable } from "../components/run-unavailable.tsx";
 import { TaskItem } from "../components/task-item.tsx";
 import { DateTime, Elapsed, FreshContext } from "../components/time.tsx";
@@ -45,6 +46,7 @@ export function RunDetailPage({ runId }: { runId: string }) {
               />
             )
           )}
+          <RunActions run={run} live={live} onChanged={refetch} />
           <RunFacts run={run} />
           <Tasks key={run.id} run={run} />
         </FreshContext>
