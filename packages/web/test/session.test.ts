@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { apiFailure, stubFetch } from "./helpers.ts";
 
 let stop: (() => void) | undefined;
 
@@ -9,15 +10,17 @@ async function open(url: string) {
   stop?.();
   window.history.replaceState(null, "", url);
   vi.resetModules();
-  const module = await import("../src/session.ts");
-  stop = module.watchTokenInUrl();
-  return module.session;
+  const { session } = await import("../src/session.ts");
+  const { watchTokenInUrl } = await import("../src/token-url.ts");
+  stop = watchTokenInUrl();
+  return session;
 }
 
 beforeEach(() => window.sessionStorage.clear());
 afterEach(() => {
   stop?.();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 test("#token= を受け取って sessionStorage に入れ、履歴を増やさずに URL から消す", async () => {
@@ -39,13 +42,58 @@ test("読み直しても、sessionStorage のトークンを使い続ける", as
   expect((await open("/")).state.token).toBe("abc");
 });
 
-test("開いたままの画面で URL だけが変わっても受け取り、URL から消す", async () => {
+/** リンクのトークンを、応答を返すまで待たせながら確かめさせる */
+function stubCheck() {
+  const answers: ((res: Response | Promise<Response>) => void)[] = [];
+  const sent = stubFetch(() => new Promise((resolve) => answers.push(resolve)));
+  return { answers, sent };
+}
+
+test("開いたままの画面で URL だけが変わったら、使えることを確かめてから替える。URL からはすぐに消す", async () => {
+  const { answers, sent } = stubCheck();
   const session = await open("/#token=old");
+  expect(sent).toHaveLength(0);
   const { version } = session.state;
   window.location.hash = "#token=new";
-  await vi.waitFor(() => expect(session.state.token).toBe("new"));
-  expect(session.state.version).toBeGreaterThan(version);
+  await vi.waitFor(() => expect(sent).toHaveLength(1));
   expect(window.location.href).toBe("http://localhost:3000/");
+  expect(sent[0]?.url).toBe("http://localhost:3000/api/health");
+  expect(sent[0]?.headers.get("Authorization")).toBe("Bearer new");
+  expect(session.state).toMatchObject({ token: "old", version, checking: true });
+  answers[0]?.(Response.json({ ok: true }));
+  await vi.waitFor(() => expect(session.state).toMatchObject({ token: "new", checking: false }));
+  expect(session.state.version).toBeGreaterThan(version);
+  expect(window.sessionStorage.getItem("kantoku.token")).toBe("new");
+});
+
+test.each<[string, () => Response | Promise<Response>]>([
+  ["断られた", () => apiFailure(401, "unauthorized")],
+  ["つながらない", () => Promise.reject(new TypeError("Failed to fetch"))],
+  ["中継のエラー", () => new Response("", { status: 502 })],
+])("リンクのトークンが使えない (%s) なら、今のトークンを使い続ける", async (_name, answer) => {
+  const { answers } = stubCheck();
+  window.sessionStorage.setItem("kantoku.token", "good");
+  const session = await open("/#token=bad");
+  const { version } = session.state;
+  expect(session.state.checking).toBe(true);
+  answers[0]?.(answer());
+  await vi.waitFor(() => expect(session.state.checking).toBe(false));
+  expect(session.state).toMatchObject({ token: "good", rejected: false, version });
+  expect(window.sessionStorage.getItem("kantoku.token")).toBe("good");
+});
+
+test("続けて別のリンクを開いたら、あとのものだけを使う", async () => {
+  const { answers } = stubCheck();
+  const session = await open("/#token=old");
+  for (const [i, token] of ["first", "second"].entries()) {
+    window.location.hash = `#token=${token}`;
+    await vi.waitFor(() => expect(answers).toHaveLength(i + 1));
+  }
+  answers[1]?.(Response.json({ ok: true }));
+  await vi.waitFor(() => expect(session.state.token).toBe("second"));
+  answers[0]?.(Response.json({ ok: true }));
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(session.state.token).toBe("second");
 });
 
 test.each(["/#token=", "/#token=a%20b", "/#token=%E3%81%82", "/#token=%"])(

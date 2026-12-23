@@ -3,6 +3,8 @@ import { session } from "../session.ts";
 
 /** ふつうの要求で、応答が届ききるまで待つ時間。SSE にはかけない */
 export const REQUEST_TIMEOUT_MS = 30_000;
+/** リンクで受け取ったトークンを確かめるときに待つ時間 */
+const CHECK_TIMEOUT_MS = 10_000;
 
 /** API が返した失敗の応答。message は人向けの説明で、信用できない文字列として扱う (文字としてだけ表示する) */
 export class ApiFailure extends Error {
@@ -39,20 +41,14 @@ function connectionFailure(e: unknown): unknown {
   );
 }
 
-/**
- * トークンを付けて、この画面と同じオリジンに要求を送る。トークンを送るのはここだけ。
- * ほかのオリジンには送らず、転送にも従わない。401 なら、そのトークンを捨てる (画面は入力欄に戻る)
- */
-export async function authorizedFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
+/** token を付けて、この画面と同じオリジンに要求を送る。トークンを送るのはここだけ。ほかのオリジンには送らず、転送にも従わない */
+async function send(token: string, input: string | URL, init: RequestInit): Promise<Response> {
   const url = new URL(input, window.location.origin);
   if (url.origin !== window.location.origin) throw new Error("ほかのオリジンには要求を送りません");
-  const { token } = session.state;
-  if (token === undefined) throw new ApiFailure(401, "unauthorized", "トークンがありません");
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${token}`);
-  let res: Response;
   try {
-    res = await fetch(url, {
+    return await fetch(url, {
       ...init,
       headers,
       redirect: "error",
@@ -63,8 +59,27 @@ export async function authorizedFetch(input: string | URL, init: RequestInit = {
   } catch (e) {
     throw connectionFailure(e);
   }
+}
+
+/** 使っているトークンを付けて、要求を送る。401 なら、そのトークンを捨てる (画面は入力欄に戻る) */
+export async function authorizedFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
+  const { token } = session.state;
+  if (token === undefined) throw new ApiFailure(401, "unauthorized", "トークンがありません");
+  const res = await send(token, input, init);
   if (res.status === 401) session.reject(token);
   return res;
+}
+
+/** daemon が token を受け付けるか。つながらないときも false */
+export async function isAccepted(token: string): Promise<boolean> {
+  try {
+    const res = await send(token, "/api/health", { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) });
+    // 本文は要らない
+    res.body?.cancel().catch(() => {});
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 /** 応答が届ききるまでの時間切れを付けた authorizedFetch。hc が使う */
@@ -95,15 +110,21 @@ export async function readFailure(res: Response): Promise<ApiFailure> {
   );
 }
 
-/** 成功した応答の本文を読む。失敗の応答は ApiFailure、つながらないときは ConnectionFailure を投げる */
+/** 成功の応答なのに、本文が思っていた形ではない (版の違う daemon、途中のプロキシなど) */
+export const invalidResponse = (status: number) =>
+  new ApiFailure(
+    status,
+    "invalid_response",
+    "daemon の応答を読めませんでした。daemon と画面の版が違うかもしれません",
+  );
+
+/** 成功した応答の本文を読む。形は呼び出し側で確かめる。失敗の応答は ApiFailure、つながらないときは ConnectionFailure を投げる */
 export async function readJson(res: Response): Promise<unknown> {
   if (!res.ok) throw await readFailure(res);
   try {
     return await res.json();
   } catch (e) {
-    if (e instanceof SyntaxError) {
-      throw new ApiFailure(res.status, "invalid_response", "daemon の応答を読めませんでした");
-    }
+    if (e instanceof SyntaxError) throw invalidResponse(res.status);
     throw connectionFailure(e);
   }
 }

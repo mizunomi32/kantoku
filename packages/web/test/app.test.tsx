@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { createMemoryHistory } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { authorizedFetch } from "../src/api/request.ts";
 import { App } from "../src/app.tsx";
+import { ApiText } from "../src/components/api-text.tsx";
 import { TokenForm } from "../src/components/token-form.tsx";
 import { createAppRouter } from "../src/router.tsx";
 import { session } from "../src/session.ts";
-import { apiFailure, stubFetch } from "./helpers.ts";
+import { apiFailure, type SentRequest, stubFetch } from "./helpers.ts";
 
 const health = {
   ok: true,
@@ -27,6 +28,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -69,6 +71,8 @@ test("401 なら、トークンを捨てて理由と一緒に入力欄に戻る�
   fireEvent.click(screen.getByRole("button", { name: "接続する" }));
   expect(await screen.findByText("/home/me/project")).toBeDefined();
   expect(window.sessionStorage.getItem("kantoku.token")).toBe("new-token");
+  // 入力欄が消えても、キーボードで続けられる
+  expect(document.activeElement).toBe(screen.getByRole("main"));
 });
 
 test("トークンの形でない入力は送らず、入力欄の下で伝える。送信しても URL に入らない", () => {
@@ -108,4 +112,136 @@ test("ほかのオリジンには要求を送らない", async () => {
   await expect(authorizedFetch("http://example.com/api/health")).rejects.toThrow("ほかのオリジン");
   await expect(authorizedFetch("//example.com/api/health")).rejects.toThrow("ほかのオリジン");
   expect(sent).toEqual([]);
+});
+
+test("開いたときは、フォーカスを動かさない（最初の Tab で「本文へ移動」に届く）", async () => {
+  stubFetch(() => Response.json(health));
+  open();
+  await screen.findByText("/home/me/project");
+  expect(document.activeElement).toBe(document.body);
+});
+
+test("トークンが替わったら、前のトークンで取った内容を残さない", async () => {
+  stubFetch(({ headers }) =>
+    headers.get("Authorization") === "Bearer good-token"
+      ? Response.json({ ...health, repo: "/old" })
+      : new Promise<Response>(() => {}),
+  );
+  open();
+  expect(await screen.findByText("/old")).toBeDefined();
+  act(() => session.accept("other-token"));
+  expect(screen.queryByText("/old")).toBeNull();
+  expect((await screen.findByRole("status")).textContent).toBe("読み込んでいます");
+});
+
+test("リンクのトークンを確かめている間に今のトークンが断られても、入力欄は結果が出るまで出さない", async () => {
+  stubFetch(() => apiFailure(401, "unauthorized"));
+  session.setChecking(true);
+  open();
+  expect(await screen.findByText("トークンを確かめています")).toBeDefined();
+  expect(session.state.rejected).toBe(true);
+  act(() => session.setChecking(false));
+  expect(screen.getByRole("alert").textContent).toContain("トークンが受け付けられませんでした");
+});
+
+describe("daemon がいなくなったとき", () => {
+  /** 時計を止めて開き、要求ごとに respond の結果を返す */
+  async function openFrozen(respond: (request: SentRequest) => Response | Promise<Response>) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const sent = stubFetch(respond);
+    open();
+    await advance(0);
+    return sent;
+  }
+  /** 時計を進める。Query は結果を少しあとの setTimeout で伝えるので、そのあとまで進める */
+  const advance = async (ms: number) => {
+    await act(() => vi.advanceTimersByTimeAsync(ms));
+    await act(() => vi.advanceTimersByTimeAsync(10));
+  };
+  const gone = () => Promise.reject<Response>(new TypeError("Failed to fetch"));
+
+  test("15 秒ごとに読み直す。読めなくなったら、そのことと、最後に読めた内容を出す", async () => {
+    let up = true;
+    const sent = await openFrozen(() => (up ? Response.json(health) : gone()));
+    expect(screen.getByText("接続しています")).toBeDefined();
+    const before = sent.length;
+    await advance(14_000);
+    expect(sent).toHaveLength(before);
+    up = false;
+    await advance(1000);
+    expect(sent).toHaveLength(before + 1);
+    // つながらないときは、1 回だけ送り直してから伝える
+    await advance(1000);
+    expect(sent).toHaveLength(before + 2);
+    expect(screen.getByRole("alert").textContent).toContain("daemon につながりません");
+    expect(screen.getByText(/^確かめられません/)).toBeDefined();
+    expect(screen.queryByText("接続しています")).toBeNull();
+    expect(screen.getByText("/home/me/project")).toBeDefined();
+  });
+
+  test("API に断られたときは、送り直さない", async () => {
+    const sent = await openFrozen(() => apiFailure(500, "internal_error"));
+    expect(screen.getByRole("alert")).toBeDefined();
+    await advance(10_000);
+    expect(sent).toHaveLength(1);
+  });
+
+  test.each([true, false])("読み直している間は、ボタンでそう分かる（前の内容: %s）", async (loaded) => {
+    let mode: "up" | "down" | "hang" = loaded ? "up" : "down";
+    const sent = await openFrozen(() => {
+      if (mode === "hang") return new Promise<Response>(() => {});
+      return mode === "up" ? Response.json(health) : apiFailure(500, "internal_error");
+    });
+    mode = "down";
+    await advance(loaded ? 15_000 : 0);
+    mode = "hang";
+    const button = screen.getByRole("button", { name: "もう一度読み込む" });
+    button.focus();
+    fireEvent.click(button);
+    await advance(0);
+    const { length } = sent;
+    const busy = screen.getByRole("button", { name: "読み込んでいます…" });
+    expect(document.activeElement).toBe(busy);
+    fireEvent.click(busy);
+    await advance(0);
+    expect(sent).toHaveLength(length);
+  });
+});
+
+test.each([{}, null, [], "x", { ...health, repo: 1 }, { ...health, scope: "admin" }])(
+  "200 でも想定外の本文 (%j) なら、読めなかったことを伝える",
+  async (body) => {
+    stubFetch(() => Response.json(body));
+    open();
+    expect((await screen.findByRole("alert")).textContent).toContain("daemon の応答を読めませんでした");
+  },
+);
+
+test("API から来た文字列の制御文字と、向きを変える文字は、見える形にする", async () => {
+  stubFetch(() => Response.json({ ...health, repo: "/a/\u202egnp.exe", version: "1\u001b[31m\n2" }));
+  open();
+  expect(await screen.findByText("/a/\\u202egnp.exe")).toBeDefined();
+  expect(screen.getByText("1\\x1b[31m\\n2")).toBeDefined();
+  expect(document.documentElement.outerHTML).not.toContain("\u202e");
+});
+
+test("複数行の ApiText は、改行を残す", () => {
+  render(<ApiText multiline>{"a\nb\r\u2066"}</ApiText>);
+  expect(document.querySelector("bdi")?.textContent).toBe("a\nb\\r\\u2066");
+});
+
+test("main.tsx は、画面を出す前に URL のトークンを受け取る", async () => {
+  stubFetch(() => Response.json(health));
+  session.reject("good-token");
+  window.history.replaceState(null, "", "/#token=from-link");
+  const root = document.createElement("div");
+  root.id = "root";
+  document.body.append(root);
+  await act(() => import("../src/main.tsx"));
+  expect(window.location.href).toBe("http://localhost:3000/");
+  expect(session.state.token).toBe("from-link");
+  expect(await screen.findByText("/home/me/project")).toBeDefined();
+  // 開いたままの画面で URL が変わっても受け取る
+  window.location.hash = "#token=next";
+  await vi.waitFor(() => expect(session.state.token).toBe("next"));
 });

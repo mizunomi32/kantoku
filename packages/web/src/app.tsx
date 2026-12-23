@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { useState, useSyncExternalStore } from "react";
 import { ConnectionFailure } from "./api/request.ts";
+import { Loading } from "./components/feedback.tsx";
 import { TokenForm } from "./components/token-form.tsx";
 import type { AppRouter } from "./router.tsx";
 import { session } from "./session.ts";
@@ -31,7 +32,14 @@ function Connected({ router }: { router: AppRouter }) {
 }
 
 export function App({ router }: { router: AppRouter }) {
-  const { token, rejected, version } = useSyncExternalStore(session.subscribe, session.getState);
+  const { token, rejected, checking, version } = useSyncExternalStore(session.subscribe, session.getState);
+  if (token === undefined && checking) {
+    return (
+      <main>
+        <Loading>トークンを確かめています</Loading>
+      </main>
+    );
+  }
   if (token === undefined) return <TokenForm rejected={rejected} />;
   return <Connected key={version} router={router} />;
 }

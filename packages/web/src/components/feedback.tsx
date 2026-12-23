@@ -1,7 +1,8 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { ApiFailure, ConnectionFailure } from "../api/request.ts";
+import { ApiText } from "./api-text.tsx";
 
-/** 利用者に見せる、失敗の説明 */
+/** 利用者に見せる、失敗の説明。API の文が入るので、ApiText で表示する */
 export function describeError(error: unknown): string {
   if (error instanceof ApiFailure || error instanceof ConnectionFailure) return error.message;
   return `画面の内部でエラーが起きました: ${error instanceof Error ? error.message : String(error)}`;
@@ -16,15 +17,29 @@ export function ErrorNotice({
   /** 何ができなかったか。例: 実行の一覧を読めませんでした */
   title: string;
   error: unknown;
-  onRetry?: () => void;
+  /** 読み直す。Promise を返すと、終わるまでボタンが読み込み中になる */
+  onRetry?: () => unknown;
 }) {
+  const [busy, setBusy] = useState(false);
+  const retry = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onRetry?.();
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <div className="notice notice-bad" role="alert">
       <p className="notice-title">{title}</p>
-      <p>{describeError(error)}</p>
+      <p>
+        <ApiText multiline>{describeError(error)}</ApiText>
+      </p>
       {onRetry && (
-        <button type="button" onClick={onRetry}>
-          もう一度読み込む
+        // disabled にするとフォーカスが外れるので、aria-disabled にする
+        <button type="button" aria-disabled={busy} onClick={() => void retry()}>
+          {busy ? "読み込んでいます…" : "もう一度読み込む"}
         </button>
       )}
     </div>
