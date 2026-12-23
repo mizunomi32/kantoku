@@ -67,6 +67,11 @@ export interface ApiDeps {
   keepAliveMs?: number;
   /** SSE の接続の上限 (全体とトークンの種類ごとの数、受け取らない相手を待つ時間)。数を超えた要求は 429 too_many_streams にする */
   streamLimits?: StreamLimits;
+  /**
+   * すべてを許すトークンの要求と SSE の応答を始めるときに呼ぶ。env は、サーバーが fetch に渡したもの。
+   * 接続の数を制限するサーバーが、これらの接続を切らないようにするためのもの
+   */
+  onImportantRequest?: (env: unknown) => void;
 }
 
 /** トークンで許される範囲。read は参照だけ、full はすべて */
@@ -168,6 +173,7 @@ export function createApp(deps: ApiDeps) {
         429,
       );
     }
+    if (c.get("scope") !== "full") deps.onImportantRequest?.(c.env);
     return streamSSE(c, async (stream) => {
       stream.onAbort(release);
       const running = run(stream);
@@ -202,6 +208,7 @@ export function createApp(deps: ApiDeps) {
           if (scope === undefined) return false;
           // bearerAuth は、渡す Context にこのアプリの変数の型を付けない
           (c as Context<AppEnv>).set("scope", scope);
+          if (scope === "full") deps.onImportantRequest?.(c.env);
           return true;
         },
         noAuthenticationHeader: {

@@ -241,7 +241,11 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
       }
       return await inspectWorktree(await regs(), place(t));
     } catch (e) {
-      return { kind: "foreign", reason: `状態を確かめられません: ${messageOf(e)}` };
+      // 表示するとき (untouchable) に 1 行にするので、ここでは字下げしない
+      return {
+        kind: "foreign",
+        reason: `状態を確かめられません: ${e instanceof Error ? e.message : String(e)}`,
+      };
     }
   };
   /** 登録を読み直して、いまの様子を調べる。最初の一覧は、消す直前の判断には使わない */
