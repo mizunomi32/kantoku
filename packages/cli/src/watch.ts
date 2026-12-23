@@ -243,6 +243,7 @@ const isLogStatus = (v: unknown) =>
 /** 表に描ける形の、実行の記録か。daemon から受け取ったものを描く前に確かめる (描くのに使う項目だけを見る) */
 export function isRunRecord(v: unknown): v is RunRecord {
   if (!isObject(v) || typeof v.id !== "string" || !RUN_STATUSES.includes(v.status as string)) return false;
+  if (!optional(v.rerunOf, "string")) return false;
   if (typeof v.baseRef !== "string" || typeof v.baseCommit !== "string" || !Array.isArray(v.tasks))
     return false;
   return v.tasks.every(

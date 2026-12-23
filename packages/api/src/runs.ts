@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { MAX_CONCURRENCY, type OrchestratorEvent, type RunConfig, type Submission } from "@kantoku/core";
+import {
+  MAX_CONCURRENCY,
+  type OrchestratorEvent,
+  type RerunError,
+  type RerunErrorCode,
+  type RunConfig,
+  type Submission,
+} from "@kantoku/core";
 import { z } from "zod";
 
 /** 実行の投入と取り消し。daemon は RunManager をそのまま渡す */
@@ -17,6 +24,14 @@ export interface RunControl {
   submit(
     config: RunConfig,
     opts: { taskFile: string; submission?: Submission },
+  ): Promise<{ runId: string; replayed?: boolean }>;
+  /**
+   * 終わった実行を、記録に残した設定でもう一度動かす。元の実行は変えない。tasks は動かすタスクの ID で、省略すると全部。
+   * submit と同じ形で返し、submission の扱いも同じ。submit のエラーのほかに、RerunError (理由の code を持つ) を投げる
+   */
+  rerun(
+    runId: string,
+    opts: { tasks?: string[]; submission?: Submission },
   ): Promise<{ runId: string; replayed?: boolean }>;
   /** 実行を止める。この daemon が動かしていなければ false */
   cancel(runId: string): boolean;
@@ -67,6 +82,13 @@ export const SubmitBody = z.strictObject({
 });
 export type SubmitBody = z.infer<typeof SubmitBody>;
 
+/** POST /api/runs/:runId/rerun の本文。書き間違えたキーを無視して全部を動かさないよう、知らないキーは断る */
+export const RerunBody = z.strictObject({
+  /** 動かすタスクの ID。省略すると全部 */
+  tasks: z.array(z.string()).min(1, "tasks に 1 件以上のタスクの ID を指定してください").optional(),
+});
+export type RerunBody = z.infer<typeof RerunBody>;
+
 /**
  * Idempotency-Key に使える形。短いキーは、別の投入とたまたま同じになりやすいので 16 文字以上にする (UUID は 36 文字)。
  * 文字は英数字と - _ だけ (ヘッダーが 2 つ付いて ", " でつながったものも、これで断る)
@@ -83,21 +105,39 @@ export function submissionDigest(body: SubmitBody): string {
   return createHash("sha256").update(JSON.stringify(content)).digest("hex");
 }
 
+/** 再実行の内容のハッシュ。submissionDigest とは項目の数が違うので、投入のものと同じにはならない。ID の順と重なりは、意味を変えないのでそろえる */
+export function rerunDigest(runId: string, body: RerunBody): string {
+  const content = ["rerun", runId, body.tasks ? [...new Set(body.tasks)].sort() : null];
+  return createHash("sha256").update(JSON.stringify(content)).digest("hex");
+}
+
 const jaLocale = z.locales.ja();
 
 /** 本文を検証する。正しくなければ、利用者に返す説明を error に入れる */
-export function parseSubmitBody(raw: unknown): { data: SubmitBody } | { error: string } {
-  const result = SubmitBody.safeParse(raw, { error: jaLocale.localeError });
+export function parseBody<T>(schema: z.ZodType<T>, raw: unknown): { data: T } | { error: string } {
+  const result = schema.safeParse(raw, { error: jaLocale.localeError });
   if (result.success) return { data: result.data };
   return { error: `本文が正しくありません\n${z.prettifyError(result.error)}` };
 }
 
-/** submit が投げたエラーのうち、利用者に理由を返すもの */
+const RERUN_STATUS: Record<RerunErrorCode, 400 | 404 | 409> = {
+  run_not_found: 404,
+  run_not_finished: 409,
+  rerun_unavailable: 409,
+  unknown_task: 400,
+  base_not_found: 409,
+};
+
+/** submit と rerun が投げたエラーのうち、利用者に理由を返すもの */
 export function submitRejection(
   e: unknown,
-): { status: 400 | 422 | 503; code: string; message: string } | undefined {
+): { status: 400 | 404 | 409 | 422 | 503; code: string; message: string } | undefined {
   if (!(e instanceof Error)) return undefined;
   switch (e.name) {
+    case "RerunError": {
+      const { code, message } = e as RerunError;
+      return { status: RERUN_STATUS[code], code, message };
+    }
     case "ConfigError":
       return { status: 400, code: "invalid_config", message: e.message };
     case "GitError":

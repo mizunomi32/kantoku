@@ -32,16 +32,55 @@ const ROOT_HINT =
 export interface DaemonRunOptions {
   /** 対象のリポジトリ (repoRoot で正規化したもの) */
   repo: string;
-  /** タスクファイル (絶対パス) と、その中身。手元で検証したものと同じ中身を送る */
-  taskFile: string;
-  text: string;
-  /** --concurrency。指定したときだけ送る */
-  concurrency?: number;
+  /** 頼む内容。新しい実行の投入か、終わった実行の再実行 */
+  request: DaemonRequest;
   detach: boolean;
   /** root で動いていて、CLI の中での実行も daemon の起動も断る。それらを勧めない */
   localRefused?: boolean;
   io: Io;
 }
+
+export type DaemonRequest =
+  | {
+      kind: "submit";
+      /** タスクファイル (絶対パス) と、その中身。手元で検証したものと同じ中身を送る */
+      taskFile: string;
+      text: string;
+      /** --concurrency。指定したときだけ送る */
+      concurrency?: number;
+    }
+  /** tasks は動かすタスクの ID。省略すると全部 */
+  | { kind: "rerun"; runId: string; tasks?: string[] };
+
+/** 要求の送り先と本文 */
+function requestOf(request: DaemonRequest): { path: string; body: Record<string, unknown> } {
+  if (request.kind === "rerun") {
+    return {
+      path: `/api/runs/${encodeURIComponent(request.runId)}/rerun`,
+      body: request.tasks ? { tasks: request.tasks } : {},
+    };
+  }
+  return {
+    path: "/api/runs",
+    body: {
+      config: request.text,
+      taskFile: request.taskFile,
+      // タスクファイルの中の相対パスは、手元で実行するときと同じく、タスクファイルの場所を基準にする
+      baseDir: path.dirname(request.taskFile),
+      ...(request.concurrency !== undefined ? { concurrency: request.concurrency } : {}),
+    },
+  };
+}
+
+/** 頼んだ内容のせいで断られた (CLI の中で実行しても同じ) */
+const BAD_REQUEST_CODES: readonly string[] = [
+  "invalid_config",
+  "run_not_found",
+  "run_not_finished",
+  "rerun_unavailable",
+  "unknown_task",
+  "base_not_found",
+];
 
 type Submitted =
   /** daemon は動いておらず、何も送っていない。CLI の中で実行してよい */
@@ -111,13 +150,8 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
   const localHint = opts.localRefused ? ROOT_HINT : LOCAL_HINT;
   const { isSafeId, MAX_SUBMIT_BYTES } = await import("@kantoku/api");
   const key = randomUUID();
-  const body = {
-    config: opts.text,
-    taskFile: opts.taskFile,
-    // タスクファイルの中の相対パスは、手元で実行するときと同じく、タスクファイルの場所を基準にする
-    baseDir: path.dirname(opts.taskFile),
-    ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
-  };
+  const { path: target, body } = requestOf(opts.request);
+  const restart = `  ${opts.localRefused ? "持ち主が " : ""}kantoku daemon stop と kantoku daemon start で起動し直してください\n`;
   const maxAttempts = io.timing?.maxFailures ?? DEFAULT_MAX_FAILURES;
   const timeoutMs = io.timing?.requestTimeoutMs ?? DEFAULT_SUBMIT_TIMEOUT_MS;
   let maybeSent = false;
@@ -145,7 +179,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
         code: 1,
         message:
           `エラー: 動いている daemon（${access.client.origin}）は、投入の安全な送り直しに対応していない前の版なので、投入しません。\n` +
-          `  ${opts.localRefused ? "持ち主が " : ""}kantoku daemon stop と kantoku daemon start で起動し直してください\n${localHint}`,
+          `${restart}${localHint}`,
       };
     } else {
       // 大きすぎる本文は、送っている途中で接続を切られ、応答を受け取れなかったように見えることがある。送る前に確かめる
@@ -161,7 +195,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
       if (!opts.detach && since === undefined) since = await lastEventId(client, io);
       if (io.signal?.aborted) break;
       try {
-        const res = await client.post("/api/runs", {
+        const res = await client.post(target, {
           body,
           headers: { "Idempotency-Key": key },
           signal: withTimeout(timeoutMs, io.signal),
@@ -185,7 +219,19 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
           const shown = sanitizeBlock(error.message);
           // 探してから送るまでに daemon が再起動した。断られているので、登録はされていない
           if (res.status === 401) reason = shown;
-          else if (
+          else if (opts.request.kind === "rerun" && error.code === "not_found") {
+            // 実行がないとき (run_not_found) と違い、ルートそのものがない。送り直しで前の版の daemon に替わったのなら、
+            // その前に送ったものは登録されたかもしれない
+            if (maybeSent) {
+              reason = "いま動いている daemon は、再実行に対応していない前の版です";
+              break;
+            }
+            return {
+              kind: "failed",
+              code: 1,
+              message: `エラー: 動いている daemon（${client.origin}）は、再実行に対応していない前の版です。\n${restart}${localHint}`,
+            };
+          } else if (
             (res.status >= 400 && res.status < 500) ||
             error.code === "daemon_stopping" ||
             error.code === "daemon_start_failed"
@@ -197,7 +243,7 @@ async function submit(opts: DaemonRunOptions): Promise<Submitted> {
                 `エラー: daemon が投入を受け付けませんでした: ${shown}\n` +
                 (maybeSent
                   ? "  先に送った同じ投入が届いているかもしれません。kantoku list で、新しい実行がないか確かめてください\n"
-                  : error.code === "invalid_config"
+                  : BAD_REQUEST_CODES.includes(error.code)
                     ? ""
                     : localHint),
             };
