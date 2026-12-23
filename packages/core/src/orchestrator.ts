@@ -402,13 +402,11 @@ function ioFailure(res: ProcessResult): string | undefined {
   const unrecorded = res.logRecordError !== undefined;
   return joinReasons(
     res.recordError ? `プロセスを記録できません: ${res.recordError}` : undefined,
-    // 読むのをやめた原因 (残った子、書き込みが進まない) を書く
+    // 読むのをやめた原因 (出力を開いたまま残った子) を書く
     cause ? `出力を最後まで読めません: ${cause}` : undefined,
-    // ログの書き込みの失敗は、記録できていれば試行の結果を変えないので、記録できなかったときだけ書く。
-    // 書き込みが進まないことが読むのをやめた原因のとき (2 つが同じ文) は、繰り返さない
-    unrecorded && res.logError && res.logError !== cause
-      ? `ログを書き込めません: ${res.logError}`
-      : undefined,
+    // ログの書き込みの失敗は、それだけで記録もできていれば試行の結果を変えないので、ここには出てこない。
+    // 試行をエラーにするとき (読むのをやめた、記録できなかった) は、起きたこととして並べる
+    (cause || unrecorded) && res.logError ? `ログを書き込めません: ${res.logError}` : undefined,
     unrecorded
       ? `${
           res.logRecordIssue?.state === "cut" ? "出力を読むのを打ち切ったこと" : "ログが欠けたこと"
@@ -841,8 +839,13 @@ class TaskRunner {
       // 失敗の理由はここで一度だけ決め、試行の履歴と最終の結果に同じものを使う。
       // 記録の失敗と、出力を最後まで読めなかったことがいちばん優先で、次が中断、その次が残った子による不合格
       // 時間切れ (締切を過ぎて起動しなかったときを含む) と重なったら、その理由も残す
+      // 起動の失敗と重なったら、エージェントのときと同じく、それも残す
       const verifyIoError = ioFailure(verifyRes)
-        ? joinReasons(verifyRes.timedOut ? verifyTimeLimitReason : undefined, ioFailure(verifyRes))
+        ? joinReasons(
+            verifyRes.timedOut ? verifyTimeLimitReason : undefined,
+            verifyRes.spawnError ? `検証コマンドを起動できません: ${verifyRes.spawnError}` : undefined,
+            ioFailure(verifyRes),
+          )
         : undefined;
       const verifyAborted = verifyRes.aborted || opts.signal?.aborted === true;
       const strayFailed =

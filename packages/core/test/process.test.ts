@@ -220,11 +220,14 @@ describe("runProcess", () => {
     expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
     try {
       // ログの書き込みの待ち (16 KiB) を超え、パイプ (64 KiB) には収まる量を出して終わる
+      const issues: LogIssue[] = [];
       const res = await runProcess(
         sh("head -c 40000 /dev/zero; exit 0"),
-        opts({ logFile: fifo, closeGraceMs: 300 }),
+        opts({ logFile: fifo, closeGraceMs: 300, onLogIssue: (i) => issues.push(i) }),
       );
       expect(res.logError).toContain("進みません");
+      // 結果に入れるだけでなく、分かった時点で知らせる (知らせないと、試行の記録に残るのが遅れる)
+      expect(issues).toEqual([{ state: "incomplete", reason: res.logError }]);
       expect(res.exitCode).toBe(0);
       // 出力は最後まで読めているので、読むのをやめた印は付かない
       expect(res.outputCut).toBeUndefined();
@@ -249,15 +252,16 @@ describe("runProcess", () => {
           opts({ logFile: fifo, timeoutMs: 1500, closeGraceMs: 300, onLogIssue: (i) => issues.push(i) }),
         );
         expect(res.timedOut).toBe(true);
-        expect(res.logError).toContain("進まない");
+        // 2 つのことが起きている。どちらも結果に入れる
+        expect(res.logError).toBe("ログの書き込みが 300 ミリ秒のあいだ進みません");
         // 残った子の出力は読んでいないので、ログが欠けただけの結果 (logError だけ) とは区別する
         expect(res.outputCut).toBe(true);
-        // 読むのをやめた原因は、残った子ではなく、ログの書き込みが進まないこと
-        expect(res.outputCutReason).toMatch(
-          /ログの書き込みが 300 ミリ秒のあいだ進まないため、出力を読むのを打ち切りました/,
-        );
-        // 書き込みの失敗 (incomplete) ではなく、読むのをやめたこと (cut) として 1 回だけ知らせる
-        expect(issues).toEqual([{ state: "cut", reason: res.outputCutReason }]);
+        // 出力が閉じないのは残った子のため。ログが進まないだけなら、先頭が終わったあとに出力は閉じる
+        expect(res.outputCutReason).toBe(OUTPUT_CUT_REASON);
+        // 書き込みの失敗 (incomplete) ではなく、読むのをやめたこと (cut) として 1 回だけ、両方の理由を入れて知らせる
+        expect(issues).toEqual([
+          { state: "cut", reason: `${OUTPUT_CUT_REASON}（ログの書き込みにも失敗しました: ${res.logError}）` },
+        ]);
       } finally {
         closeSync(openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK));
         try {
@@ -583,11 +587,16 @@ describe("runProcess", () => {
 
     test("書けた分はログに残り、失敗した後の分は残らない", async () => {
       const go = path.join(dir, "go");
+      const firstWritten = path.join(dir, "first-written");
       const { onLogIssue } = collect(go);
-      // 1 回目の書き込み (6 バイト) は通し、2 回目を失敗させる。3 回目は、失敗を知らせたあとに出す
+      // 1 回目の書き込み (6 バイト) は通し、2 回目を失敗させる。2 回目は、1 回目を書き終えてから出す
+      // (時間で待つと、遅い環境では 2 つが 1 回の書き込みにまとまる)。3 回目は、失敗を知らせたあとに出す
       const res = await runProcess(
-        sh(`echo first; sleep 0.2; echo second; ${waitFor(go)}; echo third`),
-        opts({ onLogIssue, openLog: faultyLog({ writeAfter: 6 }) }),
+        sh(`echo first; ${waitFor(firstWritten)}; echo second; ${waitFor(go)}; echo third`),
+        opts({
+          onLogIssue,
+          openLog: faultyLog({ writeAfter: 6, onWritten: () => writeFileSync(firstWritten, "") }),
+        }),
       );
       expect(res.logError).toMatch(/ENOSPC/);
       expect(res.tail).toBe("first\nsecond\nthird\n");
@@ -657,6 +666,66 @@ describe("runProcess", () => {
           expect(res.logError).toMatch(/ENOSPC/);
           expect(res.logRecordIssue).toEqual({ state: "incomplete", reason: res.logError });
           expect(issues.map((i) => i.state)).toEqual(["incomplete", "cut"]);
+        } finally {
+          try {
+            process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+          } catch {
+            // すでに終わっている
+          }
+        }
+      },
+    );
+
+    test.skipIf(!hasSetsid)(
+      "読むのをやめたことを記録できたあとで、書き込みの失敗だけを記録できなかったら、記録できなかったのは書き込みの失敗とする",
+      async () => {
+        const pidFile = path.join(dir, "cut-recorded.pid");
+        const issues: LogIssue[] = [];
+        const res = await runProcess(
+          sh(`echo out; ${escapedChild(pidFile)}; exit 0`),
+          opts({
+            closeGraceMs: 300,
+            openLog: faultyLog({ close: true }),
+            onLogIssue: (issue) => {
+              issues.push(issue);
+              // 1 回目 (読むのをやめた) は記録でき、2 回目 (書き込みの失敗を足した cut) は記録できない
+              if (issues.length === 2) throw new Error("記録できません");
+            },
+          }),
+        );
+        try {
+          expect(issues.map((i) => i.state)).toEqual(["cut", "cut"]);
+          expect(res.logError).toMatch(/EIO/);
+          expect(res.logRecordError).toBe("記録できません");
+          expect(res.logRecordIssue).toEqual({ state: "incomplete", reason: res.logError });
+        } finally {
+          try {
+            process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+          } catch {
+            // すでに終わっている
+          }
+        }
+      },
+    );
+
+    test.skipIf(!hasSetsid)(
+      "書き込みの失敗も、読むのをやめたことも記録できなかったら、最初に記録できなかった方を返す",
+      async () => {
+        const pidFile = path.join(dir, "both-unrecorded.pid");
+        const res = await runProcess(
+          sh(`${escapedChild(pidFile)}; echo out; sleep 30`),
+          opts({
+            closeGraceMs: 300,
+            openLog: faultyLog({ writeAfter: 0 }),
+            onLogIssue: (issue) => {
+              throw new Error(`記録できません (${issue.state})`);
+            },
+          }),
+        );
+        try {
+          expect(res.outputCut).toBe(true);
+          expect(res.logRecordError).toBe("記録できません (incomplete)");
+          expect(res.logRecordIssue).toEqual({ state: "incomplete", reason: res.logError });
         } finally {
           try {
             process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");

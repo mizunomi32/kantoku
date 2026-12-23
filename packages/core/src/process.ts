@@ -30,12 +30,9 @@ export interface LogIssue {
 /** 出力を開いたまま残った子がいて、読むのをやめたときの理由 */
 export const OUTPUT_CUT_REASON = "別のプロセスグループに移った子が出力を開いたまま残っています";
 
-/**
- * 読むのをやめたログ (cut) の理由。読むのをやめた原因を先に書き、ログの書き込みにも失敗していれば、それを続けて書く。
- * 書き込みが進まないことが読むのをやめた原因のとき (2 つが同じ文) は、繰り返さない
- */
+/** 読むのをやめたログ (cut) の理由。読むのをやめた原因を先に書き、ログの書き込みにも失敗していれば、それを続けて書く */
 export function cutLogReason(cause: string, logError?: string): string {
-  return logError && logError !== cause ? `${cause}（ログの書き込みにも失敗しました: ${logError}）` : cause;
+  return logError ? `${cause}（ログの書き込みにも失敗しました: ${logError}）` : cause;
 }
 
 /** 例外の理由。読めなければ決まった文を使う */
@@ -154,15 +151,20 @@ export interface ProcessResult {
    * まだ動いていれば、プロセスは止めている
    */
   logRecordError?: string;
-  /** logRecordError のとき、記録できなかった知らせ (最初に失敗したもの) */
+  /**
+   * logRecordError のとき、記録できなかったこと (最初に失敗したもの)。
+   * 送った知らせそのものではなく、その知らせで新しく伝えようとしたことを入れる。読むのをやめたことを記録できたあとで、
+   * 書き込みの失敗を cut の知らせに入れて送り直し、それが失敗したのなら、記録できなかったのは書き込みの失敗の方
+   * (state は incomplete)
+   */
   logRecordIssue?: LogIssue;
   /**
    * 先頭のプロセスが終わったあと closeGraceMs 待っても出力が閉じず、読むのをやめたとき true。
-   * ログの書き込みが進まず、読むのを止めたまま打ち切ったときも true (このときは logError も付く)。
-   * 出力の残りは失われているので、events や tail は最後までそろっていない。ログにもその先はない
+   * 出力の残りは失われているので、events や tail は最後までそろっていない。ログにもその先はない。
+   * そのときログの書き込みも進んでいなければ、logError も付く
    */
   outputCut?: boolean;
-  /** outputCut のとき、読むのをやめた原因 (残った子が出力を開いている、ログの書き込みが進まない) */
+  /** outputCut のとき、読むのをやめた原因 (残った子が出力を開いている) */
   outputCutReason?: string;
   /**
    * 先頭のプロセスが終わった時点で、同じプロセスグループにまだ子が残っていて、止めたとき true。
@@ -502,7 +504,8 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     };
     let exit: Pick<ProcessResult, "exitCode" | "signal" | "spawnError"> | undefined;
 
-    const report = (issue: LogIssue) => {
+    /** issue を知らせる。fact は、この知らせで新しく伝えること (記録できなかったときに覚える) */
+    const report = (issue: LogIssue, fact: LogIssue = issue) => {
       try {
         opts.onLogIssue?.(issue);
       } catch (e) {
@@ -511,7 +514,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         // 覚えるのは、最初に記録できなかった知らせ。エラーの文は、記録できなかったものから組み立てる
         if (logRecordError === undefined) {
           logRecordError = reasonOf(e, "ログの状態を記録できませんでした");
-          logRecordIssue = issue;
+          logRecordIssue = fact;
         }
         stop();
       }
@@ -523,8 +526,10 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     const lost = (reason: string) => {
       if (logError) return;
       logError = reason;
-      if (outputCutReason === undefined) report({ state: "incomplete", reason });
-      else report({ state: "cut", reason: cutLogReason(outputCutReason, reason) });
+      const fact: LogIssue = { state: "incomplete", reason };
+      if (outputCutReason === undefined) report(fact);
+      // 読むのをやめたことは、もう知らせてある。ここで新しく伝えるのは、書き込みの失敗の方
+      else report({ state: "cut", reason: cutLogReason(outputCutReason, reason) }, fact);
     };
     /** 出力を読むのをやめた。原因を覚え、ログの書き込みの失敗と重なっていれば、両方を理由に入れて知らせる */
     const cut = (cause: string) => {
@@ -668,8 +673,6 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     });
 
     const stalledLog = () => `ログの書き込みが ${closeGraceMs} ミリ秒のあいだ進みません`;
-    const stalledCut = () =>
-      `ログの書き込みが ${closeGraceMs} ミリ秒のあいだ進まないため、出力を読むのを打ち切りました`;
     const finish = (r: Pick<ProcessResult, "exitCode" | "signal" | "spawnError">) => {
       if (exit) return;
       exit = r;
@@ -748,12 +751,14 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
             closeTimer = setTimeout(giveUp, closeGraceMs);
             return;
           }
-          // 書き込みが closeGraceMs の間まったく進まないなら (ファイルシステムが止まったなど)、
-          // 待ち続けると実行の枠を返せないので、ログを書けなかったものとして打ち切る
-          // 読むのを止めたまま打ち切るので、読んでいない出力が残っているかもしれない。結果も信じられないので、
-          // 書き込みの失敗 (incomplete) ではなく、読むのをやめたこと (cut) として知らせる
-          logError ??= stalledCut();
-          cut(stalledCut());
+          // 書き込みが closeGraceMs の間まったく進まない (ファイルシステムが止まったなど)。待ち続けると
+          // 実行の枠を返せないので打ち切る。ここでは 2 つのことが起きている。
+          // - 出力が閉じていない。ログが進まないだけなら、先頭が終わったときに Node が出力の読み込みを再開するので、
+          //   出力は閉じる。閉じないのは、出力を開いたまま残った子がいるから
+          // - ログの書き込みが進んでいない
+          // どちらも理由に入れ、出力を読み切れていないので、読むのをやめたこと (cut) として 1 回で知らせる
+          logError ??= stalledLog();
+          cut(OUTPUT_CUT_REASON);
           draining = false;
           log.destroy();
           for (const s of streams) s.destroy();

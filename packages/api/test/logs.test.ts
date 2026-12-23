@@ -1,9 +1,10 @@
 import { appendFileSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import fsPromises, { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { attemptLogPath, Store } from "@kantoku/core";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "../src/app.ts";
 import { isSafeId, readLogChunk, utf8Boundary } from "../src/logs.ts";
 import { idle } from "./helpers.ts";
@@ -406,6 +407,74 @@ describe("途中で切れた文字", () => {
     const messages = await readSse(await app().request(url("?follow=1"), { headers: auth }));
     expect(messages.at(-1)?.event).toBe("end");
     expect(JSON.parse(messages.at(-1)?.data ?? "")).toMatchObject({ offset: 7 });
+  });
+});
+
+describe("ログを読む権限がないとき", () => {
+  // テストは root で動くこともあり、権限を外しても読めてしまうので、開く処理を差し替えて EACCES を起こす
+  const denied = (file: string) =>
+    Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES", path: file });
+  let spy: ReturnType<typeof vi.spyOn> | undefined;
+  const denyLogs = () => {
+    const real = fsPromises.open;
+    spy = vi
+      .spyOn(fsPromises, "open")
+      .mockImplementation(((file: string, ...rest: unknown[]) =>
+        String(file).endsWith(".log")
+          ? Promise.reject(denied(String(file)))
+          : (real as (...a: unknown[]) => unknown)(file, ...rest)) as typeof fsPromises.open);
+    // 名前付きで取り込んだ側 (logs.ts の open) にも差し替えを届ける
+    syncBuiltinESMExports();
+  };
+  afterEach(() => {
+    spy?.mockRestore();
+    spy = undefined;
+    syncBuiltinESMExports();
+  });
+  const guarded = (errors: unknown[]) =>
+    createApp({
+      ...idle,
+      token: TOKEN,
+      store,
+      info: { version: "0", repo, pid: 1 },
+      logPollMs: 50,
+      logError: (e) => errors.push(e),
+    });
+
+  test("通常の取得は、ないことにはせず 500 を返し、応答にパスを入れない", async () => {
+    // ログの失敗を記録した試行でも、ファイルがあるかどうかは確かめられないので log_not_found にはしない
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "incomplete", reason: "EACCES: permission denied" },
+      endedAt: "2026-12-20T10:01:00.000Z",
+    });
+    denyLogs();
+    const errors: unknown[] = [];
+    const res = await guarded(errors).request(url(), { headers: auth });
+    expect(res.status).toBe(500);
+    const body = await res.text();
+    expect(JSON.parse(body)).toMatchObject({ error: { code: "internal_error" } });
+    expect(body).not.toContain(repo);
+    expect(body).not.toContain("EACCES");
+    // 理由は daemon の側に残す
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as NodeJS.ErrnoException).code).toBe("EACCES");
+  });
+
+  test("追従は、missing の end にはせず event: error を送って閉じ、応答にパスを入れない", async () => {
+    store.updateAttempt("run-1", "a", 1, {
+      agentLog: { state: "incomplete", reason: "EACCES: permission denied" },
+      endedAt: "2026-12-20T10:01:00.000Z",
+    });
+    denyLogs();
+    const errors: unknown[] = [];
+    const res = await guarded(errors).request(url("?follow=1"), { headers: auth });
+    const text = await res.text();
+    expect(text).toContain("event: error");
+    expect(text).toContain("internal_error");
+    expect(text).not.toContain("event: end");
+    expect(text).not.toContain(repo);
+    expect(text).not.toContain("EACCES");
+    expect(errors).toHaveLength(1);
   });
 });
 

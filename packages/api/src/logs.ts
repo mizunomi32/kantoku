@@ -72,6 +72,8 @@ export interface LogChunk {
 /**
  * offset バイト目から最大 limit バイトを読む。ファイルがなければ undefined
  * (置き場を作れず、途中のパスがディレクトリでないときの ENOTDIR も、ファイルがないことに含める)。
+ * 読む権限がない (EACCES / EPERM) ときは、ファイルがあるかどうかを確かめられないので、ないことにはせずに投げる。
+ * 呼び出し側は内部のエラーとして返す (メッセージにパスは入れない)。
  * 末尾の文字が途中で切れているときは、続きが来るまで次の読み出しに回す。
  * ただし final (もう書き足されない) なら、ファイルの最後まで返す (切れた文字は U+FFFD になる)
  */
@@ -113,7 +115,9 @@ export function attemptFinished(run: RunRecord | undefined, taskId: string, atte
 
 /**
  * API が返すログの状態。記録にある状態 (complete / incomplete / cut) に、記録がないことを表す unknown を加えたもの。
- * unknown は「分からない」で、完全とは言えない (動いている途中の試行、途中で親が落ちた試行、前の版で動かした試行)
+ * unknown は「分からない」で、完全とは言えない。そのログの書き出しを終えるか、欠けたと分かるまでの間の状態で、
+ * 動いている途中の試行でも、エージェントが終わっていれば agent のログには状態が付き、欠けたと分かればその時点で付く。
+ * 記録の前に親が落ちた試行と、前の版で動かした試行は unknown のまま (落ちる前に記録した状態は残る)
  */
 export type ApiLogState = LogState | "unknown";
 

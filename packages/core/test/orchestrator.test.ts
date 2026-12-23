@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
@@ -1266,6 +1266,84 @@ describe("ログの欠け", () => {
   );
 
   test.skipIf(!hasSetsid)(
+    "打ち切ったことは記録でき、そのあとの書き込みの失敗だけを記録できないときは、打ち切りを記録できなかったとは書かない",
+    async () => {
+      const pidFile = path.join(repo, "..", `escaped-rec-cut-${path.basename(repo)}.pid`);
+      // 分かった時点の記録のうち、2 回目 (書き込みの失敗を足した cut) だけを失敗させる
+      class SecondFails extends Store {
+        marks = 0;
+        override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
+          if (args[3].agentLog && !("agentExitCode" in args[3]) && ++this.marks === 2) {
+            throw new Error("database or disk is full");
+          }
+          super.updateAttempt(...args);
+        }
+      }
+      const store = new SecondFails(path.join(repo, ".kantoku", "kantoku.db"));
+      try {
+        const { record } = await run(
+          config([task("a", `echo out; echo a > a.txt; ${escapedChild(pidFile)}`)]),
+          { store, openLog: faultyLog({ close: true }) },
+        );
+        expect(store.marks).toBe(2);
+        const reason = record.tasks[0]?.attempts[0]?.agentLog?.reason ?? "";
+        const writeError = /（ログの書き込みにも失敗しました: (.*EIO.*)）$/.exec(reason)?.[1];
+        expect(writeError).toBeDefined();
+        expect(record.tasks[0]?.error).toBe(
+          `出力を最後まで読めません: ${CHILD_LEFT}。ログを書き込めません: ${writeError}。${UNRECORDED_LOSS}: database or disk is full`,
+        );
+      } finally {
+        store.close();
+        await killEscaped(pidFile);
+      }
+    },
+  );
+
+  test.skipIf(!hasSetsid)(
+    "時間切れで止めたあと出力の読み取りも打ち切ったら、時間切れの理由も残す",
+    async () => {
+      const pidFile = path.join(repo, "..", `escaped-timeout-${path.basename(repo)}.pid`);
+      try {
+        const { record } = await run(
+          config([task("a", `echo a > a.txt; ${escapedChild(pidFile)}; sleep 30`, { timeoutMinutes: 0.02 })]),
+        );
+        const t = record.tasks[0];
+        expect(t?.attempts[0]?.timedOut).toBe(true);
+        expect(t?.status).toBe("error");
+        expect(t?.error).toBe(`0.02 分以内に終わりませんでした。出力を最後まで読めません: ${CHILD_LEFT}`);
+        expect(t?.attempts[0]?.error).toBe(t?.error);
+      } finally {
+        await killEscaped(pidFile);
+      }
+    },
+  );
+
+  test("検証を起動できず、ログも開けず、そのことも記録できないときは、起動の失敗も残す", async () => {
+    const store = unrecordingStore("incomplete");
+    try {
+      const events: OrchestratorEvent[] = [];
+      const done = runTasks(config([task("a", "echo a > a.txt", { verify: "true" })]), {
+        taskFile: "k.yaml",
+        runId: "run-1",
+        store,
+        openLog: faultyLog({ open: true, only: isVerifyLog }),
+        onEvent: (e) => {
+          events.push(e);
+          // 検証を起動する直前に作業ディレクトリを消し、起動を失敗させる (cwd がないと spawn が ENOENT になる)
+          if (e.type === "task.verifying") rmSync(worktreePath(repo, "run-1", "a"), { recursive: true });
+        },
+      });
+      const record = await done;
+      const a = record.tasks[0]?.attempts[0];
+      expect(a?.verifyLog?.reason).toMatch(/EACCES/);
+      expect(a?.error).toMatch(/^検証コマンドを起動できません: spawn .*ENOENT。ログを書き込めません: /);
+      expect(a?.error?.endsWith(`${UNRECORDED_LOSS}: database or disk is full`)).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  test.skipIf(!hasSetsid)(
     "書き込みの失敗を記録できず、そのあとで出力の読み取りも打ち切ったときは、どちらの失敗も書く",
     async () => {
       const pidFile = path.join(repo, "..", `escaped-unrec-loss-${path.basename(repo)}.pid`);
@@ -1553,9 +1631,11 @@ describe("ログの欠け", () => {
         const t = record.tasks[0];
         const child = "別のプロセスグループに移った子が出力を開いたまま残っています";
         expect(t?.status).toBe("error");
-        // エラーの原因は残った子で、その前のログの書き込みの失敗ではない
-        expect(t?.error).toBe(`出力を最後まで読めません: ${child}`);
-        expect(t?.error).not.toContain("ENOSPC");
+        const lost = logEvents(events)[0];
+        const writeError = lost?.type === "task.log" ? lost.reason : "";
+        expect(writeError).toMatch(/ENOSPC/);
+        // エラーの原因は残った子。その前のログの書き込みの失敗は、原因としてではなく、起きたこととして後ろに並べる
+        expect(t?.error).toBe(`出力を最後まで読めません: ${child}。ログを書き込めません: ${writeError}`);
         const log = t?.attempts[0]?.agentLog;
         expect(log?.state).toBe("cut");
         // 理由には、打ち切った原因と、書き込みの失敗の両方を残す

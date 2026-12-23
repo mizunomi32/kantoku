@@ -60,6 +60,8 @@ export interface LogFault {
   writeDelayMs?: number;
   /** 閉じるときに失敗させる */
   close?: boolean;
+  /** 書き込みが成功して終わるたびに呼ばれる。written は、それまでに書けたバイト数 */
+  onWritten?: (written: number) => void;
   /** この関数が true を返したファイルだけを失敗させる。省略するとすべて */
   only?: (file: string) => boolean;
 }
@@ -79,7 +81,11 @@ export function faultyLog(fault: LogFault): OpenLog {
     const failing = (length: number, cb: Callback, pass: (done: Callback) => void) => {
       if (fault.writeAfter === undefined || written < fault.writeAfter) {
         written += length;
-        pass(cb);
+        const total = written;
+        pass((err, ...rest) => {
+          if (!err) fault.onWritten?.(total);
+          cb(err, ...rest);
+        });
         return;
       }
       setTimeout(() => cb(fsError("ENOSPC", "write")), fault.writeDelayMs ?? 0);
