@@ -786,7 +786,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
           return;
         }
         lost(stalledLog(logStallMs));
-        // 書き込みを待っていた出力を手放す
+        // もう書かせない。待っていた出力は、いまの書き込みが戻ったときに手放される (戻らなければ残るが、増えはしない)
         log.destroy();
         resumeReading();
       };
