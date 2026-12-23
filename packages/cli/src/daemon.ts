@@ -1260,15 +1260,10 @@ export function daemonStop(repo: string, io: DaemonIo): Promise<number> {
 }
 
 /** 止めた daemon が動かしていて、記録が「実行中」のまま残った実行の知らせ。なければ undefined */
-async function openRuns(repo: string, info: DaemonInfo): Promise<string | undefined> {
-  const file = path.join(kantokuDir(repo), "kantoku.db");
-  let store: Store | undefined;
+function openRuns(repo: string, info: DaemonInfo): string | undefined {
   try {
-    // 記録がなければ、作らない
-    if (!(await lstat(file).catch(() => undefined))) return undefined;
-    store = new Store(file);
-    const ids = store
-      .runningRuns()
+    // 止めるだけなので、記録を作らず、前の版のものを移行もしない
+    const ids = Store.peekRunningRuns(path.join(kantokuDir(repo), "kantoku.db"))
       .filter(({ pid, startedAt, executor = {} }) => {
         if (pid !== info.pid || (executor.pidNs ?? info.pidNs) !== info.pidNs) return false;
         // 開始時刻がなければ、この daemon の起動よりあとに登録されたもの
@@ -1284,8 +1279,6 @@ async function openRuns(repo: string, info: DaemonInfo): Promise<string | undefi
     );
   } catch (e) {
     return `警告: 「実行中」のまま残った実行がないかを、確かめられませんでした: ${sanitizeLine(e instanceof Error ? e.message : String(e))}\n`;
-  } finally {
-    store?.close();
   }
 }
 
@@ -1407,7 +1400,7 @@ async function stop(repo: string, io: DaemonIo): Promise<number> {
   // 強制終了されたときなど、daemon が自分で消せなかった分を片付ける
   // (ほかがロックを持っているなら、もう次の daemon が起動していて、そちらが置き換える)
   const { left } = await removeInfo(repo, info);
-  const open = await openRuns(repo, info);
+  const open = openRuns(repo, info);
   if (left) {
     io.stderr(`エラー: daemon は止めました (pid ${info.pid}) が、${leftNote(left)}`);
     if (open) io.stderr(open);

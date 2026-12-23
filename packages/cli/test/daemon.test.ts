@@ -1,12 +1,13 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { constants, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { constants, existsSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import {
   access,
   appendFile,
   chmod,
   mkdir,
   open,
+  readdir,
   readFile,
   rm,
   stat,
@@ -20,7 +21,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { processAlive, Store, VERSION } from "@kantoku/core";
+import { MIGRATIONS, processAlive, Store, VERSION } from "@kantoku/core";
 import {
   acquireDaemonLock,
   DaemonAlreadyRunningError,
@@ -363,6 +364,90 @@ describe("daemon start / status / stop", () => {
     expect(res).toMatchObject({ code: 0, stdout: `daemon を止めました (pid ${info.pid})\n` });
     expect(res.stderr).toContain("「実行中」のまま残っています: run-left, run-plain\n");
     expect(res.stderr).toContain("kantoku close <runId>");
+  });
+
+  describe("stop は、記録を読むだけで、作りも移行もしない", () => {
+    const file = () => path.join(repo, ".kantoku", "kantoku.db");
+    const files = async () => (await readdir(path.dirname(file()))).filter((f) => f.startsWith("kantoku.db"));
+    /** daemon を起動し、記録を put の置いたものに替えてから止める */
+    async function stopWith(put: (info: DaemonInfo) => unknown) {
+      expect((await daemonCli(["start"])).code).toBe(0);
+      const info = (await readDaemonFile(repo)) as DaemonInfo;
+      for (const f of await files()) await rm(path.join(path.dirname(file()), f));
+      await put(info);
+      const res = await daemonCli(["stop"]);
+      expect(res).toMatchObject({ code: 0, stdout: `daemon を止めました (pid ${info.pid})\n` });
+      return res.stderr;
+    }
+    /** 前の版の DB。その daemon の、実行中の実行が 1 つある */
+    function old(version: number, info: DaemonInfo, at = file()): DatabaseSync {
+      const db = new DatabaseSync(at);
+      db.exec("PRAGMA journal_mode = WAL");
+      for (const sql of MIGRATIONS.slice(0, version)) db.exec(sql);
+      db.exec(`PRAGMA user_version = ${version}`);
+      db.prepare(
+        "INSERT INTO runs(id, repo, base_ref, base_commit, task_file, concurrency, status, started_at) VALUES ('run-old', ?, 'HEAD', '0', '', 1, 'running', ?)",
+      ).run(repo, new Date(Date.parse(info.startedAt) + 1).toISOString());
+      if (version > 1) db.prepare("UPDATE runs SET pid = ?").run(info.pid);
+      return db;
+    }
+    const versionOf = () => {
+      const db = new DatabaseSync(file());
+      try {
+        return db.prepare("PRAGMA user_version").get()?.user_version;
+      } finally {
+        db.close();
+      }
+    };
+
+    test("リンク先のないリンクなら、リンク先を作らない", async () => {
+      const target = path.join(repo, "elsewhere.db");
+      expect(await stopWith(() => symlink(target, file()))).toBe("");
+      expect(await exists(target)).toBe(false);
+    });
+
+    test("空のファイルは、空のまま残す", async () => {
+      expect(await stopWith(() => writeFile(file(), ""))).toBe("");
+      expect(await readFile(file(), "utf8")).toBe("");
+      expect(await files()).toEqual(["kantoku.db"]);
+    });
+
+    test("前の版の DB は、移行せずに読む", async () => {
+      const stderr = await stopWith((info) => old(MIGRATIONS.length - 2, info).close());
+      expect(stderr).toContain("「実行中」のまま残っています: run-old\n");
+      expect(await files()).toEqual(["kantoku.db"]);
+      expect(versionOf()).toBe(MIGRATIONS.length - 2);
+    });
+
+    test("pid の記録がない版の DB なら、確かめられないと伝える", async () => {
+      expect(await stopWith((info) => old(1, info).close())).toContain(
+        "確かめられませんでした: 記録が古い形式",
+      );
+      expect(versionOf()).toBe(1);
+    });
+
+    test("まだ DB のファイルに移っていない WAL の内容も読む", async () => {
+      let open: DatabaseSync | undefined;
+      try {
+        const stderr = await stopWith(async (info) => {
+          // 止まる daemon は、消した DB の -wal を名前で消すことがあるので、別の場所に置く
+          const at = path.join(repo, "real.db");
+          open = old(MIGRATIONS.length - 2, info, at);
+          expect(existsSync(`${at}-wal`)).toBe(true);
+          await symlink(at, file());
+        });
+        expect(stderr).toContain("「実行中」のまま残っています: run-old\n");
+      } finally {
+        open?.close();
+      }
+      expect(versionOf()).toBe(MIGRATIONS.length - 2);
+    });
+
+    test("壊れた DB は、確かめられないと伝えて、そのまま残す", async () => {
+      const broken = "これは SQLite の DB ではない\n".repeat(200);
+      expect(await stopWith(() => writeFile(file(), broken))).toContain("確かめられませんでした: ");
+      expect(await readFile(file(), "utf8")).toBe(broken);
+    });
   });
 
   test("status は実行中の実行だけを表示する", async () => {
@@ -2669,6 +2754,8 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
     time: State;
     proc: boolean;
     start: Start;
+    /** シグナル 0 で、プロセスがあると分かるか */
+    alive: boolean;
   }
   const theirs = (state: State, name: string) => (state === "noFile" ? undefined : `${name}-a`);
   const ours = (state: State, name: string) =>
@@ -2740,7 +2827,7 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
   }
 
   test("どの組み合わせも、決めた表のとおりになる", () => {
-    expect(all).toHaveLength(4 ** 4 * 2 * 4);
+    expect(all).toHaveLength(4 ** 4 * 2 * 4 * 2);
     const wrong = all
       .filter((c) => see(c) !== expected(c))
       .map((c) => ({ ...c, got: see(c), want: expected(c) }));
@@ -2761,8 +2848,6 @@ describe("daemon.json のプロセスの見え方 (起動 ID と名前空間の�
       if (got === "gone") {
         const absent = (c.start === "absent" && !c.alive) || (c.start === "mismatch" && c.time !== "diff");
         expect(c.boot === "diff" && c.pid === "same" && c.proc && absent, where).toBe(true);
-    /** シグナル 0 で、プロセスがあると分かるか */
-    alive: boolean;
       }
       // pid だけで判断する (前の版のファイルの扱い) のは、開始時刻がなく、起動 ID・pid・ネットワークに違う値がないときだけ
       // (時刻の名前空間は、開始時刻を比べるときにだけ効く)

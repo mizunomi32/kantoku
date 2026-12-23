@@ -1,6 +1,7 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import type { AgentKind } from "./config.ts";
 import type { DiffStat } from "./git.ts";
 import {
@@ -321,6 +322,15 @@ function executorOf(run: Row): Pick<RunRecord, "pid" | "executor"> {
   });
   return compact({ pid: num(run.pid), executor: Object.keys(mark).length ? mark : undefined });
 }
+
+/** running と記録されている実行の、動かしているプロセスの記録 */
+export type RunningRun = Pick<RunRecord, "id" | "startedAt" | "pid" | "executor">;
+
+const runningRunOf = (r: Row): RunningRun => ({
+  id: str(r.id) as string,
+  startedAt: str(r.started_at) as string,
+  ...executorOf(r),
+});
 
 /** 同じ実行 ID の、別の登録 (後継) と取り違えないための照合。claimed は、動かし始められていたか (claimedAt があるか) */
 export interface ExpectedRun {
@@ -864,13 +874,42 @@ export class Store {
   }
 
   /** running と記録されている実行の、動かしているプロセスの記録 */
-  runningRuns(): Pick<RunRecord, "id" | "startedAt" | "pid" | "executor">[] {
+  runningRuns(): RunningRun[] {
     const rows = this.db.prepare("SELECT * FROM runs WHERE status = 'running' ORDER BY started_at").all();
-    return (rows as Row[]).map((r) => ({
-      id: str(r.id) as string,
-      startedAt: str(r.started_at) as string,
-      ...executorOf(r),
-    }));
+    return (rows as Row[]).map(runningRunOf);
+  }
+
+  /**
+   * runningRuns と同じものを、DB を変えずに読む。前の版の DB を新しい版に移行せず、ファイルも作らない。
+   * DB がない (リンク先がないときも) か、まだ表がなければ、空。読めなければ例外を投げる
+   */
+  static peekRunningRuns(file: string): RunningRun[] {
+    let real: string;
+    try {
+      real = realpathSync(file);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw e;
+    }
+    // WAL の DB は、読み取り専用で開いても -wal と -shm を作って残す。どちらのジャーナルもなければ、内容は DB のファイルに
+    // そろっているので、変わらないファイルとして (immutable) 読む。ジャーナルがあれば、その内容も合わせて読む
+    const whole = !["-wal", "-journal"].some((suffix) => existsSync(real + suffix));
+    const db = new DatabaseSync(whole ? `${pathToFileURL(real).href}?immutable=1` : real, {
+      readOnly: true,
+      timeout: BUSY_TIMEOUT_MS,
+    });
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'runs'").get()) return [];
+      const rows = db
+        .prepare("SELECT * FROM runs WHERE status = 'running' ORDER BY started_at")
+        .all() as Row[];
+      // pid を記録する前の版の DB。だれが動かしていたのかが分からない
+      if (rows.some((r) => !("pid" in r)))
+        throw new Error("記録が古い形式で、動かしていたプロセスが分かりません");
+      return rows.map(runningRunOf);
+    } finally {
+      db.close();
+    }
   }
 
   /** 実行の一覧を新しい順に返す */
