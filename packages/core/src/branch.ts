@@ -169,6 +169,16 @@ export class TaskBranch {
     }
   }
 
+  /** commit がタスクのブランチに入っているか。ブランチがないか、別名にされているか、確かめられなければ false */
+  async holds(commit: string): Promise<boolean> {
+    try {
+      const tip = await this.tip();
+      return tip !== undefined && (await contains(this.repo, tip, commit));
+    } catch {
+      return false;
+    }
+  }
+
   /** HEAD の指すブランチ (refs/heads/ から始まる)。どのブランチも指していなければ undefined */
   private async headRef(): Promise<string | undefined> {
     try {

@@ -682,9 +682,16 @@ class TaskRunner {
     const { commit: work, ...outcome } = result;
     // 分からないと決めたものを、HEAD で補わない (このタスクの作業ではないコミットを指すことがある)
     const commit = "commit" in result ? work : await this.branches.get(task.id)?.head();
+    // 成功なら、ブランチに入っていることを確かめてある。ベースのコミットなら、失う作業はない
+    const done = result.status === "passed" || result.status === "no-changes";
+    const offBranch =
+      commit !== undefined &&
+      !done &&
+      commit !== this.c.baseCommit &&
+      !(await this.branches.get(task.id)?.holds(commit));
     store.updateTask(runId, task.id, {
       status: result.status,
-      ...(commit ? { commit } : {}),
+      ...(commit ? { commit, offBranch } : {}),
       ...(result.diff ? { diff: result.diff } : {}),
       ...(result.error ? { error: result.error } : {}),
     });

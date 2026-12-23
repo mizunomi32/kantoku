@@ -312,6 +312,33 @@ describe("reflog の最後が HEAD と違うときは、索引を見て、置い
   });
 });
 
+describe("記録したコミットが、終わったときにタスクのブランチになかったかを記録する", () => {
+  test.each([
+    ["不合格でも、ブランチにある", commit("x"), { verify: "false" }, "failed", undefined],
+    ["検証がブランチを巻き戻した", commit("x"), { verify: "git reset -q --hard HEAD~1" }, "error", true],
+    [
+      "不合格で、巻き戻してもいた",
+      commit("x"),
+      { verify: "git reset -q --hard HEAD~1; false" },
+      "failed",
+      true,
+    ],
+    [
+      "ブランチには残っていて、HEAD だけ前に移った",
+      `${commit("x")}; git checkout -q --detach HEAD~1`,
+      {},
+      "error",
+      undefined,
+    ],
+    ["作業がない", "exit 3", {}, "error", undefined],
+  ])("%s", async (_, agent, extra, status, offBranch) => {
+    const t = await run(agent, extra);
+    expect(t.status).toBe(status);
+    expect(t.commit).toBeDefined();
+    expect(t.offBranch).toBe(offBranch);
+  });
+});
+
 describe("やめたか、手で終えた cherry-pick の記録だけが残っていても、エラーにしない", () => {
   beforeEach(async () => {
     for (const name of ["side", "side2", "side3"]) {

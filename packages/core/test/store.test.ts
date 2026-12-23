@@ -754,6 +754,28 @@ describe("Store", () => {
     expect(attempt()?.unstopped).toBe("止められません");
   });
 
+  test("版 7 の DB を開くと off_branch を足し、前からあるタスクは「分からない」に読む", async () => {
+    const file = path.join(await tempDir("store"), "kantoku.db");
+    const raw = new DatabaseSync(file);
+    for (const sql of MIGRATIONS.slice(0, 7)) raw.exec(sql);
+    raw.exec("PRAGMA user_version = 7");
+    raw.exec(`
+      INSERT INTO runs (id, repo, base_ref, base_commit, task_file, concurrency, status, started_at)
+      VALUES ('old', '/repo', 'main', 'abc', 'k.yaml', 1, 'completed', '2026-12-20T09:00:00.000Z');
+      INSERT INTO tasks (run_id, id, position, agent, status, branch, worktree, commit_sha)
+      VALUES ('old', 'a', 0, 'command', 'error', 'b', '/w', 'c1');
+    `);
+    raw.close();
+    const store = open(file);
+    const task = () => store.getRun("old")?.tasks[0];
+    expect(task()).toMatchObject({ commit: "c1" });
+    expect(task()).not.toHaveProperty("offBranch");
+    store.updateTask("old", "a", { commit: "c2", offBranch: true });
+    expect(task()).toMatchObject({ commit: "c2", offBranch: true });
+    store.updateTask("old", "a", { commit: "c3", offBranch: false });
+    expect(task()).not.toHaveProperty("offBranch");
+  });
+
   test("古い DB を複数のプロセスが同時に開いても、移行は 1 度だけ行う", async () => {
     const dir = await tempDir("store");
     const file = path.join(dir, "kantoku.db");

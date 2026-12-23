@@ -767,17 +767,9 @@ tasks:
 
   test("最初に確かめたあとでブランチが消されても、消す直前に気づいて残す", async () => {
     await git(repo, ["branch", "rescued", commitOf("alpha")]);
-    const res = await cliWith(
-      {
-        processesUsingDirs: (dirs: string[]) => {
-          execFileSync("git", ["branch", "-q", "-D", "rescued"], { cwd: repo });
-          return new Map(dirs.map((d) => [d, []]));
-        },
-      },
-      repo,
-      "clean",
-      runId,
-    );
+    // 最初の rev-list --not が答えたあとで、ブランチを消す
+    const body = `case "$*" in "rev-list "*--not*) "$git" "$@"; code=$?; "$git" branch -q -D rescued 2>/dev/null; exit $code;; esac`;
+    const res = await withGit(body, () => clean());
     expect(res.code).toBe(1);
     expect(res.stderr).toContain("作業のあるコミットが、どのブランチにもないので残します");
     expect(existsSync(wt("alpha"))).toBe(true);
@@ -786,9 +778,65 @@ tasks:
   test("一緒に消すほかのタスクのブランチにだけあれば、--delete-branches では残す", async () => {
     const lost = commitOf("alpha");
     await git(wt("beta"), ["reset", "-q", "--hard", lost]);
-    await expectAlphaKept("作業のあるコミットが、どのブランチにもないので残します", "--delete-branches");
+    await expectAlphaKept(
+      "作業のあるコミットが、一緒に消すブランチにしかないので残します",
+      "--delete-branches",
+    );
     expect(await git(repo, ["cat-file", "-t", lost])).toBe("commit");
   });
+
+  test("消さないブランチにあれば、--delete-branches でも片付ける", async () => {
+    // 名前は kantoku/<runId>/ で始まるが、どのタスクのブランチでもない
+    await git(repo, ["branch", `${branch("alpha")}-kept/part`, commitOf("alpha")]);
+    expect(await clean("--delete-branches")).toMatchObject({ code: 0, stderr: "" });
+    expect(existsSync(wt("alpha"))).toBe(false);
+    expect(await branches()).toBe("alpha-kept/part");
+  });
+
+  test("ほかのタスクの worktree を残すなら、そのブランチにあるコミットは失わない", async () => {
+    await git(wt("beta"), ["reset", "-q", "--hard", commitOf("alpha")]);
+    await writeFile(path.join(wt("beta"), "wip"), "wip");
+    const res = await clean("--delete-branches");
+    expect(res.stderr).not.toContain("作業のあるコミット");
+    expect(existsSync(wt("alpha"))).toBe(false);
+    expect(await branches()).toBe("beta");
+  });
+});
+
+test.each([
+  ["不合格", "verify: 'false'"],
+  ["検証が HEAD を移したエラー", "verify: git checkout -q --detach HEAD~1"],
+])("%sで終わっても、作業がブランチにあったのなら、利用者が使い終えた実行を片付ける", async (_, extra) => {
+  await writeFile(
+    path.join(repo, "kantoku.yaml"),
+    `
+agents:
+  command:
+    run: echo "own $KANTOKU_TASK_ID" > "$KANTOKU_TASK_ID.txt"
+defaults:
+  agent: command
+  ${extra}
+tasks:
+  - id: alpha
+    prompt: a
+  - id: beta
+    prompt: b
+`,
+  );
+  runId = /実行 (\S+)（/.exec((await cli(repo, "run", "kantoku.yaml")).stdout)?.[1] as string;
+  await git(repo, ["checkout", "-q", "--", "."]);
+  await git(wt("alpha"), ["checkout", "-q", `kantoku/${runId}/alpha`]);
+  // alpha は直してからマージし、beta は squash マージしてブランチを消す
+  await git(wt("alpha"), ["commit", "-q", "--amend", "-m", "fixed"]);
+  await git(repo, ["merge", "-q", `kantoku/${runId}/alpha`]);
+  await git(repo, ["merge", "-q", "--squash", `kantoku/${runId}/beta`]);
+  await git(repo, ["commit", "-q", "-m", "squash beta"]);
+  await git(wt("beta"), ["checkout", "-q", "--detach", "main"]);
+  await git(repo, ["branch", "-q", "-D", `kantoku/${runId}/beta`]);
+
+  expect(await clean()).toMatchObject({ code: 0, stderr: "" });
+  expect(existsSync(wt("alpha"))).toBe(false);
+  expect(existsSync(wt("beta"))).toBe(false);
 });
 
 describe("Git の版や、同時に動く Git との違い", () => {

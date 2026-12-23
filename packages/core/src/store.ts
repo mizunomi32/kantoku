@@ -90,6 +90,12 @@ export interface TaskRecord {
   created?: boolean;
   /** 最後に記録したコミット。passed なら検証に合格した内容のコミット */
   commit?: string;
+  /**
+   * タスクが終わったときに、commit がタスクのブランチに入っていなかった (検証がブランチを巻き戻したなど)。
+   * clean は、このコミットがどのブランチにもなければ、worktree を --force なしでは消さない。
+   * 入っていたとき、終わる前に親が落ちたとき、この項目を記録する前の版で動かしたタスクには無い
+   */
+  offBranch?: true;
   diff?: DiffStat;
   error?: string;
   attempts: AttemptRecord[];
@@ -223,6 +229,10 @@ export const MIGRATIONS: readonly string[] = [
   // 止められずに残ったプロセス。NULL は「残っていない」か、記録する前の版の行
   `
   ALTER TABLE attempts ADD COLUMN unstopped TEXT;
+  `,
+  // 記録したコミットが、終わったときにタスクのブランチに入っていなかったか。NULL は、確かめる前に終わったか、記録する前の版の行
+  `
+  ALTER TABLE tasks ADD COLUMN off_branch INTEGER;
   `,
 ];
 
@@ -575,6 +585,7 @@ export class Store {
       error?: string | null;
       created?: boolean;
       commit?: string;
+      offBranch?: boolean;
     },
   ): void {
     const sets: string[] = [];
@@ -586,6 +597,10 @@ export class Store {
     if (patch.commit !== undefined) {
       sets.push("commit_sha = :commit");
       params.commit = patch.commit;
+    }
+    if (patch.offBranch !== undefined) {
+      sets.push("off_branch = :offBranch");
+      params.offBranch = Number(patch.offBranch);
     }
     if (patch.status !== undefined) {
       sets.push("status = :status");
@@ -697,6 +712,7 @@ export class Store {
         worktree: str(t.worktree) as string,
         created: num(t.created) === 1,
         commit: str(t.commit_sha),
+        offBranch: num(t.off_branch) === 1 ? true : undefined,
         diff:
           files === undefined
             ? undefined

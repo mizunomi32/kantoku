@@ -113,14 +113,11 @@ async function registrationReason(
   }
 }
 
-/** タスクの記録にあるコミットを失うなら、その理由 */
-type LostCommit = () => Promise<Reason | undefined>;
-
 /**
  * 消すと失う作業が残っていれば、その理由。--force では確かめない。
  * 登録や .git が壊れている worktree では、git status が元の作業ツリーの答えを返すので、変更の有無は確かめられない
  */
-async function workReason(repo: string, state: WorktreeState, lost: LostCommit): Promise<Reason | undefined> {
+async function workReason(repo: string, state: WorktreeState): Promise<Reason | undefined> {
   switch (state.kind) {
     case "normal":
     case "missing":
@@ -131,7 +128,7 @@ async function workReason(repo: string, state: WorktreeState, lost: LostCommit):
           if (status.dirty) return { text: "コミットしていない変更があるので残します", hint: FORCE_HINT };
           ignoredDirs = status.ignoredDirs;
         }
-        const reason = (await registrationReason(repo, state)) ?? (await lost());
+        const reason = await registrationReason(repo, state);
         if (reason) return reason;
         const nested = await nestedRepository(state.dir, ignoredDirs);
         if (nested === undefined) return undefined;
@@ -286,26 +283,30 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
     kept = true;
   };
 
+  /** kantoku が付けた名前のブランチか。記録の値を信じて消すと、利用者のブランチを消しかねない */
+  const ownBranch = (t: TaskRecord) =>
+    isTaskId(record.id) && isTaskId(t.id) && t.branch === branchName(record.id, t.id);
+  /** --delete-branches で、これから消すブランチ。残すと分かったものは、その時点で外す */
+  const doomed = new Set<string>();
+
   /**
-   * 作業をタスクのブランチに残せずに終わったタスクで、作業のあるコミット (エラーの理由に書いて、記録したもの) が
+   * 作業がタスクのブランチに入らないまま終わったタスクで、作業のあるコミット (エラーの理由に書いて、記録したもの) が
    * どのブランチにもタグにもなければ、その理由。worktree の HEAD の reflog が消えると、たどれなくなる。
-   * 成功したタスクでは、終わったときにブランチにあった。そのあとで外れたのは、利用者がブランチを書き直したか、
-   * squash マージなどをして消したからなので、確かめない (確かめると、ふつうに使い終えた実行を片付けられない)
+   * 終わったときにブランチにあったのなら、状態によらず確かめない。そのあとで外れたのは、利用者がブランチを書き直したか、
+   * squash マージなどをして消したから (確かめると、ふつうに使い終えた実行を片付けられない)
    */
-  const lostCommit = (t: TaskRecord) => async (): Promise<Reason | undefined> => {
-    if (!t.commit || t.commit === record.baseCommit) return undefined;
-    if (t.status === "passed" || t.status === "no-changes") return undefined;
+  const lostCommit = async (t: TaskRecord): Promise<Reason | undefined> => {
+    if (!t.commit || !t.offBranch) return undefined;
     // このタスクのブランチにある作業は、--delete-branches で消すように頼まれたもの。
     // ほかのタスクのブランチにだけあるときは、一緒に消すと、頼まれていないものまで失う
-    const lost = await unreachableCommit(
-      repo,
-      t.commit,
-      opts.deleteBranches ? { exclude: branchName(record.id, "*"), keep: t.branch } : {},
-    );
-    if (!lost) return undefined;
+    const others = [...doomed].filter((b) => b !== t.branch);
+    if (!(await unreachableCommit(repo, t.commit, others))) return undefined;
+    const elsewhere = others.length > 0 && !(await unreachableCommit(repo, t.commit));
     const commit = t.commit.slice(0, 12);
     return {
-      text: "作業のあるコミットが、どのブランチにもないので残します",
+      text: elsewhere
+        ? "作業のあるコミットが、一緒に消すブランチにしかないので残します"
+        : "作業のあるコミットが、どのブランチにもないので残します",
       detail: `${commit}。残すなら git branch <名前> ${commit} でブランチを付けてから、やり直してください。--force はたどれなくします`,
     };
   };
@@ -313,7 +314,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   // 途中で止まった実行では、コミットする前の作業が残っていることがある
   const work = new Map<TaskRecord, Reason | undefined>();
   if (!force) {
-    for (const [t, s] of states) work.set(t, await workReason(repo, s, lostCommit(t)));
+    for (const [t, s] of states) work.set(t, await workReason(repo, s));
   }
   // 親が落ちたあとに残ったエージェントの子孫などが、まだ worktree で動いていることがある。
   // 消し始める直前に確かめる (ある時点の確認なので、このあとに始まるプロセスまでは防げない)。
@@ -410,7 +411,7 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
     const known: WorktreeState = state;
     if (!force && (known.kind === "normal" || known.kind === "missing")) {
       const reason = await registrationReason(repo, known)
-        .then(async (found) => found ?? (await lostCommit(t)()))
+        .then(async (found) => found ?? (await lostCommit(t)))
         .catch((e) => unknownWork(known, e));
       if (reason) throw new Refused(reasonLine(reason, rel));
     }
@@ -483,6 +484,10 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
     if (state.kind === "absent") return true;
     const users = presentDir(state) ? (scanned?.get(state.dir) ?? []) : [];
     const refusal = untouchable(state, rel);
+    if (!force && !work.get(t) && (state.kind === "normal" || state.kind === "missing")) {
+      // ほかのタスクのブランチを消すかが分かってくるので、始めにまとめてではなく、ここで確かめる
+      work.set(t, await lostCommit(t).catch((e) => unknownWork(state, e)));
+    }
     const lines = refusal ? [refusal] : force ? [] : refusals(t, state, users);
     if (lines.length || state.kind === "locked" || state.kind === "foreign") {
       if (await isGone()) {
@@ -513,8 +518,8 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
   };
 
   const removeBranch = async (t: TaskRecord): Promise<void> => {
-    // 記録の値を信じて消すと、利用者のブランチを消しかねない。どの版の kantoku も、この名前だけを付けている
-    if (!isTaskId(record.id) || !isTaskId(t.id) || t.branch !== branchName(record.id, t.id)) {
+    // どの版の kantoku も、この名前だけを付けている
+    if (!ownBranch(t)) {
       keep(`kantoku が付ける名前ではないので、ブランチを残します: ${t.branch}`);
       return;
     }
@@ -536,6 +541,13 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
     out(`ブランチを削除: ${t.branch}\n`);
   };
 
+  if (opts.deleteBranches) {
+    for (const [t, s] of states) {
+      const users = presentDir(s) ? (scanned?.get(s.dir) ?? []) : [];
+      const stays = untouchable(s, relOf(t)) ?? (force ? undefined : refusals(t, s, users)[0]);
+      if (ownBranch(t) && !stays) doomed.add(t.branch);
+    }
+  }
   for (const t of record.tasks) {
     const state = states.get(t);
     if (!state) {
@@ -544,14 +556,17 @@ async function cleanTasks(opts: CleanOptions): Promise<number> {
       }
       continue;
     }
-    if (!(await cleanOne(t, state))) continue;
-    if (!opts.deleteBranches) continue;
+    const cleaned = await cleanOne(t, state);
+    if (!cleaned) doomed.delete(t.branch);
+    if (!cleaned || !opts.deleteBranches) continue;
     try {
       await removeBranch(t);
     } catch (e) {
       if (e instanceof HalfMadeRegistrationError) throw e;
       keep(`ブランチを削除できません: ${t.branch}（${messageOf(e)}）`);
     }
+    // 消したか、消せずに残った
+    doomed.delete(t.branch);
   }
   if (!opts.deleteBranches) {
     out("ブランチは残しています。消すときは --delete-branches を付けてください\n");
