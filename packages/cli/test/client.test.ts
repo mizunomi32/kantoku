@@ -1,9 +1,20 @@
 import { mkdir, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { describe, expect, test } from "vitest";
-import { findDaemon, isLoopbackHost, readApiError, readSse, type SseMessage } from "../src/client.ts";
+import { afterEach, describe, expect, test } from "vitest";
+import {
+  connectHost,
+  directFetch,
+  findDaemon,
+  IdleTimeoutError,
+  isLoopbackHost,
+  readApiError,
+  readSse,
+  type SseMessage,
+} from "../src/client.ts";
 import type { Io } from "../src/io.ts";
-import { FAKE_TOKEN, fakeDaemon, tempDir } from "./helpers.ts";
+import { FAKE_TOKEN, fakeDaemon, fakeSse, tempDir } from "./helpers.ts";
 
 const io = (fetchImpl: typeof fetch): Io => ({
   cwd: "/",
@@ -36,6 +47,92 @@ describe("isLoopbackHost", () => {
     "",
   ])("%s はこのマシンの外として扱う", (host) => {
     expect(isLoopbackHost(host)).toBe(false);
+  });
+});
+
+describe("connectHost", () => {
+  test.each([
+    ["127.0.0.1", "127.0.0.1"],
+    ["127.9.9.9", "127.9.9.9"],
+    ["LocalHost", "localhost"],
+    ["::1", "::1"],
+    ["[::1]", "::1"],
+    // すべてのアドレスで待ち受ける daemon には、同じ系統のループバックで繋ぐ
+    ["0.0.0.0", "127.0.0.1"],
+    ["::", "::1"],
+    ["[::]", "::1"],
+    ["0:0:0:0:0:0:0:0", "::1"],
+  ])("%s には %s で繋ぐ", (host, expected) => {
+    expect(connectHost(host)).toBe(expected);
+  });
+
+  test.each(["192.168.0.1", "10.0.0.1", "0.0.0.1", "example.com", "::ffff:0.0.0.0", "fe80::1", ""])(
+    "%s には繋がない",
+    (host) => {
+      expect(connectHost(host)).toBeUndefined();
+    },
+  );
+});
+
+describe("directFetch", () => {
+  const servers: Server[] = [];
+  afterEach(async () => {
+    for (const server of servers.splice(0)) {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+  async function serve(handler: (req: IncomingMessage, res: ServerResponse) => void): Promise<string> {
+    const server = createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  test("ヘッダーを付けて GET を送り、状態・ヘッダー・本文を fetch と同じ形で返す", async () => {
+    const seen: (string | undefined)[] = [];
+    const origin = await serve((req, res) => {
+      seen.push(req.method, req.url, req.headers.authorization, req.headers["last-event-id"] as string);
+      res.writeHead(409, { "Content-Type": "application/json", "X-Log-Offset": "12" });
+      res.end(JSON.stringify({ error: { code: "run_not_managed", message: "だめ" } }));
+    });
+    const res = await directFetch(`${origin}/api/events?runId=r`, {
+      headers: { Authorization: "Bearer t", "Last-Event-ID": "e-1" },
+    });
+    expect(seen).toEqual(["GET", "/api/events?runId=r", "Bearer t", "e-1"]);
+    expect(res.status).toBe(409);
+    expect(res.ok).toBe(false);
+    expect(res.headers.get("x-log-offset")).toBe("12");
+    expect(await readApiError(res)).toEqual({ status: 409, code: "run_not_managed", message: "だめ" });
+  });
+
+  test("流れてくる本文を順に読める。中断すると読み出しが失敗する", async () => {
+    const origin = await serve((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write("event: ready\ndata: {}\n\n");
+    });
+    const controller = new AbortController();
+    const res = await directFetch(`${origin}/api/events`, { signal: controller.signal });
+    const stream = readSse(res);
+    expect((await stream.next()).value).toEqual({ event: "ready", data: "{}" });
+    const pending = stream.next();
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+  });
+
+  test("転送には従わない。http 以外や、応答しない相手には失敗する", async () => {
+    let calls = 0;
+    const origin = await serve((_req, res) => {
+      calls++;
+      res.writeHead(302, { Location: "http://example.invalid/steal" });
+      res.end();
+    });
+    const res = await directFetch(`${origin}/api/health`);
+    expect(res.status).toBe(302);
+    expect(calls).toBe(1);
+    await expect(directFetch("https://127.0.0.1:1/api/health")).rejects.toThrow("http 以外には接続しません");
+    await expect(directFetch("file:///etc/passwd")).rejects.toThrow("http 以外には接続しません");
+    await expect(directFetch("http://127.0.0.1:1/api/health")).rejects.toThrow();
   });
 });
 
@@ -168,6 +265,22 @@ describe("readSse", () => {
     expect(await collect(['event: ready\ndata: {}\n\nevent: run.finished\ndata: {"sta'])).toEqual([
       { event: "ready", data: "{}" },
     ]);
+  });
+});
+
+describe("readSse の待ち時間", () => {
+  test("決めた時間のあいだ何も届かなければ IdleTimeoutError。コメント行でも、届けば待ち直す", async () => {
+    const sse = fakeSse();
+    const stream = readSse(sse.response, 60);
+    sse.send("ready", {}, "e-0");
+    expect((await stream.next()).value).toEqual({ event: "ready", id: "e-0", data: "{}" });
+    const started = Date.now();
+    const pending = stream.next();
+    const keepAlive = setInterval(() => sse.comment(), 15);
+    await new Promise((r) => setTimeout(r, 150));
+    clearInterval(keepAlive);
+    await expect(pending).rejects.toBeInstanceOf(IdleTimeoutError);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(150);
   });
 });
 

@@ -2,15 +2,20 @@ import path from "node:path";
 import type { LogKind, RunRecord, Store } from "@kantoku/core";
 import {
   type DaemonClient,
+  DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MAX_RECONNECTS,
   DEFAULT_RECONNECT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
   findDaemon,
+  IdleTimeoutError,
+  openStream,
   readApiError,
   readSse,
 } from "./client.ts";
-import { type Io, sleep } from "./io.ts";
+import { type Io, sleep, stoppedCode, stopSignal } from "./io.ts";
+import { sanitizeLine } from "./sanitize.ts";
 import { type LogSink, rawSink, streamJsonSink } from "./stream-json.ts";
-import { abandonedMessage, EXIT_INTERRUPTED, runAbandoned } from "./watch.ts";
+import { abandonedMessage, DEFAULT_POLL_MS, runAbandoned } from "./watch.ts";
 
 export interface LogsOptions {
   repo: string;
@@ -39,10 +44,14 @@ interface LogTarget {
 
 type Api = typeof import("@kantoku/api");
 
+/** やめた (中断された、または出力の受け手が閉じた) ことを表す */
+const STOPPED = Symbol("stopped");
+type Stopped = typeof STOPPED;
+
 const missing = (t: LogTarget) =>
   t.kind === "verify"
-    ? `検証のログはありません（試行 ${t.attempt} では検証を実行していないか、まだ始まっていません）: ${t.shown}\n`
-    : `ログはまだありません: ${t.shown}\n`;
+    ? `検証のログはありません（試行 ${t.attempt} では検証を実行していないか、まだ始まっていません）: ${sanitizeLine(t.shown)}\n`
+    : `ログはまだありません: ${sanitizeLine(t.shown)}\n`;
 
 /** ファイルを offset から末尾まで読んで出す。ファイルがなければ undefined、あれば次に読む位置 */
 async function drain(
@@ -73,12 +82,12 @@ async function followFile(
   sink: LogSink,
   offset: number,
   signal: AbortSignal,
-): Promise<number> {
+): Promise<number | Stopped> {
   const pollMs = opts.io.timing?.logPollMs ?? api.DEFAULT_LOG_POLL_MS;
   let position = offset;
   let found = offset > 0;
   for (;;) {
-    if (signal.aborted) return EXIT_INTERRUPTED;
+    if (signal.aborted) return STOPPED;
     // 終わったかどうかは読む前に確かめる。終わっていれば、この読み出しで最後まで出せる
     const run = opts.store.getRun(t.runId);
     const abandoned = run !== undefined && runAbandoned(run);
@@ -88,7 +97,7 @@ async function followFile(
       position = next;
       found = true;
     }
-    if (signal.aborted) return EXIT_INTERRUPTED;
+    if (signal.aborted) return STOPPED;
     if (finished) {
       sink.flush();
       if (abandoned && run) opts.io.stderr(`${abandonedMessage(run)}\n`);
@@ -112,62 +121,89 @@ async function followDaemon(
   t: LogTarget,
   sink: LogSink,
   signal: AbortSignal,
-): Promise<{ code: number } | { fallbackFrom: number }> {
+): Promise<{ code: number | Stopped } | { fallbackFrom: number }> {
   const { io } = opts;
   const reconnectMs = io.timing?.reconnectMs ?? DEFAULT_RECONNECT_MS;
   const maxReconnects = io.timing?.maxReconnects ?? DEFAULT_MAX_RECONNECTS;
   const route = `/api/runs/${encodeURIComponent(t.runId)}/tasks/${encodeURIComponent(t.taskId)}/attempts/${t.attempt}/log`;
   let position = 0;
   let failures = 0;
-  for (;;) {
-    if (signal.aborted) return { code: EXIT_INTERRUPTED };
-    const connection = new AbortController();
-    const request = AbortSignal.any([signal, connection.signal]);
-    try {
-      const res = await client.get(`${route}?follow=1&kind=${t.kind}&offset=${position}`, {
-        // 繋ぎ直すときは、受け取った位置から続ける
-        headers: position > 0 ? { "Last-Event-ID": String(position) } : {},
-        signal: request,
-      });
-      if (!res.ok) {
-        const error = await readApiError(res);
-        io.stderr(`daemon からログを受け取れないので（${error.message}）、ファイルを直接読みます\n`);
+
+  // daemon の追従は、試行の記録が閉じるまで終わらない。記録が実行中のままで、動かしていたプロセスがもういない実行は
+  // 待っても閉じないので、記録を見て確かめる。見つけたら接続を切り、残りはファイルから読む (そこで伝えて終わる)
+  let abandoned = false;
+  let current: AbortController | undefined;
+  const watchdog = setInterval(() => {
+    const run = opts.store.getRun(t.runId);
+    if (!run || !runAbandoned(run)) return;
+    abandoned = true;
+    current?.abort();
+  }, io.timing?.pollMs ?? DEFAULT_POLL_MS);
+
+  try {
+    for (;;) {
+      if (signal.aborted) return { code: STOPPED };
+      if (abandoned) return { fallbackFrom: position };
+      const connection = new AbortController();
+      current = connection;
+      const request = AbortSignal.any([signal, connection.signal]);
+      let idle = false;
+      try {
+        const res = await openStream(client, `${route}?follow=1&kind=${t.kind}&offset=${position}`, {
+          // 繋ぎ直すときは、受け取った位置から続ける
+          headers: position > 0 ? { "Last-Event-ID": String(position) } : {},
+          signal: request,
+          connection,
+          timeoutMs: io.timing?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+        });
+        if (!res.ok) {
+          const error = await readApiError(res);
+          io.stderr(
+            `daemon からログを受け取れないので（${sanitizeLine(error.message)}）、ファイルを直接読みます\n`,
+          );
+          return { fallbackFrom: position };
+        }
+        for await (const message of readSse(res, io.timing?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS)) {
+          if (message.event === "log") {
+            const data = JSON.parse(message.data) as { text: string; offset: number };
+            failures = 0;
+            position = data.offset;
+            sink.push(data.text);
+          } else if (message.event === "end") {
+            return { code: 0 };
+          } else if (message.event === "error") {
+            // daemon がログを読めなかった。最後のイベントなので、繋ぎ直さない
+            let detail = "ログを読めませんでした";
+            try {
+              const body = JSON.parse(message.data) as { error?: { message?: unknown } };
+              if (typeof body.error?.message === "string") detail = body.error.message;
+            } catch {
+              // 形が違っても、失敗したことは伝える
+            }
+            sink.flush();
+            io.stderr(`daemon がエラーを返しました: ${sanitizeLine(detail)}\n`);
+            return { code: 1 };
+          }
+        }
+      } catch (e) {
+        // 接続が切れた。下で繋ぎ直す。
+        // ログの追従には接続を保つ行がないので、何も届かないのは、書き込みがないだけのことが多い。失敗には数えない
+        idle = e instanceof IdleTimeoutError;
+      } finally {
+        connection.abort();
+      }
+      if (signal.aborted) return { code: STOPPED };
+      if (abandoned) return { fallbackFrom: position };
+      if (idle) continue;
+      failures++;
+      if (failures > maxReconnects) {
+        io.stderr("daemon との接続が切れたので、ファイルを直接読みます\n");
         return { fallbackFrom: position };
       }
-      for await (const message of readSse(res)) {
-        if (message.event === "log") {
-          const data = JSON.parse(message.data) as { text: string; offset: number };
-          failures = 0;
-          position = data.offset;
-          sink.push(data.text);
-        } else if (message.event === "end") {
-          return { code: 0 };
-        } else if (message.event === "error") {
-          // daemon がログを読めなかった。最後のイベントなので、繋ぎ直さない
-          let detail = "ログを読めませんでした";
-          try {
-            const body = JSON.parse(message.data) as { error?: { message?: unknown } };
-            if (typeof body.error?.message === "string") detail = body.error.message;
-          } catch {
-            // 形が違っても、失敗したことは伝える
-          }
-          sink.flush();
-          io.stderr(`daemon がエラーを返しました: ${detail}\n`);
-          return { code: 1 };
-        }
-      }
-    } catch {
-      // 接続が切れた。下で繋ぎ直す
-    } finally {
-      connection.abort();
+      await sleep(reconnectMs, signal);
     }
-    if (signal.aborted) return { code: EXIT_INTERRUPTED };
-    failures++;
-    if (failures > maxReconnects) {
-      io.stderr("daemon との接続が切れたので、ファイルを直接読みます\n");
-      return { fallbackFrom: position };
-    }
-    await sleep(reconnectMs, signal);
+  } finally {
+    clearInterval(watchdog);
   }
 }
 
@@ -176,15 +212,18 @@ function resolveTarget(
   api: Api,
   opts: LogsOptions,
 ): { target: LogTarget; run: RunRecord } | { error: string } {
-  const { store, taskId, repo } = opts;
+  const { store, repo } = opts;
+  const taskId = sanitizeLine(opts.taskId);
   const runId = opts.runId ?? store.latestRunId();
   if (!runId) return { error: "実行の履歴がありません" };
   const run = store.getRun(runId);
-  if (!run) return { error: `実行 ${runId} は見つかりません` };
-  const task = run.tasks.find((t) => t.id === taskId);
+  if (!run) return { error: `実行 ${sanitizeLine(runId)} は見つかりません` };
+  const task = run.tasks.find((t) => t.id === opts.taskId);
   if (!task) {
-    const ids = run.tasks.map((t) => t.id).join(", ");
-    return { error: `タスク ${taskId} は実行 ${runId} にありません（あるタスク: ${ids || "なし"}）` };
+    const ids = run.tasks.map((t) => sanitizeLine(t.id)).join(", ");
+    return {
+      error: `タスク ${taskId} は実行 ${sanitizeLine(runId)} にありません（あるタスク: ${ids || "なし"}）`,
+    };
   }
   const numbers = task.attempts.map((a) => a.attempt);
   if (numbers.length === 0) return { error: `タスク ${taskId} はまだ試行を始めていません` };
@@ -193,12 +232,12 @@ function resolveTarget(
     return { error: `タスク ${taskId} に試行 ${attempt} はありません（ある試行: ${numbers.join(", ")}）` };
   }
   // パスに埋め込むので、形を確かめる (api と同じ決まり)
-  if (!api.isSafeId(runId) || !api.isSafeId(taskId)) {
+  if (!api.isSafeId(runId) || !api.isSafeId(opts.taskId)) {
     return { error: "実行 ID かタスク ID の形式が正しくないので、ログの場所を決められません" };
   }
-  const file = api.logPath(repo, runId, taskId, attempt, opts.kind);
+  const file = api.logPath(repo, runId, opts.taskId, attempt, opts.kind);
   const shown = path.relative(opts.io.cwd, file) || file;
-  return { target: { runId, taskId, attempt, kind: opts.kind, file, shown }, run };
+  return { target: { runId, taskId: opts.taskId, attempt, kind: opts.kind, file, shown }, run };
 }
 
 /** kantoku logs。試行のログを出す。follow なら、試行が終わるまで追いかける */
@@ -213,10 +252,15 @@ export async function showLogs(opts: LogsOptions): Promise<number> {
   }
   const { target, run } = resolved;
   const task = run.tasks.find((t) => t.id === target.taskId);
-  // stream-json を出すのは Claude Code だけ。検証のログや、ほかのエージェントのログはそのまま出す
+  // 整形するのは Claude Code の stream-json だけ。検証のログ、ほかのエージェントのログ、--raw は、
+  // ファイルの中身をそのまま出す (cat と同じで、制御文字も置き換えない)
   const formatted = !opts.raw && target.kind === "agent" && task?.agent === "claude";
   const sink = formatted ? streamJsonSink(io.stdout) : rawSink(io.stdout);
-  const signal = io.signal ?? new AbortController().signal;
+  const signal = stopSignal(io);
+  const stopped = () => {
+    sink.flush();
+    return stoppedCode(io);
+  };
 
   if (!opts.follow) {
     const final = api.attemptFinished(run, target.taskId, target.attempt);
@@ -225,8 +269,9 @@ export async function showLogs(opts: LogsOptions): Promise<number> {
       io.stderr(missing(target));
       return 1;
     }
+    if (signal.aborted) return stopped();
     sink.flush();
-    return signal.aborted ? EXIT_INTERRUPTED : 0;
+    return 0;
   }
 
   let offset = 0;
@@ -235,6 +280,7 @@ export async function showLogs(opts: LogsOptions): Promise<number> {
   if (lookup.client) {
     const result = await followDaemon(lookup.client, opts, target, sink, signal);
     if ("code" in result) {
+      if (result.code === STOPPED) return stopped();
       sink.flush();
       // end はファイルがなくても届くので、ファイルの有無を確かめる
       if (result.code === 0 && (await api.readLogChunk(target.file, 0, 0)) === undefined) {
@@ -246,6 +292,5 @@ export async function showLogs(opts: LogsOptions): Promise<number> {
     offset = result.fallbackFrom;
   }
   const code = await followFile(api, opts, target, sink, offset, signal);
-  if (code === EXIT_INTERRUPTED) sink.flush();
-  return code;
+  return code === STOPPED ? stopped() : code;
 }

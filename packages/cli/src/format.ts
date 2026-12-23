@@ -6,6 +6,7 @@ import {
   type TaskRecord,
   type TaskStatus,
 } from "@kantoku/core";
+import { sanitize, sanitizeLine } from "./sanitize.ts";
 
 export const STATUS_LABEL: Record<TaskStatus, string> = {
   pending: "待機中",
@@ -45,7 +46,9 @@ export function displayWidth(s: string): number {
   return w;
 }
 
-export function formatTable(rows: string[][]): string {
+/** 表にする。セルは 1 行に収めるので、制御文字と改行は見える形に置き換える */
+export function formatTable(input: string[][]): string {
+  const rows = input.map((r) => r.map(sanitizeLine));
   const cols = Math.max(...rows.map((r) => r.length));
   const widths = Array.from({ length: cols }, (_, c) =>
     Math.max(...rows.map((r) => displayWidth(r[c] ?? ""))),
@@ -126,7 +129,7 @@ export function formatRun(run: RunRecord, opts: FormatRunOptions = {}): string {
     ]);
   }
   const lines = [
-    `実行 ${run.id}（${RUN_STATUS_LABEL[run.status]}）  ベース: ${run.baseRef} @ ${run.baseCommit.slice(0, 8)}`,
+    `実行 ${sanitizeLine(run.id)}（${RUN_STATUS_LABEL[run.status]}）  ベース: ${sanitizeLine(run.baseRef)} @ ${sanitizeLine(run.baseCommit.slice(0, 8))}`,
     "",
     formatTable(rows),
   ];
@@ -137,25 +140,24 @@ export function formatRun(run: RunRecord, opts: FormatRunOptions = {}): string {
   const problems = run.tasks.filter((t) => t.error);
   if (problems.length) {
     lines.push("", "エラー:");
-    for (const t of problems) lines.push(`  ${t.id}: ${t.error}`);
+    // エラーの文は記録から来る (git やエージェントの出力を含む)。複数行のことがあるので、改行は残す
+    for (const t of problems) lines.push(`  ${sanitizeLine(t.id)}: ${sanitize(t.error ?? "")}`);
   }
 
   const passed = run.tasks.find((t) => t.status === "passed");
   if (passed) {
-    const base = run.baseCommit.slice(0, 8);
-    lines.push(
-      "",
-      "変更の確認とマージ:",
-      `  git diff ${base}...${passed.branch}`,
-      `  git merge --no-ff ${passed.branch}`,
-    );
+    const base = sanitizeLine(run.baseCommit.slice(0, 8));
+    const branch = sanitizeLine(passed.branch);
+    lines.push("", "変更の確認とマージ:", `  git diff ${base}...${branch}`, `  git merge --no-ff ${branch}`);
     const verified = run.tasks.filter((t) => t.status === "passed" && t.commit);
     if (verified.length) {
       // ブランチは後から動くことがあるので、検証に合格したコミットも示す
       lines.push("", "合格したコミット（ブランチの先頭がこれと違えば、後から変更されています）:");
-      for (const t of verified) lines.push(`  ${t.id}: ${t.commit?.slice(0, 12)}`);
+      for (const t of verified) {
+        lines.push(`  ${sanitizeLine(t.id)}: ${sanitizeLine(t.commit?.slice(0, 12) ?? "")}`);
+      }
     }
-    lines.push("", `片付け: kantoku clean ${run.id}`);
+    lines.push("", `片付け: kantoku clean ${sanitizeLine(run.id)}`);
   }
   return lines.join("\n");
 }
@@ -170,6 +172,11 @@ export function formatRunList(runs: RunSummary[]): string {
 
 /** 実行中の進捗を 1 行で表す。表示しないイベントは undefined */
 export function formatEvent(e: OrchestratorEvent): string | undefined {
+  const text = eventText(e);
+  return text === undefined ? undefined : sanitizeLine(text);
+}
+
+function eventText(e: OrchestratorEvent): string | undefined {
   switch (e.type) {
     case "run.started":
       return `実行 ${e.runId}: ${e.taskCount} 件のタスクを最大 ${e.concurrency} 並列で実行します`;

@@ -1,4 +1,5 @@
 import { formatDuration } from "./format.ts";
+import { sanitize } from "./sanitize.ts";
 
 /** ツールの入力や結果を 1 行に収めるときの長さの上限 (文字) */
 const MAX_INLINE_CHARS = 200;
@@ -94,9 +95,16 @@ function result(o: Json): string {
 
 /**
  * Claude Code の stream-json の 1 行を読みやすくする。
- * JSON でない行や、形の分からない行は、そのまま返す。表示するものがない行 (考えている途中の文だけ) は undefined
+ * JSON でない行や、形の分からない行は、そのまま返す。表示するものがない行 (考えている途中の文だけ) は undefined。
+ * JSON の文字列を読むと、エスケープされていた制御文字 (\u001b など) が本物の制御文字になる。
+ * 端末の表示を乗っ取られないよう、返す文字列の制御文字は見える形に置き換える (そのまま返す行も同じ)
  */
 export function formatStreamJsonLine(line: string): string | undefined {
+  const text = readable(line);
+  return text === undefined ? undefined : sanitize(text);
+}
+
+function readable(line: string): string | undefined {
   if (!line.trimStart().startsWith("{")) return line;
   let o: unknown;
   try {

@@ -9,6 +9,7 @@ import {
   FAKE_TOKEN,
   fakeDaemon,
   fakeSse,
+  hasControl,
   initRepo,
   openStore,
   seedRun,
@@ -137,6 +138,64 @@ describe("logs", () => {
   test("--raw は整形せずにそのまま出す", async () => {
     await attempt("claude", 1, STREAM);
     expect(await cli(repo, "logs", "claude", "--raw")).toEqual({ code: 0, stdout: STREAM, stderr: "" });
+  });
+
+  test("エージェントの出力に入っていた制御文字は、整形するときに見える形にする。--raw はそのまま出す", async () => {
+    // JSON の中ではエスケープされている。読むと本物の制御文字になる
+    const evil = "\u001b]52;c;aGk=\u0007\u001b[2J上書き\r\b\u009b31m\u202e";
+    const stream =
+      json({ type: "system", subtype: "init", model: `m${evil}` }) +
+      json({
+        type: "assistant",
+        message: {
+          content: [
+            { type: "text", text: `文${evil}\n\t次の行` },
+            { type: "tool_use", name: `Bash${evil}`, input: { command: `ls${evil}` } },
+            { type: "tool_use", name: "Other", input: { key: evil } },
+          ],
+        },
+      }) +
+      json({ type: "user", message: { content: [{ type: "tool_result", content: `結果${evil}` }] } }) +
+      json({ type: "result", subtype: `error${evil}`, is_error: true, result: `失敗${evil}` });
+    expect(stream).not.toContain("\u001b");
+    await attempt("claude", 1, stream);
+    finish("claude", 1);
+    const shown = "\\x1b]52;c;aGk=\\x07\\x1b[2J上書き\\r\\x08\\x9b31m\\u202e";
+    const res = await cli(repo, "logs", "claude");
+    expect(res.stdout).toBe(
+      [
+        `● セッション開始（モデル: m${shown}）`,
+        `文${shown}`,
+        "\t次の行",
+        `▶ Bash${shown}: ls${shown}`,
+        // JSON のまま出す入力: JSON.stringify がエスケープしない制御文字 (C1 や向きを変える文字) も置き換える
+        '▶ Other: {"key":"\\u001b]52;c;aGk=\\u0007\\u001b[2J上書き\\r\\b\\x9b31m\\u202e"}',
+        `  ← 結果${shown}`,
+        `■ 失敗（error${shown}）`,
+        `失敗${shown}`,
+        "",
+      ].join("\n"),
+    );
+    expect(hasControl(res.stdout)).toBe(false);
+    // --raw はファイルの中身のまま (JSON の中のエスケープも、そのまま)
+    expect((await cli(repo, "logs", "claude", "--raw")).stdout).toBe(stream);
+  });
+
+  test("整形するログでは、JSON でない行に入っていた本物の制御文字も見える形にする", async () => {
+    await attempt("claude", 1, `\u001b[31m赤い行\u001b[0m\n${SAY("文")}`);
+    finish("claude", 1);
+    expect((await cli(repo, "logs", "claude")).stdout).toBe("\\x1b[31m赤い行\\x1b[0m\n文\n");
+    expect((await cli(repo, "logs", "claude", "--raw")).stdout).toContain("\u001b[31m赤い行");
+  });
+
+  test("エラーの文に出す記録のタスク ID も、制御文字を見える形にする", async () => {
+    seedRun(store, repo, "20261222-100000-eeee", [{ id: "t\u001b[2Jx" }]);
+    const res = await cli(repo, "logs", "nope\u0007");
+    expect(res).toEqual({
+      code: 1,
+      stdout: "",
+      stderr: "タスク nope\\x07 は実行 20261222-100000-eeee にありません（あるタスク: t\\x1b[2Jx）\n",
+    });
   });
 
   test("Claude Code 以外のエージェントのログと検証のログは、JSON の行があっても整形しない", async () => {
@@ -423,7 +482,7 @@ describe("logs -f（daemon あり）", () => {
     expect(await proc.done).toEqual({ code: 130, stdout: "1 行目\n", stderr: "" });
   });
 
-  test("daemon.json の接続先がこのマシンの外なら、接続せずにファイルを追いかける", async () => {
+  test("daemon.json の接続先がループバック以外なら、接続せずにファイルを追いかける", async () => {
     await attempt("claude", 1, first);
     finish("claude", 1);
     const daemon = await fakeDaemon(repo, () => undefined, "10.0.0.5");
@@ -433,7 +492,89 @@ describe("logs -f（daemon あり）", () => {
       code: 0,
       stdout: "1 行目\n",
       stderr:
-        "daemon.json の接続先（10.0.0.5）はこのマシンの中ではないので、daemon には接続しません。記録とログを直接読みます\n",
+        "daemon.json の接続先（10.0.0.5）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます\n",
+    });
+  });
+
+  test("動かしていたプロセスがもういない実行は、daemon の追従が終わらなくても、届いた分を出して終了コード 1 で終わる", {
+    timeout: 5000,
+  }, async () => {
+    const pid = deadPid();
+    const dead = "20261221-100000-dead";
+    seedRun(store, repo, dead, [{ id: "shell" }], pid);
+    await attempt("shell", 1, "届いた分\n残り\n", "agent", dead);
+    const sent = Buffer.byteLength("届いた分\n");
+    // daemon の追従は、試行の記録が閉じるまで end を送らない
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (!req.path.includes("/log?")) return undefined;
+      const sse = fakeSse(req.signal);
+      queueMicrotask(() => sse.send("log", { text: "届いた分\n", offset: sent }, String(sent)));
+      return sse.response;
+    });
+    const res = await startCli(repo, ["logs", "shell", "-f"], {
+      fetch: daemon.fetch,
+      timing: { pollMs: 20, logPollMs: 60_000, reconnectMs: 60_000 },
+    }).done;
+    expect(res).toEqual({
+      code: 1,
+      stdout: "届いた分\n残り\n",
+      stderr: `実行 ${dead} を動かしていたプロセス（pid ${pid}）はもう動いていません。記録は実行中のままです\n`,
+    });
+    expect(daemon.requests.filter((r) => r.path.includes("/log?"))).toHaveLength(1);
+  });
+
+  test("何も届かなくなった接続は繋ぎ直す。書き込みがないだけかもしれないので、失敗には数えない", {
+    timeout: 5000,
+  }, async () => {
+    await attempt("claude", 1, first);
+    const connections: ReturnType<typeof fakeSse>[] = [];
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (!req.path.includes("/log?")) return undefined;
+      const sse = fakeSse(req.signal);
+      connections.push(sse);
+      if (connections.length === 1) {
+        queueMicrotask(() => sse.send("log", { text: first, offset: size(first) }, String(size(first))));
+      }
+      return sse.response;
+    });
+    const proc = startCli(repo, ["logs", "claude", "-f"], {
+      fetch: daemon.fetch,
+      timing: { logPollMs: 60_000, pollMs: 60_000, reconnectMs: 60_000, maxReconnects: 1, idleTimeoutMs: 30 },
+    });
+    // 上限 (1 回) より多く繋ぎ直しても、ファイルを追いかける方式には切り替えない
+    await vi.waitFor(() => expect(connections.length).toBeGreaterThanOrEqual(4), { interval: 5 });
+    expect(proc.stderr).toBe("");
+    expect(
+      daemon.requests
+        .filter((r) => r.path.includes("/log?"))
+        .map((r) => r.path)
+        .slice(0, 2),
+    ).toEqual([route(0), route(size(first))]);
+    const last = connections.at(-1);
+    last?.send("end", { offset: size(first) });
+    last?.close();
+    expect(await proc.done).toEqual({ code: 0, stdout: "1 行目\n", stderr: "" });
+  });
+
+  test("SSE の接続が始まらなければ、決めた時間で待つのをやめてファイルを追いかける", {
+    timeout: 5000,
+  }, async () => {
+    await attempt("claude", 1, first);
+    finish("claude", 1);
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (!req.path.includes("/log?")) return undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        req.signal?.addEventListener("abort", () => reject(req.signal?.reason), { once: true });
+      });
+    });
+    const res = await startCli(repo, ["logs", "claude", "-f"], {
+      fetch: daemon.fetch,
+      timing: { logPollMs: 5, reconnectMs: 5, maxReconnects: 1, requestTimeoutMs: 20 },
+    }).done;
+    expect(res).toEqual({
+      code: 0,
+      stdout: "1 行目\n",
+      stderr: "daemon との接続が切れたので、ファイルを直接読みます\n",
     });
   });
 

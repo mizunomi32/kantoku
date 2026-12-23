@@ -1,20 +1,22 @@
 import { processAlive, type RunRecord, type Store } from "@kantoku/core";
 import {
   type DaemonClient,
+  DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MAX_RECONNECTS,
   DEFAULT_RECONNECT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
   findDaemon,
+  openStream,
   readApiError,
   readSse,
+  withTimeout,
 } from "./client.ts";
-import { type Io, sleep } from "./io.ts";
+import { type Io, sleep, stoppedCode, stopSignal } from "./io.ts";
+import { sanitizeLine } from "./sanitize.ts";
 import { createPainter, type Painter } from "./screen.ts";
 
 export const DEFAULT_POLL_MS = 1000;
 export const DEFAULT_TICK_MS = 1000;
-
-/** Ctrl-C で終わったときの終了コード */
-export const EXIT_INTERRUPTED = 130;
 
 /**
  * 記録は実行中のままなのに、動かしていたプロセスがもういない実行か。
@@ -25,7 +27,7 @@ export function runAbandoned(run: RunRecord): boolean {
 }
 
 export function abandonedMessage(run: RunRecord): string {
-  return `実行 ${run.id} を動かしていたプロセス（pid ${run.pid}）はもう動いていません。記録は実行中のままです`;
+  return `実行 ${sanitizeLine(run.id)} を動かしていたプロセス（pid ${run.pid}）はもう動いていません。記録は実行中のままです`;
 }
 
 type Outcome =
@@ -58,7 +60,7 @@ async function watchByPolling(ctx: WatchContext): Promise<Outcome> {
   for (;;) {
     if (signal.aborted) return { kind: "aborted" };
     let run = store.getRun(runId);
-    if (!run) return { kind: "failed", message: `実行 ${runId} は見つかりません` };
+    if (!run) return { kind: "failed", message: `実行 ${sanitizeLine(runId)} は見つかりません` };
     if (runAbandoned(run)) {
       // 確かめる間に正しく終わっていることがあるので、読み直してから決める
       run = store.getRun(runId) ?? run;
@@ -81,16 +83,21 @@ function formatInterval(ms: number): string {
 /**
  * daemon のイベント (SSE) を受けるたびに状態を取り直す。
  * 新しい接続では ready を待ってから状態を取る (購読が始まってから取るので、以後のイベントと合わせて取りこぼさない)。
- * 接続が切れたら Last-Event-ID を付けて繋ぎ直し、続けて失敗したら DB を読み直す方式に切り替える
+ * 接続が切れたら Last-Event-ID を付けて繋ぎ直し、続けて失敗したら DB を読み直す方式に切り替える。
+ * 「繋がった」と数えるのは、状態を取って描けたとき。接続できても状態を取れなければ、失敗に数える
  */
 async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<Outcome> {
   const { runId, signal, painter, io } = ctx;
   const reconnectMs = io.timing?.reconnectMs ?? DEFAULT_RECONNECT_MS;
   const maxReconnects = io.timing?.maxReconnects ?? DEFAULT_MAX_RECONNECTS;
+  const requestTimeoutMs = io.timing?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const idleTimeoutMs = io.timing?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   ctx.mode.text = `daemon（${client.origin}）のイベントで更新しています`;
 
   const fetchRun = async (requestSignal: AbortSignal): Promise<RunRecord> => {
-    const res = await client.get(`/api/runs/${encodeURIComponent(runId)}`, { signal: requestSignal });
+    const res = await client.get(`/api/runs/${encodeURIComponent(runId)}`, {
+      signal: withTimeout(requestTimeoutMs, requestSignal),
+    });
     if (!res.ok) throw new Error((await readApiError(res)).message);
     return ((await res.json()) as { run: RunRecord }).run;
   };
@@ -104,15 +111,29 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
 
   let lastEventId: string | undefined;
   let failures = 0;
+  // 前の接続が end で終わった。止まりかけの daemon は繋ぐたびに end を返すので、
+  // 続きのイベントが届くまでは、繋ぎ直せても失敗の数を戻さない
+  let afterEnd = false;
   try {
     for (;;) {
       if (signal.aborted) return { kind: "aborted" };
       const connection = new AbortController();
       const request = AbortSignal.any([signal, connection.signal]);
+      /** 状態を取って描く。実行が終わっていれば、その記録を返す */
+      const refresh = async (connected: boolean): Promise<RunRecord | undefined> => {
+        const run = await fetchRun(request);
+        ctx.last.run = run;
+        if (run.status !== "running") return run;
+        painter.update(run);
+        if (connected) failures = 0;
+        return undefined;
+      };
       try {
-        const res = await client.get(`/api/events?runId=${encodeURIComponent(runId)}`, {
+        const res = await openStream(client, `/api/events?runId=${encodeURIComponent(runId)}`, {
           headers: lastEventId !== undefined ? { "Last-Event-ID": lastEventId } : {},
           signal: request,
+          connection,
+          timeoutMs: requestTimeoutMs,
         });
         if (!res.ok) {
           const error = await readApiError(res);
@@ -120,24 +141,30 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
           painter.note(
             error.code === "run_not_managed"
               ? "この実行は daemon が動かしているものではないので、記録を読み直して表示します"
-              : `daemon からイベントを受け取れないので（${error.message}）、記録を読み直して表示します`,
+              : `daemon からイベントを受け取れないので（${sanitizeLine(error.message)}）、記録を読み直して表示します`,
           );
           return { kind: "fallback" };
         }
-        for await (const message of readSse(res)) {
+        // 繋ぎ直したときは ready が来ない。届くイベントがなくても、ここで状態を取り直す
+        if (lastEventId !== undefined) {
+          const finished = await refresh(!afterEnd);
+          if (finished) return { kind: "finished", run: finished };
+        }
+        for await (const message of readSse(res, idleTimeoutMs)) {
           if (message.id !== undefined) lastEventId = message.id;
-          // daemon が止まる。繋ぎ直しを試み、だめなら DB を読む。
-          // 止まりかけの daemon は繋ぐたびに end を返すので、end は「繋がった」に数えない
-          if (message.event === "end") break;
-          failures = 0;
+          // daemon が止まる。繋ぎ直しを試み、だめなら DB を読む
+          if (message.event === "end") {
+            afterEnd = true;
+            break;
+          }
           // ready・reset・実行のイベントのどれでも、状態を取り直して描く
-          const run = await fetchRun(request);
-          ctx.last.run = run;
-          if (run.status !== "running") return { kind: "finished", run };
-          painter.update(run);
+          const mark = message.event === "ready" || message.event === "reset";
+          const finished = await refresh(!mark || !afterEnd);
+          if (!mark) afterEnd = false;
+          if (finished) return { kind: "finished", run: finished };
         }
       } catch {
-        // 接続が切れた、または状態を取れなかった。下で繋ぎ直す
+        // 接続が切れた、何も届かなくなった、または状態を取れなかった。下で繋ぎ直す
       } finally {
         connection.abort();
       }
@@ -162,7 +189,7 @@ export async function watchStatus(opts: {
   io: Io;
 }): Promise<number> {
   const { io, store, runId } = opts;
-  const signal = io.signal ?? new AbortController().signal;
+  const signal = stopSignal(io);
   const mode = { text: "" };
   const painter = createPainter(io, () => `${mode.text}（Ctrl-C で終了）`);
   const ctx: WatchContext = { runId, store, io, painter, signal, last: {}, mode };
@@ -182,7 +209,7 @@ export async function watchStatus(opts: {
       return 0;
     case "aborted":
       painter.close(ctx.last.run, true);
-      return EXIT_INTERRUPTED;
+      return stoppedCode(io);
     default:
       painter.close(ctx.last.run);
       if (outcome.kind === "failed") io.stderr(`${outcome.message}\n`);

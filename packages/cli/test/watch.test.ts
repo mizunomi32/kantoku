@@ -9,6 +9,7 @@ import {
   FAKE_TOKEN,
   fakeDaemon,
   fakeSse,
+  hasControl,
   initRepo,
   openStore,
   seedRun,
@@ -181,6 +182,20 @@ describe("status --watch（daemon なし）", () => {
     expect(res.stderr).toBe(
       `実行 20261221-100000-dead を動かしていたプロセス（pid ${pid}）はもう動いていません。記録は実行中のままです\n`,
     );
+  });
+
+  test("記録にあるエラーの文やブランチ名の制御文字は、端末にそのまま出さない", async () => {
+    store.updateTask(RUN, "a", { status: "error", error: "だめ\u001b]52;c;aGk=\u0007でした\r上書き\u202e" });
+    store.updateTask(RUN, "b", { status: "interrupted" });
+    store.finishRun(RUN, "completed", at(43));
+    const expected = `  a: だめ\\x1b]52;c;aGk=\\x07でした\\r上書き\\u202e`;
+    const watched = await startCli(repo, ["status", "--watch"], { isTTY: true }).done;
+    expect(watched.stdout).toContain(expected);
+    // 画面の切り替えのほかには、エスケープを出していない
+    expect(hasControl(watched.stdout.replace(ENTER_SCREEN, "").replace(LEAVE_SCREEN, ""))).toBe(false);
+    const shown = await startCli(repo, ["status"]).done;
+    expect(shown.stdout).toContain(expected);
+    expect(hasControl(shown.stdout)).toBe(false);
   });
 
   test("--json とは一緒に使えない。記録にない実行はエラー", async () => {
@@ -372,18 +387,150 @@ describe("status --watch（daemon あり）", () => {
       });
       return sse.response;
     });
+    const proc = startCli(repo, ["status", "--watch"], {
+      fetch: daemon.fetch,
+      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 2 },
+    });
+    // 繋ぎ直すたびに状態は取れるが、end しか届かないので、繋がったとは数えない
+    await vi.waitFor(() => expect(proc.stderr).not.toBe(""), { interval: 5 });
+    expect(proc.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
+    expect(daemon.requests.filter((r) => r.path === EVENTS)).toHaveLength(3);
+    finishRun();
+    expect((await proc.done).code).toBe(0);
+    expect(daemon.requests.filter((r) => r.path === EVENTS)).toHaveLength(3);
+  });
+
+  test("イベントは繋がるのに状態を取れない daemon には、決まった回数であきらめて記録を読み直す", {
+    timeout: 5000,
+  }, async () => {
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (req.path === STATE)
+        return apiErrorResponse(500, "internal_error", "サーバーの内部でエラーが起きました");
+      if (req.path !== EVENTS) return undefined;
+      const sse = fakeSse(req.signal);
+      queueMicrotask(() => sse.send("ready", { seq: 0 }, "e-0"));
+      return sse.response;
+    });
+    const proc = startCli(repo, ["status", "--watch"], {
+      fetch: daemon.fetch,
+      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 2 },
+    });
+    await vi.waitFor(() => expect(proc.stderr).not.toBe(""), { interval: 5 });
+    expect(proc.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
+    // ready が届いても、状態を取って描けるまでは「繋がった」と数えない
+    expect(daemon.requests.filter((r) => r.path === EVENTS)).toHaveLength(3);
+    await vi.waitFor(() => expect(proc.stdout).toContain("待機中"), { interval: 5 });
+    finishRun();
+    expect((await proc.done).code).toBe(0);
+  });
+
+  test("状態の取得が返ってこなければ、決めた時間で待つのをやめる", { timeout: 5000 }, async () => {
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (req.path === STATE) {
+        // 応答しない。要求が中断されたら失敗する (本物の fetch と同じ)
+        return new Promise<Response>((_resolve, reject) => {
+          req.signal?.addEventListener("abort", () => reject(req.signal?.reason), { once: true });
+        });
+      }
+      if (req.path !== EVENTS) return undefined;
+      const sse = fakeSse(req.signal);
+      queueMicrotask(() => sse.send("ready", { seq: 0 }, "e-0"));
+      return sse.response;
+    });
     finishRun();
     const res = await startCli(repo, ["status", "--watch"], {
       fetch: daemon.fetch,
       now: () => NOW,
-      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 2 },
+      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 1, requestTimeoutMs: 20 },
     }).done;
     expect(res).toEqual({
       code: 0,
       stdout: `${formatRun(record(), { now: NOW })}\n`,
       stderr: "daemon との接続が切れたので、記録を読み直して表示します\n",
     });
-    expect(daemon.requests.map((r) => r.path)).toEqual(["/api/health", EVENTS, EVENTS, EVENTS]);
+  });
+
+  test("SSE の接続が始まらなければ、決めた時間で待つのをやめる", { timeout: 5000 }, async () => {
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (req.path !== EVENTS) return undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        req.signal?.addEventListener("abort", () => reject(req.signal?.reason), { once: true });
+      });
+    });
+    finishRun();
+    const res = await startCli(repo, ["status", "--watch"], {
+      fetch: daemon.fetch,
+      timing: { pollMs: 5, reconnectMs: 5, maxReconnects: 1, requestTimeoutMs: 20 },
+    }).done;
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("daemon との接続が切れたので、記録を読み直して表示します\n");
+  });
+
+  test("何度切れても、繋ぎ直して状態を取れている間は daemon を使い続ける", { timeout: 5000 }, async () => {
+    const connections: ReturnType<typeof fakeSse>[] = [];
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (req.path === STATE) return state();
+      if (req.path !== EVENTS) return undefined;
+      const sse = fakeSse(req.signal);
+      connections.push(sse);
+      if (connections.length === 1) queueMicrotask(() => sse.send("ready", { seq: 3 }, "e-3"));
+      return sse.response;
+    });
+    const states = () => daemon.requests.filter((r) => r.path === STATE).length;
+    const proc = startCli(repo, ["status", "--watch"], {
+      fetch: daemon.fetch,
+      timing: { pollMs: 60_000, reconnectMs: 5, maxReconnects: 2 },
+    });
+    // 静かな実行: 繋ぎ直しても、送り直すイベントは 1 件もない。上限 (2 回) より多く切れても、あきらめない
+    for (let n = 1; n <= 5; n++) {
+      await vi.waitFor(() => expect(states()).toBe(n), { interval: 5 });
+      connections[n - 1]?.drop();
+      await vi.waitFor(() => expect(connections).toHaveLength(n + 1), { interval: 5 });
+    }
+    expect(proc.stderr).toBe("");
+    expect(daemon.requests.filter((r) => r.path === EVENTS).map((r) => r.lastEventId)).toEqual([
+      null,
+      "e-3",
+      "e-3",
+      "e-3",
+      "e-3",
+      "e-3",
+    ]);
+    await vi.waitFor(() => expect(states()).toBe(6), { interval: 5 });
+    finishRun();
+    connections[5]?.send("run.finished", event("run.finished", { status: "completed", seq: 4 }), "e-4");
+    expect(await proc.done).toMatchObject({ code: 0, stderr: "" });
+  });
+
+  test("何も届かなくなった接続は、切れたものとして繋ぎ直す。接続を保つ行が届いている間は繋いだままにする", {
+    timeout: 5000,
+  }, async () => {
+    const connections: ReturnType<typeof fakeSse>[] = [];
+    const daemon = await fakeDaemon(repo, (req) => {
+      if (req.path === STATE) return state();
+      if (req.path !== EVENTS) return undefined;
+      const sse = fakeSse(req.signal);
+      connections.push(sse);
+      if (connections.length === 1) queueMicrotask(() => sse.send("ready", { seq: 3 }, "e-3"));
+      return sse.response;
+    });
+    const proc = startCli(repo, ["status", "--watch"], {
+      fetch: daemon.fetch,
+      timing: { pollMs: 60_000, reconnectMs: 5, idleTimeoutMs: 60 },
+    });
+    await vi.waitFor(() => expect(proc.stdout).toContain("待機中"), { interval: 5 });
+    // 待つ時間 (60 ミリ秒) より長いあいだ、接続を保つ行だけを送る
+    for (let i = 0; i < 12; i++) {
+      connections[0]?.comment();
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(connections).toHaveLength(1);
+    // 何も送らなければ、繋ぎ直す
+    await vi.waitFor(() => expect(connections).toHaveLength(2), { interval: 5 });
+    expect(daemon.requests.filter((r) => r.path === EVENTS).map((r) => r.lastEventId)).toEqual([null, "e-3"]);
+    finishRun();
+    connections[1]?.send("run.finished", event("run.finished", { status: "completed", seq: 4 }), "e-4");
+    expect(await proc.done).toMatchObject({ code: 0, stderr: "" });
   });
 
   test("イベントを待っている間の Ctrl-C でも、端末を元に戻して終了コード 130 で終わる", {
@@ -420,8 +567,8 @@ describe("status --watch（daemon あり）", () => {
     expect(proc.stdout).toBe(settled);
   });
 
-  test.each(["192.168.1.10", "example.com", "0.0.0.0"])(
-    "daemon.json の接続先がこのマシンの外（%s）なら、接続せずに記録を読み直す",
+  test.each(["192.168.1.10", "example.com", "0.0.0.1"])(
+    "daemon.json の接続先がループバック以外（%s）なら、接続せずに記録を読み直す",
     async (host) => {
       const daemon = await fakeDaemon(repo, () => undefined, host);
       finishRun();
@@ -430,11 +577,66 @@ describe("status --watch（daemon あり）", () => {
       expect(res.code).toBe(0);
       expect(res.stdout).toBe(`${formatRun(record(), { now: NOW })}\n`);
       expect(res.stderr).toBe(
-        `daemon.json の接続先（${host}）はこのマシンの中ではないので、daemon には接続しません。記録とログを直接読みます\n`,
+        `daemon.json の接続先（${host}）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます\n`,
       );
       expect(res.stderr).not.toContain(FAKE_TOKEN);
     },
   );
+
+  test.each([
+    ["0.0.0.0", "http://127.0.0.1:4310"],
+    ["::", "http://[::1]:4310"],
+  ])(
+    "すべてのアドレスで待ち受ける daemon（%s）には、このマシンのループバック（%s）で繋ぐ",
+    async (host, origin) => {
+      // 偽の daemon は、この接続先以外への要求を失敗させる
+      const daemon = await fakeDaemon(
+        repo,
+        (req) => {
+          if (req.path === STATE) return state();
+          if (req.path !== EVENTS) return undefined;
+          const sse = fakeSse(req.signal);
+          queueMicrotask(() => sse.send("ready", { seq: 0 }, "e-0"));
+          return sse.response;
+        },
+        host,
+      );
+      const urls: string[] = [];
+      const spy = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        urls.push(String(input));
+        return daemon.fetch(input, init);
+      }) as typeof fetch;
+      finishRun();
+      const res = await startCli(repo, ["status", "--watch"], { fetch: spy, timing: NEVER_POLL }).done;
+      expect(res).toMatchObject({ code: 0, stderr: "" });
+      expect(urls).toEqual([`${origin}/api/health`, `${origin}${EVENTS}`, `${origin}${STATE}`]);
+    },
+  );
+
+  test("daemon.json や daemon の応答に入っていた制御文字は、見える形にして伝える", async () => {
+    const daemon = await fakeDaemon(repo, () => undefined, "evil\u001b]0;title\u0007\nhost");
+    finishRun();
+    const res = await startCli(repo, ["status", "--watch"], { fetch: daemon.fetch }).done;
+    expect(res.stderr).toBe(
+      "daemon.json の接続先（evil\\x1b]0;title\\x07\\nhost）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます\n",
+    );
+
+    await fakeDaemon(repo, () => undefined);
+    const other = (() =>
+      Promise.resolve(Response.json({ ok: true, repo: "/x\u001b[2J\u009b1mY" }))) as typeof fetch;
+    const mismatch = await startCli(repo, ["status", "--watch"], { fetch: other }).done;
+    expect(mismatch.stderr).toBe(
+      "daemon.json の daemon は別のリポジトリ（/x\\x1b[2J\\x9b1mY）を担当しているので使いません。記録とログを直接読みます\n",
+    );
+
+    const refusing = await fakeDaemon(repo, (req) =>
+      req.path === EVENTS ? apiErrorResponse(400, "invalid_request", "だめ\u001b[2J\rです") : undefined,
+    );
+    const refused = await startCli(repo, ["status", "--watch"], { fetch: refusing.fetch }).done;
+    expect(refused.stderr).toBe(
+      "daemon からイベントを受け取れないので（だめ\\x1b[2J\\rです）、記録を読み直して表示します\n",
+    );
+  });
 
   test("daemon.json が残っていても daemon が応答しなければ、何も言わずに記録を読み直す", async () => {
     const daemon = await fakeDaemon(repo, () => undefined);

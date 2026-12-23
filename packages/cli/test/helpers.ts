@@ -141,6 +141,10 @@ export function fakeSse(signal?: AbortSignal) {
       const head = id === undefined ? "" : `id: ${id}\n`;
       controller.enqueue(encoder.encode(`event: ${event}\n${head}data: ${JSON.stringify(data)}\n\n`));
     },
+    /** 接続を保つコメント行を送る */
+    comment(text = "keep-alive") {
+      if (open) controller.enqueue(encoder.encode(`: ${text}\n\n`));
+    },
     /** 流れを終える (サーバーが閉じた) */
     close() {
       if (open) controller.close();
@@ -174,7 +178,9 @@ export async function fakeDaemon(
   const info = { pid: process.pid, host, port: 4310, token: FAKE_TOKEN, startedAt: "x", version: VERSION };
   await writeFile(path.join(repo, ".kantoku", "daemon.json"), JSON.stringify(info));
   const requests: SeenRequest[] = [];
-  const origin = `http://${host}:4310`;
+  // すべてのアドレスで待ち受ける daemon には、同じ系統のループバックで繋ぐ
+  const connect: Record<string, string> = { "0.0.0.0": "127.0.0.1", "::": "[::1]", "::1": "[::1]" };
+  const origin = `http://${connect[host] ?? host}:4310`;
   const fakeFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url = String(input);
     if (!url.startsWith(`${origin}/`)) throw new Error(`想定していない接続先です: ${url}`);
@@ -197,4 +203,14 @@ export async function fakeDaemon(
 /** API のエラーの応答 */
 export function apiErrorResponse(status: number, code: string, message: string): Response {
   return Response.json({ error: { code, message } }, { status });
+}
+
+/** 端末の表示を変えられる文字 (タブと改行以外の制御文字、文字の向きを変える文字) が残っているか */
+export function hasControl(text: string): boolean {
+  for (const ch of text) {
+    const c = ch.codePointAt(0) ?? 0;
+    if ((c < 0x20 && c !== 0x09 && c !== 0x0a) || (c >= 0x7f && c <= 0x9f)) return true;
+    if ((c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) return true;
+  }
+  return false;
 }

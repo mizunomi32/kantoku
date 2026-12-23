@@ -1,5 +1,8 @@
+import http from "node:http";
 import { isIPv4, isIPv6 } from "node:net";
+import { Readable } from "node:stream";
 import type { Io } from "./io.ts";
+import { sanitizeLine } from "./sanitize.ts";
 
 /**
  * daemon の API を呼ぶクライアント。.kantoku/daemon.json を読み、HTTP の要求だけを送る
@@ -29,32 +32,113 @@ export interface SseMessage {
 export const DEFAULT_HEALTH_TIMEOUT_MS = 2000;
 export const DEFAULT_RECONNECT_MS = 1000;
 export const DEFAULT_MAX_RECONNECTS = 3;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+/** daemon はイベントの SSE に 15 秒ごとに接続を保つ行を送る。3 回分届かなければ、切れたものとして扱う */
+export const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
 
-/** ループバックの host か (127.0.0.0/8、::1、localhost)。これ以外には接続しない */
-export function isLoopbackHost(host: string): boolean {
-  const h = host.toLowerCase();
-  if (h === "localhost") return true;
-  const bare = h.startsWith("[") && h.endsWith("]") ? h.slice(1, -1) : h;
-  if (isIPv4(bare)) return bare.startsWith("127.");
-  if (!isIPv6(bare)) return false;
-  try {
-    // ::1 の別の書き方 (0:0:0:0:0:0:0:1 など) をそろえて比べる
-    return new URL(`http://[${bare}]/`).hostname === "[::1]";
-  } catch {
-    return false;
+/** SSE で、決めた時間のあいだ何も届かなかった (接続を保つ行も来ない) */
+export class IdleTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`${ms} ミリ秒のあいだ何も届きませんでした`);
+    this.name = "IdleTimeoutError";
   }
 }
 
+const unbracket = (host: string) => (host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host);
+
+/** IPv6 のアドレスを、URL の正規の書き方にそろえる (0:0:0:0:0:0:0:1 → ::1)。IPv6 でなければ undefined */
+function canonicalIPv6(host: string): string | undefined {
+  if (!isIPv6(host)) return undefined;
+  try {
+    return unbracket(new URL(`http://[${host}]/`).hostname);
+  } catch {
+    return undefined;
+  }
+}
+
+/** ループバックの host か (127.0.0.0/8、::1、localhost) */
+export function isLoopbackHost(host: string): boolean {
+  const h = unbracket(host.toLowerCase());
+  if (h === "localhost") return true;
+  if (isIPv4(h)) return h.startsWith("127.");
+  return canonicalIPv6(h) === "::1";
+}
+
+/**
+ * daemon.json の host から、実際に繋ぐ先を決める。繋がない host なら undefined。
+ * ループバックはそのまま。すべてのアドレスで待ち受ける daemon (0.0.0.0、::) には、同じ系統のループバックで繋ぐ
+ * (トークンを送るのはその 1 つだけで、もう一方の系統は試さない)。それ以外のアドレスには繋がない
+ */
+export function connectHost(host: string): string | undefined {
+  if (isLoopbackHost(host)) return unbracket(host.toLowerCase());
+  const h = unbracket(host.toLowerCase());
+  if (h === "0.0.0.0") return "127.0.0.1";
+  if (canonicalIPv6(h) === "::") return "::1";
+  return undefined;
+}
+
 function originOf(host: string, port: number): string {
-  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  return `http://${isIPv6(bare) ? `[${bare}]` : bare}:${port}`;
+  return `http://${isIPv6(host) ? `[${host}]` : host}:${port}`;
 }
 
 /** 中断のシグナルと時間切れを 1 つにまとめる */
-function withTimeout(ms: number, signal?: AbortSignal): AbortSignal {
+export function withTimeout(ms: number, signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(ms);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
+
+/**
+ * 環境変数のプロキシを使わない Agent。
+ * Node は NODE_USE_ENV_PROXY=1 (または --use-env-proxy) のとき、fetch と http の既定の Agent の要求を、
+ * 宛先がループバックでも HTTP_PROXY のプロキシに送る (NO_PROXY に入っていなければ)。トークンごと渡ってしまうので、
+ * daemon への要求は、自分で作った Agent (proxyEnv を指定しないので、プロキシを使わない) で送る
+ */
+const directAgent = new http.Agent({ keepAlive: false });
+
+/**
+ * プロキシを通さずに、http の GET を送る。fetch と同じ形で呼べる (使うのは headers と signal だけ)。
+ * 転送 (3xx) には従わず、その応答をそのまま返す
+ */
+export const directFetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+  new Promise<Response>((resolve, reject) => {
+    let url: URL;
+    try {
+      url = new URL(String(input));
+      if (url.protocol !== "http:") throw new TypeError(`http 以外には接続しません: ${url.protocol}`);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const req = http.request(
+      url,
+      {
+        method: "GET",
+        agent: directAgent,
+        headers: Object.fromEntries(new Headers(init?.headers)),
+        ...(init?.signal ? { signal: init.signal } : {}),
+      },
+      (res) => {
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(res.headers)) {
+          if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+        }
+        const status = res.statusCode ?? 502;
+        if (status < 200 || status === 204 || status === 304) {
+          res.resume();
+          resolve(new Response(null, { status: status < 200 ? 502 : status, headers }));
+          return;
+        }
+        resolve(
+          new Response(Readable.toWeb(res) as unknown as ConstructorParameters<typeof Response>[0], {
+            status,
+            headers,
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  })) as typeof fetch;
 
 /**
  * リポジトリの daemon を探す。daemon.json があり、/api/health が応答したときだけ client を返す。
@@ -70,22 +154,23 @@ export async function findDaemon(repo: string, io: Io): Promise<DaemonLookup> {
     return {};
   }
   if (!info) return {};
-  if (!isLoopbackHost(info.host)) {
+  const host = connectHost(info.host);
+  if (host === undefined) {
     return {
-      note: `daemon.json の接続先（${info.host}）はこのマシンの中ではないので、daemon には接続しません。記録とログを直接読みます`,
+      note: `daemon.json の接続先（${sanitizeLine(info.host)}）はループバック以外のアドレスなので、ここからはつなぎません。記録とログを直接読みます`,
     };
   }
   if (info.port < 1 || info.port > 65535 || !info.token) return {};
 
-  const doFetch = io.fetch ?? fetch;
-  const origin = originOf(info.host, info.port);
+  const doFetch = io.fetch ?? directFetch;
+  const origin = originOf(host, info.port);
   const authorization = `Bearer ${info.token}`;
   const client: DaemonClient = {
     origin,
     get: (path, opts = {}) =>
       doFetch(`${origin}${path}`, {
         headers: { ...opts.headers, Authorization: authorization },
-        // ループバックの外へ転送されても付いていかない
+        // 転送には従わない (fetch を差し替えたときも、ループバックの外へトークンが付いていかないように)
         redirect: "error",
         ...(opts.signal ? { signal: opts.signal } : {}),
       }),
@@ -102,12 +187,37 @@ export async function findDaemon(repo: string, io: Io): Promise<DaemonLookup> {
     if (body.ok !== true) return {};
     if (body.repo !== repo) {
       return {
-        note: `daemon.json の daemon は別のリポジトリ（${String(body.repo)}）を担当しているので使いません。記録とログを直接読みます`,
+        note: `daemon.json の daemon は別のリポジトリ（${sanitizeLine(String(body.repo))}）を担当しているので使いません。記録とログを直接読みます`,
       };
     }
     return { client };
   } catch {
     return {};
+  }
+}
+
+/**
+ * SSE の接続を始める。応答 (ヘッダー) が timeoutMs 以内に届かなければ、connection を中断して失敗にする。
+ * 応答が届いたあとの流れには、この時間切れはかからない (届かなくなったことは readSse の idleMs で見る)
+ */
+export async function openStream(
+  client: DaemonClient,
+  path: string,
+  opts: {
+    headers?: Record<string, string>;
+    signal: AbortSignal;
+    connection: AbortController;
+    timeoutMs: number;
+  },
+): Promise<Response> {
+  const timer = setTimeout(() => opts.connection.abort(), opts.timeoutMs);
+  try {
+    return await client.get(path, {
+      ...(opts.headers ? { headers: opts.headers } : {}),
+      signal: opts.signal,
+    });
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -129,11 +239,28 @@ export async function readApiError(
 
 /**
  * SSE の応答を 1 件ずつ読む。接続が閉じたら終わる。途中で切れたときは、読み出しのエラーをそのまま投げる。
+ * idleMs を指定すると、そのあいだ 1 バイトも届かなければ (接続を保つコメント行も届く分に数える) IdleTimeoutError を投げる。
  * 読むのをやめるときは、呼び出し側が要求の signal を中断する
  */
-export async function* readSse(res: Response): AsyncGenerator<SseMessage, void, void> {
+export async function* readSse(res: Response, idleMs?: number): AsyncGenerator<SseMessage, void, void> {
   if (!res.body) return;
   const reader = res.body.getReader();
+  const read = (): ReturnType<typeof reader.read> => {
+    if (idleMs === undefined) return reader.read();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new IdleTimeoutError(idleMs)), idleMs);
+      reader.read().then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      );
+    });
+  };
   const decoder = new TextDecoder();
   let buffer = "";
   let event = "";
@@ -141,7 +268,7 @@ export async function* readSse(res: Response): AsyncGenerator<SseMessage, void, 
   let id: string | undefined;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await read();
       if (done) return;
       buffer += decoder.decode(value, { stream: true });
       for (;;) {

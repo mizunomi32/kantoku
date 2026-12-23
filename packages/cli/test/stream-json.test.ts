@@ -108,6 +108,52 @@ describe("formatStreamJsonLine", () => {
   });
 });
 
+describe("制御文字", () => {
+  const evil = "\u001b[2J\u0007\r\b\u007f\u0085\u202e\u2066";
+  const shown = "\\x1b[2J\\x07\\r\\x08\\x7f\\x85\\u202e\\u2066";
+
+  test.each<[string, string, string]>([
+    ["アシスタントの文", assistant({ type: "text", text: `a${evil}b` }), `a${shown}b`],
+    ["ツールの名前", assistant({ type: "tool_use", name: `T${evil}`, input: {} }), `▶ T${shown}`],
+    [
+      "ツールの入力",
+      assistant({ type: "tool_use", name: "Bash", input: { command: `c${evil}` } }),
+      `▶ Bash: c${shown}`,
+    ],
+    [
+      "ツールの結果",
+      line({ type: "user", message: { content: [{ type: "tool_result", content: `r${evil}` }] } }),
+      `  ← r${shown}`,
+    ],
+    [
+      "ツールの結果（ブロックの並び）",
+      line({
+        type: "user",
+        message: { content: [{ type: "tool_result", content: [{ type: "text", text: evil }] }] },
+      }),
+      `  ← ${shown}`,
+    ],
+    [
+      "モデルの名前",
+      line({ type: "system", subtype: "init", model: `m${evil}` }),
+      `● セッション開始（モデル: m${shown}）`,
+    ],
+    [
+      "失敗の種類と理由",
+      line({ type: "result", subtype: `e${evil}`, is_error: true, result: `why${evil}` }),
+      `■ 失敗（e${shown}）\nwhy${shown}`,
+    ],
+    ["JSON でない行", `plain${evil}`, `plain${shown}`],
+  ])("%sの制御文字は、見える形に置き換える", (_name, raw, expected) => {
+    expect(formatStreamJsonLine(raw)).toBe(expected);
+  });
+
+  test("ふつうの日本語、絵文字、タブ、改行はそのまま", () => {
+    const text = "日本語の文 🎉👨‍👩‍👧 café\n\tインデント\n終わり";
+    expect(formatStreamJsonLine(assistant({ type: "text", text }))).toBe(text);
+  });
+});
+
 describe("streamJsonSink", () => {
   test("行の途中で区切られて届いても、行がそろってから整形する。最後の改行のない行は flush で出す", () => {
     const out: string[] = [];

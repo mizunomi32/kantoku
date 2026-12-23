@@ -13,12 +13,22 @@ export const CLEAR_LINE = "\x1b[K";
 /** カーソルから画面の終わりまでを消す */
 export const CLEAR_BELOW = "\x1b[J";
 
-/** 端末を元に戻す処理。別画面に切り替えている間だけ入っている */
-let pendingRestore: (() => void) | undefined;
+/** 別画面に切り替えている表示。切り替えている間だけ入っている */
+let active: { restore(): void; suspend(): void; resume(): void } | undefined;
 
 /** 別画面のまま終了しないよう、端末を元に戻す。プロセスを強制終了する直前に呼ぶ。切り替えていなければ何もしない */
 export function restoreTerminal(): void {
-  pendingRestore?.();
+  active?.restore();
+}
+
+/** プロセスを一時停止する (Ctrl-Z) 直前に呼ぶ。別画面のままシェルに戻らないよう、元の画面に戻す */
+export function suspendTerminal(): void {
+  active?.suspend();
+}
+
+/** 一時停止から戻った (fg) ときに呼ぶ。別画面に切り替え直して、最後の状態を描く */
+export function resumeTerminal(): void {
+  active?.resume();
 }
 
 /** 表示の幅が columns を超えないように切る */
@@ -53,28 +63,44 @@ function screenPainter(io: Io, hint: () => string): Painter {
   const now = io.now ?? Date.now;
   const notes: string[] = [];
   let open = true;
+  let suspended = false;
+  let last: RunRecord | undefined;
   const restore = () => {
     if (!open) return;
     open = false;
-    pendingRestore = undefined;
-    io.stdout(LEAVE_SCREEN);
+    active = undefined;
+    if (!suspended) io.stdout(LEAVE_SCREEN);
+  };
+  const draw = (run: RunRecord) => {
+    const size = io.terminalSize?.();
+    const columns = size && size.columns > 0 ? size.columns : 80;
+    const rows = size && size.rows > 0 ? size.rows : 24;
+    let lines = [...formatRun(run, { now: now() }).split("\n"), "", ...notes, hint()];
+    // 画面より長いと先頭が流れてしまうので、収まる分だけ描く
+    const max = Math.max(1, rows - 1);
+    if (lines.length > max) lines = [...lines.slice(0, max - 1), "…（画面に収まらない行は省いています）"];
+    const width = Math.max(1, columns - 1);
+    io.stdout(`${CURSOR_HOME}${lines.map((l) => clipLine(l, width) + CLEAR_LINE).join("\n")}${CLEAR_BELOW}`);
   };
   io.stdout(ENTER_SCREEN);
-  pendingRestore = restore;
+  active = {
+    restore,
+    suspend() {
+      if (!open || suspended) return;
+      suspended = true;
+      io.stdout(LEAVE_SCREEN);
+    },
+    resume() {
+      if (!open || !suspended) return;
+      suspended = false;
+      io.stdout(ENTER_SCREEN);
+      if (last) draw(last);
+    },
+  };
   return {
     update(run) {
-      if (!open) return;
-      const size = io.terminalSize?.();
-      const columns = size && size.columns > 0 ? size.columns : 80;
-      const rows = size && size.rows > 0 ? size.rows : 24;
-      let lines = [...formatRun(run, { now: now() }).split("\n"), "", ...notes, hint()];
-      // 画面より長いと先頭が流れてしまうので、収まる分だけ描く
-      const max = Math.max(1, rows - 1);
-      if (lines.length > max) lines = [...lines.slice(0, max - 1), "…（画面に収まらない行は省いています）"];
-      const width = Math.max(1, columns - 1);
-      io.stdout(
-        `${CURSOR_HOME}${lines.map((l) => clipLine(l, width) + CLEAR_LINE).join("\n")}${CLEAR_BELOW}`,
-      );
+      last = run;
+      if (open && !suspended) draw(run);
     },
     note(text) {
       notes.push(text);

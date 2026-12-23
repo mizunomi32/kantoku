@@ -16,6 +16,7 @@ import {
 } from "@kantoku/core";
 import { formatEvent, formatRun, formatRunList, formatTable } from "./format.ts";
 import type { Io } from "./io.ts";
+import { sanitize } from "./sanitize.ts";
 
 export type { Io, Timing } from "./io.ts";
 
@@ -40,7 +41,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   --attempt <n>           logs: 対象の試行（既定: 最新）
   --verify                logs: エージェントのログの代わりに、検証コマンドのログを表示する
   -f, --follow            logs: 試行が終わるまで、追記される分を表示し続ける（Ctrl-C で終了）
-  --raw                   logs: Claude Code の stream-json を整形せずに、そのまま表示する
+  --raw                   logs: Claude Code の stream-json を整形せずに、そのまま表示する（制御文字も置き換えない）
   -n, --limit <n>         list: 表示する件数（既定: 20）
   --delete-branches       clean: ブランチも削除する
   --force                 clean: 実行中の記録や、コミットしていない変更があっても片付ける
@@ -118,15 +119,15 @@ export async function main(argv: string[], io: Io): Promise<number> {
     return await dispatch(argv, io);
   } catch (e) {
     if (e instanceof UsageError) {
-      io.stderr(`${e.message}\n\n${HELP}`);
+      io.stderr(`${sanitize(e.message)}\n\n${HELP}`);
       return 1;
     }
     if (e instanceof ConfigError || e instanceof GitError) {
-      io.stderr(`エラー: ${e.message}\n`);
+      io.stderr(`エラー: ${sanitize(e.message)}\n`);
       return 1;
     }
     if (e instanceof TypeError && "code" in e && String(e.code).startsWith("ERR_PARSE_ARGS")) {
-      io.stderr(`${e.message}\n\n${HELP}`);
+      io.stderr(`${sanitize(e.message)}\n\n${HELP}`);
       return 1;
     }
     throw e;
@@ -156,6 +157,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     },
   });
   const [command, arg, ...rest] = positionals;
+  // 記録・git・タスクファイルから来る文字列を含むので、制御文字を見える形にしてから出す。
+  // 画面を描き直す status --watch と、ファイルの中身を出す logs には、io をそのまま渡す
+  const out = (text: string) => io.stdout(sanitize(text));
+  const err = (text: string) => io.stderr(sanitize(text));
   if (values.version) {
     io.stdout(`${VERSION}\n`);
     return 0;
@@ -173,13 +178,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     case "init": {
       const file = resolve(arg ?? "kantoku.yaml");
       if (await exists(file)) {
-        io.stderr(`${path.relative(io.cwd, file)} はすでにあります\n`);
+        err(`${path.relative(io.cwd, file)} はすでにあります\n`);
         return 1;
       }
       await writeFile(file, TEMPLATE);
-      io.stdout(
-        `${path.relative(io.cwd, file)} を作りました。タスクを書いて kantoku run で実行してください。\n`,
-      );
+      out(`${path.relative(io.cwd, file)} を作りました。タスクを書いて kantoku run で実行してください。\n`);
       return 0;
     }
 
@@ -195,15 +198,15 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         for (const t of config.tasks) {
           rows.push([t.id, t.agent, t.verify ?? "-", String(t.retries), `${t.timeoutMinutes} 分`]);
         }
-        io.stdout(`リポジトリ: ${config.repo}\nベース: ${config.base}\n並列数: ${config.concurrency}\n\n`);
-        io.stdout(`${formatTable(rows)}\n`);
+        out(`リポジトリ: ${config.repo}\nベース: ${config.base}\n並列数: ${config.concurrency}\n\n`);
+        out(`${formatTable(rows)}\n`);
         return 0;
       }
 
       // Ctrl-C のときだけ、止めていることを伝える (止まるまで少しかかるため)
       const onAbort = () => {
         if (io.signal?.reason === "SIGINT") {
-          io.stderr("\n中断します。実行中のエージェントを止めています…（もう一度 Ctrl-C で強制終了）\n");
+          err("\n中断します。実行中のエージェントを止めています…（もう一度 Ctrl-C で強制終了）\n");
         }
       };
       io.signal?.addEventListener("abort", onAbort, { once: true });
@@ -212,10 +215,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         ...(io.signal ? { signal: io.signal } : {}),
         onEvent: (e) => {
           const line = formatEvent(e);
-          if (line) io.stderr(`${timestamp()} ${line}\n`);
+          if (line) err(`${timestamp()} ${line}\n`);
         },
       }).finally(() => io.signal?.removeEventListener("abort", onAbort));
-      io.stdout(`\n${formatRun(record)}\n`);
+      out(`\n${formatRun(record)}\n`);
       return record.tasks.every((t) => t.status === "passed") ? 0 : 2;
     }
 
@@ -226,7 +229,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         const runId = arg ?? store?.latestRunId();
         const record = runId ? store?.getRun(runId) : undefined;
         if (!record || !store) {
-          io.stderr(arg ? `実行 ${arg} は見つかりません\n` : "実行の履歴がありません\n");
+          err(arg ? `実行 ${arg} は見つかりません\n` : "実行の履歴がありません\n");
           return 1;
         }
         if (values.watch) {
@@ -234,7 +237,9 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           const { watchStatus } = await import("./watch.ts");
           return await watchStatus({ repo, store, runId: record.id, io });
         }
-        io.stdout(values.json ? `${JSON.stringify(record, null, 2)}\n` : `${formatRun(record)}\n`);
+        // --json は機械向けなので、そのまま出す
+        if (values.json) io.stdout(`${JSON.stringify(record, null, 2)}\n`);
+        else out(`${formatRun(record)}\n`);
         return 0;
       } finally {
         store?.close();
@@ -248,7 +253,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       const store = await openStore(repo);
       try {
         if (!store) {
-          io.stderr("実行の履歴がありません\n");
+          err("実行の履歴がありません\n");
           return 1;
         }
         const { showLogs } = await import("./logs.ts");
@@ -273,7 +278,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       const store = await openStore(await targetRepo());
       try {
         const runs = store?.listRuns(limit) ?? [];
-        io.stdout(runs.length ? `${formatRunList(runs)}\n` : "実行の履歴がありません\n");
+        out(runs.length ? `${formatRunList(runs)}\n` : "実行の履歴がありません\n");
         return 0;
       } finally {
         store?.close();
@@ -287,11 +292,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       try {
         const record = store?.getRun(arg);
         if (!record) {
-          io.stderr(`実行 ${arg} は見つかりません\n`);
+          err(`実行 ${arg} は見つかりません\n`);
           return 1;
         }
         if (record.status === "running" && !values.force) {
-          io.stderr(
+          err(
             `実行 ${arg} は実行中として記録されています。止まっているなら --force を付けて実行してください\n`,
           );
           return 1;
@@ -301,14 +306,14 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           // 既存のブランチや worktree と衝突して作れなかったタスクは、他人のものなので消さない
           if (!t.created) {
             if (await exists(t.worktree)) {
-              io.stdout(`kantoku が作ったものではないので残します: ${path.relative(repo, t.worktree)}\n`);
+              out(`kantoku が作ったものではないので残します: ${path.relative(repo, t.worktree)}\n`);
             }
             continue;
           }
           if (await exists(t.worktree)) {
             // 途中で止まった実行では、コミットする前の作業が残っていることがある
             if (!values.force && (await hasUncommittedChanges(t.worktree))) {
-              io.stderr(
+              err(
                 `コミットしていない変更があるので残します: ${path.relative(repo, t.worktree)}（消すときは --force を付けてください）\n`,
               );
               kept = true;
@@ -318,25 +323,25 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
             try {
               await removeWorktree(repo, t.worktree, { force: values.force === true });
             } catch (e) {
-              io.stderr(
+              err(
                 `削除できないので残します: ${path.relative(repo, t.worktree)}（${e instanceof Error ? e.message : String(e)}。消すときは --force を付けてください）\n`,
               );
               kept = true;
               continue;
             }
-            io.stdout(`worktree を削除: ${path.relative(repo, t.worktree)}\n`);
+            out(`worktree を削除: ${path.relative(repo, t.worktree)}\n`);
           }
           if (values["delete-branches"]) {
             const found = await git(repo, ["branch", "--list", "--", t.branch]);
             if (found) {
               await deleteBranch(repo, t.branch);
-              io.stdout(`ブランチを削除: ${t.branch}\n`);
+              out(`ブランチを削除: ${t.branch}\n`);
             }
           }
         }
         await git(repo, ["worktree", "prune"]);
         if (!values["delete-branches"]) {
-          io.stdout("ブランチは残しています。消すときは --delete-branches を付けてください\n");
+          out("ブランチは残しています。消すときは --delete-branches を付けてください\n");
         }
         return kept ? 1 : 0;
       } finally {
