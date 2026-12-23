@@ -8,7 +8,10 @@ export interface DaemonInfo {
   pid: number;
   host: string;
   port: number;
+  /** すべての操作を許すトークン */
   token: string;
+  /** 参照だけを許すトークン。これを入れる前の版が書いた daemon.json にはない */
+  readToken?: string;
   startedAt: string;
   version: string;
 }
@@ -34,6 +37,7 @@ function isDaemonInfo(v: unknown): v is DaemonInfo {
     typeof o.host === "string" &&
     Number.isInteger(o.port) &&
     typeof o.token === "string" &&
+    (o.readToken === undefined || typeof o.readToken === "string") &&
     typeof o.startedAt === "string" &&
     typeof o.version === "string"
   );
