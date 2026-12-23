@@ -99,7 +99,7 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
     const res = await client.get(`/api/runs/${encodeURIComponent(runId)}`, {
       signal: withTimeout(requestTimeoutMs, requestSignal),
     });
-    if (!res.ok) throw new Error((await readApiError(res)).message);
+    if (!res.ok) throw new Error((await readApiError(res, requestTimeoutMs)).message);
     const body = (await res.json()) as { run?: unknown } | null;
     // daemon.json の先にいるのが、本物の daemon とは限らない。形の違うものは描かずに、接続の失敗として扱う
     if (!isRunRecord(body?.run) || body.run.id !== runId) throw new Error("実行の記録の形が正しくありません");
@@ -127,6 +127,9 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
       const refresh = async (connected: boolean): Promise<RunRecord | undefined> => {
         const run = await fetchRun(request);
         if (run.status !== "running") {
+          // 最後の表は、接続の外で描く。形の確かめから漏れた項目があっても落ちないよう、ここで描けることを確かめる
+          // (描けなければ例外になり、接続の失敗として数える)
+          formatRun(run, { now: (io.now ?? Date.now)() });
           ctx.last.run = run;
           return run;
         }
@@ -144,7 +147,7 @@ async function watchByEvents(ctx: WatchContext, client: DaemonClient): Promise<O
           timeoutMs: requestTimeoutMs,
         });
         if (!res.ok) {
-          const error = await readApiError(res);
+          const error = await readApiError(res, requestTimeoutMs);
           // run_not_managed: 別のプロセス (kantoku run など) が動かしている実行。イベントは届かない
           painter.note(
             error.code === "run_not_managed"
@@ -208,6 +211,7 @@ export function isRunRecord(v: unknown): v is RunRecord {
       TASK_STATUSES.includes(t.status as string) &&
       typeof t.branch === "string" &&
       optional(t.error, "string") &&
+      optional(t.commit, "string") &&
       (t.diff === undefined ||
         (isObject(t.diff) &&
           typeof t.diff.files === "number" &&
@@ -239,6 +243,8 @@ export async function watchStatus(opts: {
     io.stdout(`${formatRun(before, { now: (io.now ?? Date.now)() })}\n`);
     return 0;
   }
+  // 見るだけのコマンド。やめるときは、書き終わっていない出力を待たなくてよい
+  io.viewOnly?.();
   const signal = stopSignal(io);
   const mode = { text: "" };
   const painter = createPainter(io, () => `${mode.text}（Ctrl-C で終了）`);
@@ -266,7 +272,6 @@ export async function watchStatus(opts: {
       return 0;
     case "aborted":
       painter.close(ctx.last.run, true);
-      io.abandonOutput?.();
       return stoppedCode(io);
     default:
       painter.close(ctx.last.run);

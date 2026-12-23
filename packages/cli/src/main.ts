@@ -25,7 +25,16 @@ process.on("unhandledRejection", fatal);
 
 const controller = new AbortController();
 let interrupts = 0;
+// 見るだけのコマンド (status --watch、logs) か。中断されたら、書き終わっていない出力を待たずに終わってよい
+let viewOnly = false;
+// コマンドの処理が終わった (残っているのは、書きかけの出力だけ)
+let settled = false;
+/** 見るだけのコマンドの処理が終わったあとに届いたシグナルは、すぐ終わらせる。受け手が読まなければ、待っても終わらない */
+const exitIfOnlyOutputRemains = () => {
+  if (viewOnly && settled) process.exit(130);
+};
 process.on("SIGINT", () => {
+  exitIfOnlyOutputRemains();
   interrupts++;
   if (interrupts === 1) {
     // 何を伝えるかはコマンドが決める (run は止めていることを伝え、status --watch や logs -f は黙って終わる)
@@ -37,7 +46,10 @@ process.on("SIGINT", () => {
     process.exit(130);
   }
 });
-process.on("SIGTERM", () => controller.abort("SIGTERM"));
+process.on("SIGTERM", () => {
+  exitIfOnlyOutputRemains();
+  controller.abort("SIGTERM");
+});
 
 // Ctrl-Z: 別画面 (status --watch) のままシェルに戻らないよう、元の画面に戻してから止まる。fg で戻ったら描き直す。
 // シグナルを受けるのは、別画面に切り替えている間だけ (run などは、既定の動作のまま)
@@ -71,9 +83,6 @@ const writer = (stream: NodeJS.WriteStream) => (s: string) => {
   if (!closed.has(stream)) stream.write(s);
 };
 
-// 見るだけのコマンドが途中でやめた。書き終わっていない出力を待たずに終わってよい
-let abandonOutput = false;
-
 let code: number;
 try {
   code = await run();
@@ -84,7 +93,8 @@ try {
 process.exitCode = controller.signal.aborted ? 130 : code;
 // 受け手が読まずに詰まっていると、書きかけの出力が残っていて、プロセスが終わらない。
 // 中断された見るだけのコマンドは、それを待たずに終わる (run は、最後の報告を書き終えるまで待つ)
-if (abandonOutput && controller.signal.aborted) process.exit();
+settled = true;
+if (viewOnly && controller.signal.aborted) process.exit();
 
 function run(): Promise<number> {
   return main(process.argv.slice(2), {
@@ -96,8 +106,8 @@ function run(): Promise<number> {
       stop: [controller.signal, outputClosed.signal],
     }),
     foreground,
-    abandonOutput: () => {
-      abandonOutput = true;
+    viewOnly: () => {
+      viewOnly = true;
     },
     cwd: process.cwd(),
     signal: controller.signal,

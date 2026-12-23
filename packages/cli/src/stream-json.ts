@@ -24,7 +24,7 @@ function clip(text: string): string {
 }
 
 function inline(text: string): string {
-  const lines = text.trim().split("\n");
+  const lines = text.trim().split(/\r?\n/);
   const first = lines[0] ?? "";
   const cut = clip(first);
   return lines.length > 1 && cut === first ? `${cut} …` : cut;
@@ -93,7 +93,7 @@ function result(o: Json): string {
   if (typeof o.duration_ms === "number") details.push(formatDuration(o.duration_ms));
   if (typeof o.total_cost_usd === "number") details.push(`$${o.total_cost_usd.toFixed(2)}`);
   const failed = o.is_error === true || (typeof o.subtype === "string" && o.subtype !== "success");
-  let line = failed ? `■ 失敗（${String(o.subtype ?? "error")}）` : "■ 完了";
+  let line = failed ? `■ 失敗（${typeof o.subtype === "string" ? o.subtype : "error"}）` : "■ 完了";
   if (details.length) line += `  ${details.join("、")}`;
   if (!failed) return line;
   // 成功したときの result は最後の発言と同じなので、失敗したときだけ出す
@@ -112,7 +112,13 @@ function result(o: Json): string {
  * 端末の表示を乗っ取られないよう、返す文字列の制御文字は見える形に置き換える (そのまま返す行も同じ)
  */
 export function formatStreamJsonLine(line: string): string | undefined {
-  const text = readable(line);
+  let text: string | undefined;
+  try {
+    text = readable(line);
+  } catch {
+    // 思っていない形で整形に失敗した。落とさずに、元の行を出す
+    text = line;
+  }
   // 文の中の CRLF は LF にする (整形しないログと同じ。CR だけ残すと、行ごとに \r が見えて読みにくい)
   return text === undefined ? undefined : sanitize(text.replaceAll("\r\n", "\n"));
 }
@@ -203,6 +209,8 @@ export function streamJsonSink(write: OutputWrite): LogSink {
   let heldChars = 0;
   /** いまの行は長すぎたので、改行までそのまま出している */
   let overflow = false;
+  /** そのまま出している行の、末尾に届いた CR。次に LF が続けば (CRLF) 出さないので、続きが届くまで持っておく */
+  let heldCr = false;
   const format = (line: string) => {
     const text = formatStreamJsonLine(line.endsWith("\r") ? line.slice(0, -1) : line);
     return text === undefined ? "" : `${text}\n`;
@@ -213,6 +221,20 @@ export function streamJsonSink(write: OutputWrite): LogSink {
     heldChars = 0;
     return line;
   };
+  /** 長すぎた行の一部を、そのまま出す形にする。末尾の CR は持っておく */
+  const passThrough = (piece: string) => {
+    let text = (heldCr ? "\r" : "") + piece;
+    heldCr = text.endsWith("\r");
+    if (heldCr) text = text.slice(0, -1);
+    return sanitize(text);
+  };
+  /** 長すぎた行が終わった。持っていた CR は、LF の直前 (CRLF) なら捨て、そうでなければ出す */
+  const endOverflow = (beforeNewline: boolean) => {
+    const out = heldCr && !beforeNewline ? sanitize("\r") : "";
+    heldCr = false;
+    overflow = false;
+    return `${out}\n`;
+  };
   return {
     async push(data) {
       const text = decode(data);
@@ -222,25 +244,23 @@ export function streamJsonSink(write: OutputWrite): LogSink {
         const end = text.indexOf("\n", from);
         const piece = text.slice(from, end < 0 ? undefined : end);
         if (overflow) {
-          out += sanitize(piece);
+          out += passThrough(piece);
         } else {
           held.push(piece);
           heldChars += piece.length;
           if (heldChars > MAX_LINE_CHARS) {
             overflow = true;
-            out += sanitize(take());
+            out += passThrough(take());
           }
         }
         if (end < 0) break;
-        out += overflow ? "\n" : format(take());
-        overflow = false;
+        out += overflow ? endOverflow(true) : format(take());
         from = end + 1;
       }
       if (out !== "") await write(out);
     },
     async flush() {
-      const out = overflow ? "\n" : heldChars > 0 ? format(take()) : "";
-      overflow = false;
+      const out = overflow ? endOverflow(false) : heldChars > 0 ? format(take()) : "";
       if (out !== "") await write(out);
     },
   };

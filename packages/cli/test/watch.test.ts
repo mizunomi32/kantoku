@@ -836,6 +836,11 @@ describe("status --watch: 第 3 回のレビューで直したこと", () => {
     ],
     ["diff の形が違う", () => ({ run: withTask({ diff: { files: "x" } }) })],
     ["branch がない", () => ({ run: withTask({ branch: undefined }) })],
+    ["commit が文字列でない", () => ({ run: withTask({ commit: 5 }) })],
+    [
+      "終わった実行の、合格したタスクの commit が文字列でない",
+      () => ({ run: { ...withTask({ status: "passed", commit: 5 }), status: "completed" } }),
+    ],
   ])(
     "daemon が返した実行の記録の形が正しくない（%s）ときは、描かずに接続の失敗として扱い、落ちない",
     {
@@ -881,4 +886,33 @@ describe("status --watch: 第 3 回のレビューで直したこと", () => {
       expect(errors).toEqual([]);
     },
   );
+});
+
+describe("status --watch: 第 4 回のレビューで直したこと", () => {
+  const EVENTS = `/api/events?runId=${RUN}`;
+
+  test("daemon がエラーの応答の本文を送りきらなくても、決めた時間で待つのをやめて記録を読み直す", {
+    timeout: 5000,
+  }, async () => {
+    const daemon = await fakeDaemon(repo, (req) =>
+      req.path === EVENTS
+        ? // ヘッダーだけ送って、本文を送らない
+          new Response(new ReadableStream({}), {
+            status: 409,
+            headers: { "Content-Type": "application/json" },
+          })
+        : undefined,
+    );
+    const res = await startCli(repo, ["status", "--watch"], {
+      fetch: daemon.fetch,
+      now: () => NOW,
+      timing: { pollMs: 5, requestTimeoutMs: 30 },
+      stderr: () => finishRun(),
+    }).done;
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe(
+      "daemon からイベントを受け取れないので（HTTP 409）、記録を読み直して表示します\n",
+    );
+    expect(res.stdout.endsWith(`\n${formatRun(record(), { now: NOW })}\n`)).toBe(true);
+  });
 });

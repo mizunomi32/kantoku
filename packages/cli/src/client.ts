@@ -225,18 +225,31 @@ export async function openStream(
   }
 }
 
-/** 失敗した応答から API のエラー ({ error: { code, message } }) を読む。読めなければ状態コードだけ */
+/**
+ * 失敗した応答から API のエラー ({ error: { code, message } }) を読む。読めなければ状態コードだけ。
+ * 本文が timeoutMs 以内に届ききらなければ (ヘッダーだけ送って止まる相手)、待つのをやめて、状態コードだけを返す
+ */
 export async function readApiError(
   res: Response,
+  timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
 ): Promise<{ status: number; code: string; message: string }> {
   let code = `http_${res.status}`;
   let message = `HTTP ${res.status}`;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), timeoutMs);
+  });
   try {
-    const body = (await res.json()) as { error?: { code?: unknown; message?: unknown } };
-    if (typeof body.error?.code === "string") code = body.error.code;
-    if (typeof body.error?.message === "string") message = body.error.message;
+    const reading = res.json() as Promise<{ error?: { code?: unknown; message?: unknown } } | null>;
+    // 待つのをやめたあとで失敗しても、拾う相手がいるようにする
+    reading.catch(() => {});
+    const body = await Promise.race([reading, timedOut]);
+    if (typeof body?.error?.code === "string") code = body.error.code;
+    if (typeof body?.error?.message === "string") message = body.error.message;
   } catch {
     // JSON でない応答。状態コードだけを返す
+  } finally {
+    clearTimeout(timer);
   }
   return { status: res.status, code, message };
 }

@@ -1,5 +1,6 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { closeSync, constants, openSync, readSync } from "node:fs";
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -7,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attemptLogPath } from "@kantoku/core";
 import { afterEach, describe, expect, test } from "vitest";
-import { FAKE_TOKEN, git, initRepo, openStore, seedRun } from "./helpers.ts";
+import { FAKE_TOKEN, git, initRepo, openStore, seedRun, tempDir } from "./helpers.ts";
 
 const MAIN = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 const RUN = "20261220-100000-abcd";
@@ -223,6 +224,71 @@ describe("main（本物のプロセス）", () => {
         expect(await exited).toEqual({ code: 130, signal: null, stderr: "" });
       } finally {
         clearTimeout(timer);
+      }
+    },
+  );
+
+  test.each<NodeJS.Signals>(["SIGINT", "SIGTERM"])(
+    "logs は、読み終えたあとで、残りの少しの出力を受け手が読まないときも、%s で終わる",
+    { timeout: 15_000 },
+    async (signal) => {
+      const repo = await initRepo();
+      const store = openStore(repo);
+      seedRun(store, repo, RUN, [{ id: "shell" }]);
+      store.startAttempt(RUN, "shell", 1, "2026-12-20T10:00:00.000Z");
+      store.updateAttempt(RUN, "shell", 1, { endedAt: "2026-12-20T10:00:01.000Z" });
+      const file = attemptLogPath(repo, RUN, "shell", 1, "agent");
+      await mkdir(path.dirname(file), { recursive: true });
+      // 1 回に読む量 (1 MiB) と、あと 10 KiB。最後の 10 KiB は、書き込みが「受け取った」と答える量に収まる
+      const total = 1024 * 1024 + 10 * 1024;
+      await writeFile(file, `${"x".repeat(1023)}\n`.repeat(total / 1024));
+
+      // 受け手は名前付きパイプ。読む量を 1 バイト単位で決められる
+      const fifo = path.join(await tempDir("fifo"), "out");
+      execFileSync("mkfifo", [fifo]);
+      const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+      const writer = openSync(fifo, "w");
+      const child = spawn(process.execPath, ["--conditions=source", MAIN, "logs", "shell"], {
+        cwd: repo,
+        stdio: ["ignore", writer, "pipe"],
+      });
+      children.push(child);
+      closeSync(writer);
+      let stderr = "";
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        child.on("close", (code, sig) => resolve({ code, signal: sig }));
+      });
+      try {
+        // 最初の 1 MiB がパイプに入りきるところまで読んで、止める (パイプにためておけるのは 64 KiB。4 KiB だけ空ける)
+        const want = 1024 * 1024 - 64 * 1024 + 4 * 1024;
+        const buf = Buffer.alloc(64 * 1024);
+        let got = 0;
+        const deadline = Date.now() + 8000;
+        while (got < want && Date.now() < deadline) {
+          try {
+            got += readSync(reader, buf, 0, Math.min(buf.length, want - got), null);
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== "EAGAIN") throw e;
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
+        }
+        expect(got).toBe(want);
+        // 読み終えて、残りを書こうとして止まるまで待つ
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(child.exitCode).toBeNull();
+        child.kill(signal);
+        const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+        try {
+          expect(await exited).toEqual({ code: 130, signal: null });
+          expect(stderr).toBe("");
+        } finally {
+          clearTimeout(timer);
+        }
+      } finally {
+        closeSync(reader);
       }
     },
   );

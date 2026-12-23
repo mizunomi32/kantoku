@@ -297,12 +297,12 @@ describe("第 3 回のレビューで直したこと", () => {
     pushed += chunk;
     const shown = pushed.replaceAll("\u001b", "\\x1b");
     expect(out.join("")).toBe(shown);
-    // 続きは、届くたびに出す
+    // 続きは、届くたびに出す。行末の CRLF の CR は出さない
     await sink.push('続き\u0007"}\r\n');
-    expect(out.join("")).toBe(`${shown}続き\\x07"}\\r\n`);
+    expect(out.join("")).toBe(`${shown}続き\\x07"}\n`);
     await sink.push(`${assistant({ type: "text", text: "次の文" })}\n`);
     await sink.flush();
-    expect(out.join("")).toBe(`${shown}続き\\x07"}\\r\n次の文\n`);
+    expect(out.join("")).toBe(`${shown}続き\\x07"}\n次の文\n`);
 
     // 上限を超えたまま終わったら、改行で閉じる
     const end = collect();
@@ -311,5 +311,56 @@ describe("第 3 回のレビューで直したこと", () => {
     await last.flush();
     await last.flush();
     expect(end.out.join("")).toBe(`${"a".repeat(1024 * 1024 + 1)}\n`);
+  });
+});
+
+describe("第 4 回のレビューで直したこと", () => {
+  const collect = () => {
+    const out: string[] = [];
+    return { out, write: async (s: string | Uint8Array) => void out.push(String(s)) };
+  };
+
+  test("文字列にできない subtype でも落ちない", () => {
+    // toString が関数でないオブジェクトは、文字列にしようとすると例外になる
+    const odd = '{"type":"result","is_error":true,"subtype":{"toString":1,"valueOf":2},"result":"だめ"}';
+    expect(formatStreamJsonLine(odd)).toBe("■ 失敗（error）\nだめ");
+    expect(formatStreamJsonLine('{"type":"result","subtype":{"toString":1}}')).toBe("■ 完了");
+    expect(formatStreamJsonLine('{"type":"result","subtype":["x"],"num_turns":1}')).toBe("■ 完了  1 ターン");
+  });
+
+  test("ツールの入力が CRLF で区切られていても、最初の行だけにして \\r を残さない", () => {
+    expect(
+      formatStreamJsonLine(
+        assistant({ type: "tool_use", name: "Bash", input: { command: "npm test\r\nnpm run lint" } }),
+      ),
+    ).toBe("▶ Bash: npm test …");
+    expect(
+      formatStreamJsonLine(assistant({ type: "tool_use", name: "Bash", input: { command: "npm test\r\n" } })),
+    ).toBe("▶ Bash: npm test");
+  });
+
+  const LONG = "a".repeat(1024 * 1024 + 1);
+  test.each<[string, string[], string]>([
+    ["続きと一緒に届いた CRLF", ["続き\r\n"], "続き\n"],
+    ["CR と LF が別々に届いた CRLF", ["続き\r", "\n"], "続き\n"],
+    ["上限を超えたところが CR で、次が LF", ["\r", "\n次\n"], "\n次\n"],
+    ["CR だけ（LF が続かない）", ["進み\r", "次\n"], "進み\\r次\n"],
+    ["CR のあと、改行のないまま終わる", ["終わり\r"], "終わり\\r\n"],
+  ])("上限を超えてそのまま出す行でも、LF の直前の CR は出さない（%s）", async (_name, rest, expected) => {
+    const { out, write } = collect();
+    const sink = streamJsonSink(write);
+    await sink.push(LONG);
+    for (const piece of rest) await sink.push(piece);
+    await sink.flush();
+    expect(out.join("")).toBe(LONG + expected);
+  });
+
+  test("上限を超える分が CR で終わっていても、LF が続けば出さない", async () => {
+    const { out, write } = collect();
+    const sink = streamJsonSink(write);
+    await sink.push(`${"a".repeat(1024 * 1024)}\r`);
+    await sink.push("\n");
+    await sink.flush();
+    expect(out.join("")).toBe(`${"a".repeat(1024 * 1024)}\n`);
   });
 });

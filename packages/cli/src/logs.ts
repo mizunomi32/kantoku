@@ -146,10 +146,13 @@ async function followFile(
   signal: AbortSignal,
 ): Promise<number | Stopped> {
   const pollMs = opts.io.timing?.logPollMs ?? api.DEFAULT_LOG_POLL_MS;
+  // 読み直しの最短の間隔。書き込みが多くても、読む回数がそれに比例して増えないようにする (API の追従と同じ)
+  const gapMs = Math.min(api.MIN_LOG_READ_GAP_MS, pollMs);
   let position = offset;
   let found = offset > 0;
   for (;;) {
     if (signal.aborted) return STOPPED;
+    const started = Date.now();
     // 終わったかどうかは読む前に確かめる。終わっていれば、この読み出しで最後まで出せる
     let run = opts.store.getRun(t.runId);
     // 試行が終わっていれば、実行を動かしていたプロセスがいなくても、ログは最後まである (失敗にしない)
@@ -178,6 +181,8 @@ async function followFile(
       return abandoned ? 1 : 0;
     }
     await api.waitForChange(t.file, pollMs, signal);
+    const rest = gapMs - (Date.now() - started);
+    if (rest > 0) await sleep(rest, signal);
   }
 }
 
@@ -249,7 +254,7 @@ async function followDaemon(
           timeoutMs: io.timing?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
         });
         if (!res.ok) {
-          const error = await readApiError(res);
+          const error = await readApiError(res, io.timing?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
           io.stderr(
             `daemon からログを受け取れないので（${sanitizeLine(error.message)}）、ファイルを直接読みます\n`,
           );
@@ -355,6 +360,8 @@ export async function showLogs(opts: LogsOptions): Promise<number> {
 
 async function runLogs(opts: LogsOptions): Promise<number> {
   const { io } = opts;
+  // 見るだけのコマンド。やめるときは、書き終わっていない出力を待たなくてよい
+  io.viewOnly?.();
   // api のパッケージは API のサーバーも含むので、必要になったときだけ読み込む
   const api = await import("@kantoku/api");
   const resolved = resolveTarget(api, opts);
@@ -371,11 +378,8 @@ async function runLogs(opts: LogsOptions): Promise<number> {
   const sink = opts.raw ? rawSink(write) : formatted ? streamJsonSink(write) : sanitizedSink(write);
   const read = logReader(api, target, opts.raw);
   const signal = stopSignal(io);
-  const stopped = async () => {
-    await sink.flush();
-    io.abandonOutput?.();
-    return stoppedCode(io);
-  };
+  // 途中でやめたときは、行の途中まで届いていた分は出さない (整形するログでは、最大 1 MiB の生の JSON になる)
+  const stopped = () => stoppedCode(io);
 
   if (!opts.follow) {
     const final = api.attemptFinished(run, target.taskId, target.attempt);
@@ -384,7 +388,7 @@ async function runLogs(opts: LogsOptions): Promise<number> {
       io.stderr(missing(target));
       return 1;
     }
-    if (signal.aborted) return await stopped();
+    if (signal.aborted) return stopped();
     await sink.flush();
     return 0;
   }
@@ -395,7 +399,7 @@ async function runLogs(opts: LogsOptions): Promise<number> {
   if (lookup.client) {
     const result = await followDaemon(api, lookup.client, opts, target, sink, signal);
     if ("code" in result) {
-      if (result.code === STOPPED) return await stopped();
+      if (result.code === STOPPED) return stopped();
       await sink.flush();
       // end はファイルがなくても届くので、ファイルの有無を確かめる
       if (result.code === 0 && !(await logExists(target))) {
@@ -407,5 +411,5 @@ async function runLogs(opts: LogsOptions): Promise<number> {
     offset = result.fallbackFrom;
   }
   const code = await followFile(api, opts, target, read, sink, offset, signal);
-  return code === STOPPED ? await stopped() : code;
+  return code === STOPPED ? stopped() : code;
 }

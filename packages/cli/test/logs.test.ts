@@ -993,3 +993,70 @@ describe("logs -f: 動かしていたプロセスがいないと決める前に�
     expect(reads).toBeGreaterThanOrEqual(3);
   });
 });
+
+describe("logs: 第 4 回のレビューで直したこと", () => {
+  test("途中でやめたときは、行の途中まで届いていた分（整形前の JSON）を出さない", async () => {
+    const partial = SAY("まだ途中の行").slice(0, 40);
+    await attempt("claude", 1, SAY("1 行目") + partial);
+    const controller = new AbortController();
+    const proc = startCli(repo, ["logs", "claude", "-f"], {
+      signal: controller.signal,
+      timing: { logPollMs: 5 },
+    });
+    await vi.waitFor(() => expect(proc.stdout).toBe("1 行目\n"), { interval: 5 });
+    await new Promise((r) => setTimeout(r, 30));
+    controller.abort("SIGINT");
+    expect(await proc.done).toEqual({ code: 130, stdout: "1 行目\n", stderr: "" });
+  });
+
+  test("daemon がエラーの応答の本文を送りきらなくても、決めた時間で待つのをやめてファイルを追いかける", {
+    timeout: 5000,
+  }, async () => {
+    await attempt("claude", 1, SAY("1 行目"));
+    finish("claude", 1);
+    const daemon = await fakeDaemon(repo, (req) =>
+      req.path.includes("/log?")
+        ? // ヘッダーだけ送って、本文を送らない
+          new Response(new ReadableStream({}), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          })
+        : undefined,
+    );
+    const res = await startCli(repo, ["logs", "claude", "-f"], {
+      fetch: daemon.fetch,
+      timing: { logPollMs: 5, requestTimeoutMs: 30 },
+    }).done;
+    expect(res).toEqual({
+      code: 0,
+      stdout: "1 行目\n",
+      stderr: "daemon からログを受け取れないので（HTTP 500）、ファイルを直接読みます\n",
+    });
+  });
+
+  test("ファイルを追うとき、書き込みが続いても、読み直しは決めた間隔より詰めない", {
+    timeout: 5000,
+  }, async () => {
+    const file = await attempt("shell", 1, "0\n");
+    const writes: number[] = [];
+    const started = Date.now();
+    const proc = startCli(repo, ["logs", "shell", "-f"], {
+      // 読み直しの間隔は 100 ミリ秒 (既定の待ち時間 500 ミリ秒より短い、読み直しの最短の間隔)
+      stdout: () => writes.push(Date.now() - started),
+    });
+    await vi.waitFor(() => expect(proc.stdout).toBe("0\n"), { interval: 5 });
+    // 350 ミリ秒のあいだ、5 ミリ秒ごとに書き足す
+    let n = 0;
+    while (Date.now() - started < 350) {
+      await appendFile(file, `${++n}\n`);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    finish("shell", 1);
+    const res = await proc.done;
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe(`0\n${Array.from({ length: n }, (_, i) => `${i + 1}\n`).join("")}`);
+    // 書き足した回数 (数十回) ではなく、間隔で決まる回数だけ読む
+    expect(n).toBeGreaterThan(20);
+    expect(writes.length).toBeLessThanOrEqual(8);
+  });
+});

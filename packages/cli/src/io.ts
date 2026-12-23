@@ -42,10 +42,10 @@ export interface Io {
    */
   foreground?: () => boolean | undefined;
   /**
-   * 見るだけのコマンドが、中断されるなどして途中でやめたときに呼ぶ。まだ書き終わっていない出力
+   * 見るだけのコマンド (status --watch、logs) が、始めに呼ぶ。中断されたら、まだ書き終わっていない出力
    * (受け手が読まずに詰まっている分) を待たずに、プロセスを終えてよいことを伝える
    */
-  abandonOutput?: () => void;
+  viewOnly?: () => void;
   /**
    * ディレクトリごとの、それを使っているプロセスの pid。確かめられない環境では undefined。
    * 省略すると core の processesUsingDirs (テストで差し替える)

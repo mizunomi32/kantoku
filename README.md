@@ -141,7 +141,11 @@ Claude Code のログ（`stream-json`）は、アシスタントの文とツー�
 ログイン画面を追加します。
 ▶ Read: src/routes/index.tsx
   ← import { createFileRoute } from "@tanstack/react-router";
-     …（ほか 41 行）
+     import { useState } from "react";
+     import { Header } from "../components/Header";
+     import { LoginForm } from "../components/LoginForm";
+     export const Route = createFileRoute("/")({
+     …（ほか 37 行）
 ▶ Bash: npm test
   ← エラー: 1 failed
 ■ 完了  12 ターン、3分05秒、$0.42
