@@ -37,6 +37,8 @@ export interface DaemonIo {
   signal?: AbortSignal;
   /** 呼び出し側が掛けている SIGINT / SIGTERM の処理を外す。フォアグラウンドの daemon が自分で受けるため */
   releaseSignals?: () => void;
+  /** 後始末を待たない強制終了の直前に、すぐにすることを登録する。返り値で登録を外す */
+  onForceExit?: (fn: () => void) => () => void;
   /** 待ち時間などの調整。テストや組み込みのためのもの */
   daemon?: DaemonHooks;
 }
@@ -1022,11 +1024,21 @@ async function startForeground(repo: string, opts: DaemonStartOptions, io: Daemo
   });
   // 止める合図は、起動の途中から daemon が自分で受ける (1 度目で実行を止めて終わり、2 度目でエージェントを強制終了する)。
   // 呼び出し側の処理を外すのは、付け終えてから。処理のない間があると、PID 1 ではシグナルが失われ、それ以外では既定の動作で落ちる
-  const release = stopOnSignals(starting, (signal, result) => {
-    if (result.forced) finish(1, `${signal} をもう一度受けたので、エージェントを強制終了して終わります`);
-    else if (result.error) failed(result.error);
-    else finish(0, `${signal} を受けて daemon を止めました`);
-  });
+  const release = stopOnSignals(
+    starting,
+    (signal, result) => {
+      if (result.forced) finish(1, `${signal} をもう一度受けたので、エージェントを強制終了して終わります`);
+      else if (result.error) failed(result.error);
+      else finish(0, `${signal} を受けて daemon を止めました`);
+    },
+    // エージェントが終わるまで 10 秒ほどかかることがある
+    (signal) =>
+      io.stdout(
+        logLine(
+          `${signal} を受けたので、daemon を止めています。動いている実行は中断します（もう一度 Ctrl-C か SIGTERM で強制終了）`,
+        ),
+      ),
+  );
   io.releaseSignals?.();
   let onAbort = () => {};
   try {
@@ -1087,10 +1099,11 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   await mkdir(kantokuDir(repo), { recursive: true });
   await ensureExcluded(repo, ".kantoku/");
   const logFile = daemonLogPath(repo);
-  const rel = path.join(".kantoku", DAEMON_LOG);
+  // --repo を使ったときやサブディレクトリからでも見つかるよう、絶対パスで見せる
+  const shownLog = visible(logFile);
   const opened = await openLog(logFile);
   if ("error" in opened) {
-    io.stderr(`エラー: ログ (${rel}) を開けません: ${opened.error}\n`);
+    io.stderr(`エラー: ログ (${shownLog}) を開けません: ${opened.error}\n`);
     return 1;
   }
   const log = opened.handle;
@@ -1099,6 +1112,8 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   let spawnError: Error | undefined;
   let child: ReturnType<typeof spawn>;
   let exited: Promise<void>;
+  let settled = false;
+  let unregister: (() => void) | undefined;
   try {
     // 端末を閉じても動き続けるよう、別のセッションで動かす。出力はログのファイルに足していく
     child = spawn(file, args, { cwd: repo, detached: true, stdio: ["ignore", log.fd, log.fd] });
@@ -1114,6 +1129,10 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
         spawnError = e;
         resolve();
       });
+    });
+    // 2 度目の Ctrl-C では、下の killChild が終わるのを待たない。別のセッションなので、止めなければ残る
+    unregister = io.onForceExit?.(() => {
+      if (!settled && !exit && !spawnError) spawned.kill("SIGKILL");
     });
   } finally {
     await log.close();
@@ -1133,12 +1152,11 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   const fail = async (message: string) => {
     // 同時に起動したほかの daemon の行は見せない
     const tail = (await logLinesOf(logFile, logStart, pid, "loose")).slice(-10).join("\n");
-    io.stderr(`エラー: ${message}\n${tail ? `${rel} の最後:\n${tail.replace(/^/gm, "  ")}\n` : ""}`);
+    io.stderr(`エラー: ${message}\n${tail ? `${shownLog} の最後:\n${tail.replace(/^/gm, "  ")}\n` : ""}`);
     return 1;
   };
 
   const deadline = Date.now() + timeoutMs;
-  let settled = false;
   try {
     for (;;) {
       if (spawnError) {
@@ -1184,7 +1202,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
         // ログにはほかのプロセスの行も入るので、起動した daemon の pid が付いた行だけを選ぶ
         const notes = (await logLinesOf(logFile, logStart, pid, "only")).filter((l) => !l.includes(STARTED));
         if (notes.length) io.stderr(`${notes.join("\n")}\n`);
-        io.stdout(`${STARTED}: ${url}（pid ${info.pid}）\nログ: ${rel}\n`);
+        io.stdout(`${STARTED}: ${url}（pid ${info.pid}）\nログ: ${shownLog}\n`);
         return 0;
       }
       if (Date.now() >= deadline) {
@@ -1200,6 +1218,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
     // 待っている途中で失敗したとき (daemon.json を読めない、など) も、起動したプロセスを残さない。
     // 止めるのは、この CLI が起動して、まだ終わっていない子プロセスだけ (killChild は終わったものには何もしない)
     if (!settled) await killChild();
+    unregister?.();
   }
 }
 
@@ -1344,6 +1363,13 @@ interface Inspected {
   aborted?: boolean;
 }
 
+/** ログの場所の案内。--foreground の daemon は書かないので、ファイルがあるときだけ */
+async function logHint(repo: string): Promise<string> {
+  const file = daemonLogPath(repo);
+  const found = await lstat(file).catch(() => undefined);
+  return found?.isFile() ? `  バックグラウンドで起動した daemon のログ: ${visible(file)}\n` : "";
+}
+
 async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
   const found = await locate(repo, io);
   if (found.kind === "aborted") return { status: { running: false }, aborted: true };
@@ -1398,9 +1424,7 @@ async function inspect(repo: string, io: DaemonIo): Promise<Inspected> {
   if (!url) {
     return {
       status: { ...base, responding: false, activeRuns: [] },
-      text:
-        (found.kind === "alive" ? silentNote(info, target, found.confirmed) : "") +
-        `  ログ: ${path.join(".kantoku", DAEMON_LOG)}\n`,
+      text: (found.kind === "alive" ? silentNote(info, target, found.confirmed) : "") + (await logHint(repo)),
     };
   }
   const verified = {

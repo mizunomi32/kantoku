@@ -65,7 +65,7 @@ export const HELP = `kantoku ${VERSION} — コーディングエージェント
   0  成功（run はすべてのタスクが成功）
   1  エラー（設定の誤り、git の失敗など）。daemon status は daemon が動いていないとき
   2  run で成功しなかったタスクがある
-  130  Ctrl-C で中断した。daemon に任せた run では、表示をやめただけで、実行の結果は表さない
+  130  Ctrl-C や SIGTERM、端末を閉じたこと（SIGHUP）で中断した。daemon に任せた run では、表示をやめただけで、実行の結果は表さない
 `;
 
 export const TEMPLATE = `# kantoku のタスクファイル

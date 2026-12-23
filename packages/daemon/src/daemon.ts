@@ -241,8 +241,10 @@ async function startOwned(
 }
 
 /**
- * SIGTERM / SIGINT で daemon を止める。止め終わったら onStopped を呼ぶ (停止に失敗したときは error 付き)。
- * 止めている間にもう一度シグナルが来たら、エージェントのプロセスを SIGKILL で止め、forced: true で呼ぶ。
+ * SIGTERM / SIGINT / SIGHUP で daemon を止める。止め始めるときに onStopping を、止め終わったら onStopped を呼ぶ
+ * (停止に失敗したときは error 付き)。
+ * 止めている間にもう一度 SIGTERM か SIGINT が来たら、エージェントのプロセスを SIGKILL で止め、forced: true で呼ぶ。
+ * SIGHUP では強制終了しない。端末を閉じると、シェルとカーネルの両方から続けて届くことがあり、急いで止めたいという意味ではないため。
  * シグナルはプロセス全体に届くので、これはプロセスを終えるためのもの。SIGKILL は、この daemon の実行に限らず、
  * このプロセスの中で core が動かしているエージェントと検証のすべてに送る (1 プロセスに 1 つの daemon を前提とする)。
  *
@@ -253,8 +255,9 @@ async function startOwned(
 export function stopOnSignals(
   daemon: Daemon | Promise<Daemon>,
   onStopped: (signal: NodeJS.Signals, result: { forced: boolean; error?: unknown }) => void,
-  signals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"],
+  onStopping: (signal: NodeJS.Signals) => void = () => {},
 ): () => void {
+  const signals: NodeJS.Signals[] = ["SIGTERM", "SIGINT", "SIGHUP"];
   let stopping = false;
   const stop = (signal: NodeJS.Signals, started: Daemon) =>
     started.stop().then(
@@ -263,11 +266,13 @@ export function stopOnSignals(
     );
   const handler = (signal: NodeJS.Signals) => {
     if (stopping) {
+      if (signal === "SIGHUP") return;
       killAllProcesses("SIGKILL");
       onStopped(signal, { forced: true });
       return;
     }
     stopping = true;
+    onStopping(signal);
     if (daemon instanceof Promise) {
       daemon.then(
         (started) => stop(signal, started),

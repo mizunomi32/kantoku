@@ -64,6 +64,11 @@ export interface Io {
   timing?: Timing;
   /** 呼び出し側が掛けている SIGINT / SIGTERM の処理を外す。フォアグラウンドの daemon が自分で受けるため */
   releaseSignals?: () => void;
+  /**
+   * 後始末を待たない強制終了 (2 度目の Ctrl-C) の直前に、すぐに (同期で) することを登録する。返り値で登録を外す。
+   * runProcess の外で起動した子プロセスを残さないためのもの
+   */
+  onForceExit?: (fn: () => void) => () => void;
   /** daemon のコマンドの待ち時間などの調整。テストや組み込みのためのもの */
   daemon?: DaemonHooks;
 }

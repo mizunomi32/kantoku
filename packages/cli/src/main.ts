@@ -25,6 +25,8 @@ process.on("unhandledRejection", fatal);
 
 const controller = new AbortController();
 let interrupts = 0;
+/** 強制終了の直前にすること (Io.onForceExit) */
+const forceExit = new Set<() => void>();
 // 見るだけのコマンド (status --watch、logs) か。中断されたら、書き終わっていない出力を待たずに終わってよい
 let viewOnly = false;
 // コマンドの処理が終わった (残っているのは、書きかけの出力だけ)
@@ -42,6 +44,7 @@ const onSigint = () => {
   } else {
     // 猶予を待たずに終了する。子プロセスは detached なので、残さないよう先に SIGKILL を送る
     killAllProcesses("SIGKILL");
+    for (const fn of forceExit) fn();
     restoreTerminal();
     process.exit(130);
   }
@@ -50,8 +53,26 @@ const onSigterm = () => {
   exitIfOnlyOutputRemains();
   controller.abort("SIGTERM");
 };
+/**
+ * 端末が閉じた。エージェントは別のプロセスグループなので、何もせずに終わると残る。SIGTERM と同じに、止めてから終わる。
+ * 見るだけのコマンドは、止めるものがないので、端末を元に戻してから、そのままこのシグナルで終わる
+ */
+const onSighup = () => {
+  if (!viewOnly) {
+    exitIfOnlyOutputRemains();
+    controller.abort("SIGHUP");
+    return;
+  }
+  try {
+    restoreTerminal();
+  } finally {
+    process.off("SIGHUP", onSighup);
+    process.kill(process.pid, "SIGHUP");
+  }
+};
 process.on("SIGINT", onSigint);
 process.on("SIGTERM", onSigterm);
+process.on("SIGHUP", onSighup);
 // フォアグラウンドの daemon が、シグナルを自分で受けている
 let released = false;
 
@@ -59,8 +80,8 @@ let released = false;
 // シグナルを受けるのは、別画面に切り替えている間だけ (run などは、既定の動作のまま)
 suspendOnSignal(process);
 
-// Ctrl-\ (SIGQUIT) と、端末が閉じたとき (SIGHUP)。別画面のまま終わらないよう、端末を元に戻してから、同じシグナルで終わる
-restoreOnSignal(process);
+// Ctrl-\ (SIGQUIT)。別画面のまま終わらないよう、端末を元に戻してから、同じシグナルで終わる
+restoreOnSignal(process, ["SIGQUIT"]);
 
 /** 端末の前面で動いているか。Linux では /proc から読める。ほかでは分からない (undefined) */
 const foreground = (): boolean | undefined => {
@@ -78,7 +99,8 @@ const outputClosed = new AbortController();
 const closed = new Set<NodeJS.WriteStream>();
 for (const stream of [process.stdout, process.stderr]) {
   stream.on("error", (e: NodeJS.ErrnoException) => {
-    if (e.code !== "EPIPE") throw e;
+    // EIO は、閉じた端末に書いたとき。ここで落ちると、止めている途中のエージェントが残る
+    if (e.code !== "EPIPE" && e.code !== "EIO") throw e;
     closed.add(stream);
     if (stream === process.stdout) outputClosed.abort("EPIPE");
   });
@@ -121,6 +143,11 @@ function run(): Promise<number> {
       released = true;
       process.off("SIGINT", onSigint);
       process.off("SIGTERM", onSigterm);
+      process.off("SIGHUP", onSighup);
+    },
+    onForceExit: (fn) => {
+      forceExit.add(fn);
+      return () => forceExit.delete(fn);
     },
     outputClosed: outputClosed.signal,
     // TERM=dumb の端末は ANSI のエスケープを解釈しないので、パイプと同じ追記にする

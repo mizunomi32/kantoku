@@ -354,10 +354,20 @@ describe("startDaemon", () => {
     let release = () => {};
     d.manager.shutdown = () => new Promise<void>((r) => (release = r));
     const results: { forced: boolean }[] = [];
-    const off = stopOnSignals(d, (_s, result) => results.push(result));
+    const began: string[] = [];
+    const off = stopOnSignals(
+      d,
+      (_s, result) => results.push(result),
+      (signal) => began.push(signal),
+    );
     try {
       process.emit("SIGINT", "SIGINT");
+      expect(began).toEqual(["SIGINT"]);
+      // 端末を閉じたときの SIGHUP は、急いで止めたいという意味ではない
+      process.emit("SIGHUP", "SIGHUP");
+      expect(results).toEqual([]);
       process.emit("SIGINT", "SIGINT");
+      expect(began).toEqual(["SIGINT"]);
       expect(results).toEqual([{ forced: true }]);
     } finally {
       off();

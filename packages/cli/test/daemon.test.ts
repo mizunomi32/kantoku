@@ -297,7 +297,8 @@ describe("daemon start / status / stop", () => {
     expect(started.stdout).toContain(
       `daemon を起動しました: http://127.0.0.1:${info.port}（pid ${info.pid}）`,
     );
-    expect(started.stdout).toContain(path.join(".kantoku", "daemon.log"));
+    // どこから見ても見つかるよう、絶対パスで見せる
+    expect(started.stdout).toContain(`ログ: ${daemonLogPath(repo)}\n`);
     expect((await stat(daemonLogPath(repo))).mode & 0o777).toBe(0o600);
 
     const shown = await daemonCli(["status"]);
@@ -493,7 +494,14 @@ describe("--foreground", () => {
     child.kill("SIGTERM");
     const [code, signal] = await exited;
     expect({ code, signal, out }).toMatchObject({ code: 0, signal: null });
-    expect(out).toContain("SIGTERM を受けて daemon を止めました");
+    // 止まりきるまでに時間がかかることがあるので、始めたときにも伝える
+    const [began, ended] = [
+      "SIGTERM を受けたので、daemon を止めています",
+      "SIGTERM を受けて daemon を止めました",
+    ];
+    expect(out).toContain("もう一度 Ctrl-C か SIGTERM で強制終了");
+    expect(out.indexOf(began)).toBeGreaterThan(-1);
+    expect(out.indexOf(ended)).toBeGreaterThan(out.indexOf(began));
     expect(await exists(daemonFilePath(repo))).toBe(false);
   });
 
@@ -569,6 +577,171 @@ describe("--foreground", () => {
     expect(released).toBe(true);
     expect(err).toContain("起動せずに終わります");
     expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+});
+
+describe("本物のプロセスとシグナル", () => {
+  const MAIN = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+
+  /** 本物の CLI を起動する。出力は out() で読める */
+  function spawnCli(...args: string[]) {
+    const child = spawn(process.execPath, ["--conditions=source", MAIN, ...args], {
+      cwd: repo,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (child.pid === undefined) throw new Error("起動できませんでした");
+    pids.add(child.pid);
+    let text = "";
+    child.stdout.on("data", (d: Buffer) => (text += d.toString()));
+    child.stderr.on("data", (d: Buffer) => (text += d.toString()));
+    const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>;
+    return { child, pid: child.pid, out: () => text, closed };
+  }
+
+  async function taskFile(run: string, ids: string[]): Promise<void> {
+    const tasks = ids.map((id) => ({ id, agent: "command", prompt: "x", retries: 0 }));
+    // JSON は YAML としても読める
+    await writeFile(
+      path.join(repo, "kantoku.yaml"),
+      JSON.stringify({ agents: { command: { run } }, concurrency: ids.length, tasks }),
+    );
+  }
+
+  /** エージェントが自分の pid を書くのを待つ。止め損ねても afterEach で止める */
+  async function agentPid(): Promise<number> {
+    const file = path.join(repo, "agent.pid");
+    const read = async () => Number(await readFile(file, "utf8").catch(() => ""));
+    await until(async () => (await read()) > 1);
+    const pid = await read();
+    pids.add(pid);
+    return pid;
+  }
+  const agent = (rest: string) => `echo $$ > "${path.join(repo, "agent.pid")}"; ${rest}`;
+
+  /** フォアグラウンドの daemon を起動して、エージェントを動かす */
+  async function foregroundWithAgent(run: string) {
+    await taskFile(run, ["a"]);
+    const daemon = spawnCli("daemon", "start", "--foreground");
+    await until(() => daemon.out().includes("daemon を起動しました") || daemon.child.exitCode !== null);
+    const submitted = await cli(repo, "run", "kantoku.yaml", "--detach");
+    expect(submitted.code).toBe(0);
+    return { daemon, agent: await agentPid(), runId: submitted.stdout.trim() };
+  }
+
+  const runStatus = (runId?: string) => {
+    const store = Store.forRepo(repo);
+    try {
+      return store.getRun(runId ?? store.latestRunId() ?? "")?.status;
+    } finally {
+      store.close();
+    }
+  };
+
+  test("start の途中で Ctrl-C を 2 回押したら、起動しかけの daemon を残さない", async () => {
+    // DB をロックしておき、起動を途中で止める (daemon は DB が開けるまで待ち、その間はシグナルに応じない)
+    await mkdir(path.join(repo, ".kantoku"), { recursive: true });
+    const db = new DatabaseSync(path.join(repo, ".kantoku", "kantoku.db"));
+    db.exec("BEGIN EXCLUSIVE");
+    const log = () => readFile(daemonLogPath(repo), "utf8").catch(() => "");
+    let spawned = 0;
+    try {
+      const starting = spawnCli("daemon", "start", "--host", "0.0.0.0");
+      // 待ち受けの警告は、DB を開く直前に出る
+      await until(async () => (await log()).includes("0.0.0.0 で待ち受けます"));
+      spawned = Number(/ \[(\d+)\] /.exec(await log())?.[1]);
+      pids.add(spawned);
+      starting.child.kill("SIGINT");
+      await until(() => starting.out().includes("中断します"));
+      starting.child.kill("SIGINT");
+      expect(await starting.closed).toEqual([130, null]);
+    } finally {
+      db.close();
+    }
+    // 残っていれば、ロックが外れたので起動し終える
+    await ended(spawned);
+    expect(await log()).not.toContain("daemon を起動しました");
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+
+  test("daemon が止まるのを待つ間にもう一度シグナルが来たら、後始末を待たずに、終了コード 1 で終わる", async () => {
+    const { daemon, agent: stubborn } = await foregroundWithAgent(
+      agent("trap '' TERM; while :; do sleep 0.1; done"),
+    );
+    daemon.child.kill("SIGTERM");
+    await until(() => daemon.out().includes("daemon を止めています"));
+    daemon.child.kill("SIGTERM");
+    expect(await daemon.closed).toEqual([1, null]);
+    expect(daemon.out()).toContain("SIGTERM をもう一度受けたので、エージェントを強制終了して終わります");
+    await ended(stubborn);
+    // 後始末の最後に消すファイルが残っている
+    expect(await exists(daemonFilePath(repo))).toBe(true);
+  });
+
+  test("端末が閉じたら (SIGHUP)、フォアグラウンドの daemon はエージェントを止めてから、終了コード 0 で終わる。続けて届いても強制終了しない", async () => {
+    const { daemon, agent: pid, runId } = await foregroundWithAgent(agent("exec sleep 60"));
+    daemon.child.kill("SIGHUP");
+    daemon.child.kill("SIGHUP");
+    expect(await daemon.closed).toEqual([0, null]);
+    expect(isEnded(pid)).toBe(true);
+    expect(daemon.out()).toContain("SIGHUP を受けて daemon を止めました");
+    expect(runStatus(runId)).toBe("interrupted");
+    expect(await exists(daemonFilePath(repo))).toBe(false);
+  });
+
+  test("端末が閉じたら (SIGHUP)、CLI の中で実行している run もエージェントを止めてから、終了コード 130 で終わる", async () => {
+    await taskFile(agent("exec sleep 60"), ["a"]);
+    const run = spawnCli("run", "kantoku.yaml", "--local");
+    const pid = await agentPid();
+    run.child.kill("SIGHUP");
+    expect(await run.closed).toEqual([130, null]);
+    expect(isEnded(pid)).toBe(true);
+    expect(runStatus()).toBe("interrupted");
+  });
+
+  test("daemon に任せた run は、端末が閉じても実行を止めない", async () => {
+    const { daemon, agent: pid, runId } = await foregroundWithAgent(agent("exec sleep 60"));
+    await rm(path.join(repo, "agent.pid"));
+    const run = spawnCli("run", "kantoku.yaml");
+    const second = await agentPid();
+    await until(() => run.out().includes("を開始"));
+    run.child.kill("SIGHUP");
+    expect(await run.closed).toEqual([130, null]);
+    expect(run.out()).toContain("この操作では止めていません");
+    expect([isEnded(pid), isEnded(second), runStatus(runId)]).toEqual([false, false, "running"]);
+    daemon.child.kill("SIGTERM");
+    await daemon.closed;
+  });
+
+  test.skipIf(process.platform !== "linux")(
+    "バックグラウンドの daemon は、端末から切り離した自分のセッションで動く",
+    async () => {
+      expect((await daemonCli(["start"])).code).toBe(0);
+      const pid = (await readDaemonFile(repo))?.pid ?? 0;
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // 順に: 状態、親の pid、プロセスグループ、セッション
+      const [, , pgrp, session] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      expect([Number(pgrp), Number(session)]).toEqual([pid, pid]);
+    },
+  );
+
+  test("--max-agents は daemon まで届き、その数より多くは同時に動かさない", async () => {
+    // 前のタスクが終わる前に始まれば、mkdir が失敗して、エージェントの失敗になる
+    const dir = path.join(repo, "busy");
+    await taskFile(`mkdir "${dir}" && sleep 0.5 && rmdir "${dir}" && echo x > made.txt`, ["a", "b", "c"]);
+    expect((await daemonCli(["start", "--max-agents", "1"])).code).toBe(0);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    expect(res.stderr).toContain("daemon に実行");
+    expect(res.code).toBe(0);
+  });
+});
+
+describe("応答しない daemon のログの案内", () => {
+  test("ログのファイルがあるときだけ、絶対パスで案内する", async () => {
+    await writeDaemonFile(repo, fakeInfo(process.pid, await closedPort()));
+    // --foreground の daemon は、ログのファイルを書かない
+    expect((await daemonCli(["status"])).stdout).not.toContain("ログ");
+    await writeFile(daemonLogPath(repo), "");
+    expect((await daemonCli(["status"])).stdout).toContain(`ログ: ${daemonLogPath(repo)}\n`);
   });
 });
 
@@ -885,7 +1058,7 @@ describe("daemon.log", () => {
       },
     });
     expect(res.code).toBe(1);
-    expect(res.stderr).toBe("エラー: ログ (.kantoku/daemon.log) を開けません: シンボリックリンクです\n");
+    expect(res.stderr).toBe(`エラー: ログ (${daemonLogPath(repo)}) を開けません: シンボリックリンクです\n`);
     expect(spawned).toBe(false);
     expect(await readFile(target, "utf8")).toBe("触ってはいけない\n");
     expect((await stat(target)).mode & 0o777).toBe(0o644);
@@ -903,7 +1076,7 @@ describe("daemon.log", () => {
     });
     expect(res.code).toBe(1);
     expect(res.stdout).toBe("");
-    expect(res.stderr).toBe("エラー: ログ (.kantoku/daemon.log) を開けません: ディレクトリです\n");
+    expect(res.stderr).toBe(`エラー: ログ (${daemonLogPath(repo)}) を開けません: ディレクトリです\n`);
     expect(spawned).toBe(false);
     expect(await exists(daemonFilePath(repo))).toBe(false);
   });
@@ -924,7 +1097,7 @@ describe("daemon.log", () => {
       });
       expect(res.code).toBe(1);
       expect(res.stderr).toBe(
-        "エラー: ログ (.kantoku/daemon.log) を開けません: 通常のファイルではありません\n",
+        `エラー: ログ (${daemonLogPath(repo)}) を開けません: 通常のファイルではありません\n`,
       );
       expect(spawned).toBe(false);
       expect(await exists(daemonFilePath(repo))).toBe(false);
@@ -940,7 +1113,7 @@ describe("daemon.log", () => {
         });
         expect(again.code).toBe(1);
         expect(again.stderr).toBe(
-          "エラー: ログ (.kantoku/daemon.log) を開けません: 通常のファイルではありません\n",
+          `エラー: ログ (${daemonLogPath(repo)}) を開けません: 通常のファイルではありません\n`,
         );
         expect(spawned).toBe(false);
       } finally {
