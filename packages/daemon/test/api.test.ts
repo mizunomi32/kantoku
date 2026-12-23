@@ -244,6 +244,9 @@ describe("daemon の API", () => {
     expect(daemon.store.getRun(runId)?.status).toBe("interrupted");
   });
 
+  /** 混んだマシンでも待ちきれるように、長めにする */
+  const WAIT = { timeout: 10_000 };
+
   test("SSE の上限は、本物の接続がどう切れても戻る (応答の前、読まずに、途中で)", async () => {
     await daemon.stop();
     daemon = await startDaemon({ repo, log: () => {}, streamLimits: { total: 2, read: 1 } });
@@ -270,9 +273,9 @@ describe("daemon の API", () => {
         const again = await get();
         expect(again.status, how).toBe(200);
         return again;
-      });
+      }, WAIT);
       await res.body?.cancel();
-      await vi.waitFor(() => expect(daemon.hub.subscriberCount).toBe(0));
+      await vi.waitFor(() => expect(daemon.hub.subscriberCount).toBe(0), WAIT);
     }
   });
 

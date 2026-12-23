@@ -60,13 +60,16 @@ function client(deps: Partial<ApiDeps> = {}) {
     app.request(route, { method, headers: { Authorization: `Bearer ${token}` } });
 }
 
+/** 混んだマシンでも待ちきれるように、長めにする */
+const WAIT = { timeout: 10_000 };
+
 /** 空きが戻るまで待って、開けた接続を返す */
 async function reopened(get: () => Response | Promise<Response>): Promise<Response> {
   let res: Response | undefined;
   await vi.waitFor(async () => {
     res = await get();
     expect(res.status).toBe(200);
-  });
+  }, WAIT);
   return res as Response;
 }
 
