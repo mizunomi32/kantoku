@@ -242,9 +242,10 @@ describe("runProcess", () => {
     test("/proc がほかの利用者のプロセスを隠す設定なら、見えるのがゾンビだけでも、ほかにいないとは言わない", () => {
       const mounted = (options: string) => {
         mkdirSync(path.join(root, "self"), { recursive: true });
+        // 0:0 は、実際のデバイスには付かない番号。テストのディスクと重なると、そちらを /proc とみなしてしまう
         writeFileSync(
           path.join(root, "self", "mountinfo"),
-          `1 0 8:1 / / rw - ext4 /dev/x rw,hidepid=2\n2 1 0:5 / /proc rw shared:5 - proc proc ${options}\n`,
+          `1 0 0:0 / / rw - ext4 /dev/x rw,hidepid=2\n2 1 0:5 / /proc rw shared:5 - proc proc ${options}\n`,
         );
         return groupState(4242, root);
       };
