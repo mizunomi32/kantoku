@@ -1,5 +1,12 @@
 import { existsSync } from "node:fs";
-import { type ExecutorSight, PID_SPAWNING, type RunRecord, type Store, sightExecutor } from "@kantoku/core";
+import {
+  type ExecutorSight,
+  PID_SPAWNING,
+  type ProcessMark,
+  type RunRecord,
+  type Store,
+  sightExecutor,
+} from "@kantoku/core";
 import { DEFAULT_REQUEST_TIMEOUT_MS } from "./client.ts";
 import { RUN_STATUS_LABEL } from "./format.ts";
 import type { Io } from "./io.ts";
@@ -9,9 +16,21 @@ import { sanitize, sanitizeLine } from "./sanitize.ts";
 const UNVERIFIED = "kantoku close で実行を閉じたときに、プロセスが止まっていることを確かめられませんでした";
 
 /**
+ * 実行の記録と daemon.json が、同じプロセスのものか。"unknown" は、違うところはないが、値がそろっていない。
+ * どちらも、プロセスが自分の値を自分の /proc/self から読んだもので、動いている間は変わらない。
+ * だから、daemon が動かしている実行の値が、その daemon.json と違うことはない
+ */
+function sameProcess(run: ProcessMark = {}, daemon: ProcessMark): "yes" | "no" | "unknown" {
+  const keys = ["pidNs", "bootId", "startTime", "timeNs"] as const;
+  if (keys.some((k) => run[k] !== undefined && daemon[k] !== undefined && run[k] !== daemon[k])) return "no";
+  return keys.slice(0, 3).every((k) => run[k] !== undefined && run[k] === daemon[k]) ? "yes" : "unknown";
+}
+
+/**
  * プロセスの見え方だけでは分からない実行を、いま動いている daemon が動かしているか。
- * - "yes": 動かしている。daemon.json の pid が同じで、その daemon の起動より後に登録された実行で、daemon が動いている。
- *   daemon は、自分より前に登録された実行を動かしていることはない (pid が同じでも、前の代のもの)
+ * - "yes": 動かしている。daemon.json の pid が同じで、その daemon のプロセスの実行で、daemon が動いている。
+ *   プロセスを見分ける値がそろっていれば、それだけで決める。そろっていなければ、daemon の起動より後に登録されたものとする
+ *   (daemon は、自分より前に登録された実行を動かしていることはない。pid が同じでも、前の代のもの)
  * - "unsure": daemon.lock から、動いている daemon がいないとは言えず、この実行を動かしているかもしれない
  * - "no": そうは言えない。前の代の daemon のものか、daemon ではないものが動かしていた (動いていないという意味ではない)
  *
@@ -23,16 +42,22 @@ async function daemonRuns(repo: string, run: RunRecord, io: Io): Promise<"yes" |
   const { daemonLockHeld, daemonLockPath, readDaemonFile } = await import("@kantoku/daemon");
   const info = await readDaemonFile(repo).catch(() => undefined);
   const held = daemonLockHeld(repo);
+  // ファイルがなければ、ロックしているものもいない (または、消されていて分からない)。あるのに読めないなら、持ち主がいるかもしれない
+  const maybeHeld = held ?? existsSync(daemonLockPath(repo));
   // daemon.json が消えたか読めない。ロックの持ち主が、この実行を動かした daemon か、そのあとのものかは分からない
-  if (!info) return held && run.executor?.daemonLock !== undefined ? "unsure" : "no";
-  if (info.pid !== run.pid || !(Date.parse(run.startedAt) >= Date.parse(info.startedAt))) return "no";
+  if (!info) return maybeHeld && run.executor?.daemonLock !== undefined ? "unsure" : "no";
+  if (info.pid !== run.pid) return "no";
+  const same = sameProcess(run.executor, info);
+  // 別のコンテナの、同じ pid のものが動かしていた (kantoku run --local など)
+  if (same === "no") return "no";
+  // 値がそろって同じなら、登録した時刻は見ない (時計が戻ると、動いている実行が、daemon の起動より前に見える)
+  if (same === "unknown" && !(Date.parse(run.startedAt) >= Date.parse(info.startedAt))) return "no";
   if (held) return "yes";
   const { findDaemon } = await import("./client.ts");
   const healthTimeoutMs = io.timing?.healthTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const { client } = await findDaemon(repo, { ...io, timing: { ...io.timing, healthTimeoutMs } });
   if (client) return "yes";
-  // ファイルがなければ、ロックしているものもいない (または、消されていて分からない)。あるのに読めないなら、持ち主がいるかもしれない
-  return held === undefined && existsSync(daemonLockPath(repo)) ? "unsure" : "no";
+  return maybeHeld ? "unsure" : "no";
 }
 
 /** 確かめられなかったこと。空なら、もう何も動いていないと言える */
@@ -97,10 +122,12 @@ export async function closeRun(opts: {
     return 1;
   }
   if (daemon === "unsure") {
+    const { DAEMON_LOCK_ADVICE } = await import("@kantoku/daemon");
     err(
       `実行 ${shown} を動かしている daemon が、まだ動いているかもしれないので、閉じません（--force でも閉じません）。\n` +
         "  .kantoku/daemon.lock をほかのプロセスがロックしているか、このファイルを読めないので、確かめられません。\n" +
-        "  kantoku daemon status で確かめ、daemon を止めるか、.kantoku/daemon.lock を読めるようにしてから、やり直してください\n",
+        "  kantoku daemon status で確かめ、daemon を止めるか、.kantoku/daemon.lock を直してから、やり直してください。\n" +
+        `${DAEMON_LOCK_ADVICE}\n`,
     );
     return 1;
   }

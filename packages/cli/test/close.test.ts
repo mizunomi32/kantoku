@@ -122,9 +122,12 @@ describe("kantoku close", () => {
             status: "running",
             stderr: expect.stringContaining("まだ動いているので、閉じません"),
           });
-          // その daemon の起動より前の実行は、その daemon のものではない
+          // 時計が戻って、daemon の起動より前に登録されたように見えても、同じプロセスのものと分かる
           const { db } = openStore(repo);
           db.prepare("UPDATE runs SET started_at = '2026-12-21T09:59:59.000Z'").run();
+          expect(await force()).toMatchObject({ code: 1, status: "running" });
+          // 値がそろっていなければ、起動より前の実行は、その daemon のものではないとみなす
+          db.prepare("UPDATE runs SET pid_start_time = NULL").run();
           expect(await force()).toMatchObject({ code: 0, status: "interrupted" });
           db.prepare("UPDATE runs SET status = 'running', started_at = ?").run(at);
         } finally {
@@ -133,6 +136,26 @@ describe("kantoku close", () => {
         // マシンの再起動の前のものなど
         expect((await cli(repo, "close", RUN)).code).toBe(1);
         expect(await force()).toMatchObject({ code: 0, status: "interrupted" });
+      },
+    );
+
+    test.each([
+      ["pid の名前空間", "pid_ns = 'pid:[3]'"],
+      ["pid の名前空間と開始時刻", "pid_ns = 'pid:[3]', pid_start_time = '1'"],
+      ["起動 ID", "boot_id = 'other'"],
+    ])(
+      "daemon が動いていても、同じ pid の、%s の違う実行は、その daemon のものではないので、--force で閉じられる (別のコンテナの run --local)",
+      async (_name, set) => {
+        const lock = await seedDaemon({ pidNs: "pid:[2]" });
+        try {
+          openStore(repo).db.prepare(`UPDATE runs SET ${set}, daemon_lock = NULL`).run();
+          const res = await cli(repo, "close", RUN);
+          expect(res.code).toBe(1);
+          expect(res.stderr).toContain("もう動いていないことを確かめられない");
+          expect(await force()).toMatchObject({ code: 0, status: "interrupted" });
+        } finally {
+          lock.release();
+        }
       },
     );
 
@@ -153,13 +176,17 @@ describe("kantoku close", () => {
       }
     });
 
-    test("daemon.lock を読めなければ、--force でも閉じない。ファイルを消して直せば閉じられる", async () => {
+    test.each([
+      ["daemon.json がある", true],
+      ["daemon.json もない", false],
+    ])("daemon.lock を読めなければ (%s)、--force でも閉じず、直し方を伝える", async (_name, info) => {
       (await seedDaemon(OTHER)).release();
+      if (!info) await rm(daemonFilePath(repo));
       await writeFile(daemonLockPath(repo), "x".repeat(4096));
       expect(await force()).toMatchObject({
         code: 1,
         status: "running",
-        stderr: expect.stringContaining(".kantoku/daemon.lock を読めるようにしてから"),
+        stderr: expect.stringContaining("sudo fuser .kantoku/daemon.lock"),
       });
       await rm(daemonLockPath(repo));
       expect(await force()).toMatchObject({ code: 0, status: "interrupted" });

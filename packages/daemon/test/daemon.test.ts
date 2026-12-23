@@ -466,13 +466,16 @@ describe("実行中のまま残る記録", () => {
       const { runId } = await d.manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" });
       await d.manager.wait(runId);
       const { dev, ino } = await stat(path.join(repo, ".kantoku", "daemon.lock"), { bigint: true });
-      const { startTime, pidNs, bootId } = ownIdentity();
+      const { startTime, pidNs, bootId, timeNs } = ownIdentity();
       expect(d.store.getRun(runId)?.executor).toMatchObject({
         startTime,
         pidNs,
         bootId,
         daemonLock: `${dev}:${ino}`,
       });
+      // daemon.json にも同じ値が入る。kantoku close は、これで、その daemon の実行かを見分ける
+      expect(d.info).toMatchObject({ startTime, pidNs, bootId, timeNs });
+      expect(d.store.getRun(runId)?.executor?.timeNs).toBe(timeNs);
     },
   );
 

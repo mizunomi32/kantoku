@@ -73,6 +73,12 @@ export function daemonLockPath(repo: string): string {
   return path.join(kantokuDir(repo), DAEMON_LOCK);
 }
 
+/** daemon.lock だけに問題があるときの直し方 */
+export const DAEMON_LOCK_ADVICE =
+  "  このファイルを開いているプロセスがなければ、.kantoku/daemon.lock を消してかまいません（次の起動が作り直します）。\n" +
+  "  消す前に、sudo fuser .kantoku/daemon.lock などで、daemon が動いていないことを確かめてください" +
+  "（ほかの利用者のプロセスは、root でないと見えません）";
+
 /**
  * daemon.lock をロックできなかった (ほかが持っているのではなく、開けない・書けない・SQLite のファイルではない)。
  * directory は、原因が .kantoku/ やファイルシステムにある (daemon.lock だけを直しても、daemon.json も作れず消せない) か。
@@ -87,9 +93,7 @@ export class DaemonLockError extends Error {
         ? `.kantoku/daemon.lock をロックできません (${reason})。\n` +
             "  .kantoku ディレクトリの権限や、ファイルシステムが読み取り専用でないかを確かめてください"
         : `.kantoku/daemon.lock をロックできません (${reason}${opts.owner !== undefined ? `。所有者は、ほかの利用者 (uid ${opts.owner})` : ""})。\n` +
-            "  このファイルを開いているプロセスがなければ、.kantoku/daemon.lock を消してかまいません（次の起動が作り直します）。\n" +
-            "  消す前に、sudo fuser .kantoku/daemon.lock などで、daemon が動いていないことを確かめてください" +
-            "（ほかの利用者のプロセスは、root でないと見えません）",
+            DAEMON_LOCK_ADVICE,
       { cause },
     );
     this.name = "DaemonLockError";
