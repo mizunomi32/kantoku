@@ -258,9 +258,18 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
         // kantoku が作って、いまもある worktree。途中で止まった実行では、コミットする前の作業が残っていることがある
         // (--force では確かめない)
         const dirty = new Map<string, boolean>();
+        // .git が壊れているなどで、変更の有無を確かめられない worktree。ほかの worktree の片付けは続ける
+        const unreadable = new Set<string>();
         for (const t of record.tasks) {
           if (!t.created || !(await exists(t.worktree))) continue;
-          dirty.set(t.worktree, !values.force && (await hasUncommittedChanges(t.worktree)));
+          try {
+            dirty.set(t.worktree, !values.force && (await hasUncommittedChanges(t.worktree)));
+          } catch (e) {
+            unreadable.add(t.worktree);
+            io.stderr(
+              `変更の有無を確かめられないので残します: ${path.relative(repo, t.worktree)}（${e instanceof Error ? e.message : String(e)}）\n`,
+            );
+          }
         }
         // 親が落ちたあとに残ったエージェントの子孫などが、まだ worktree で動いていることがある。
         // 消し始める直前に確かめる (ある時点の確認なので、このあとに始まるプロセスまでは防げない)。
@@ -278,6 +287,10 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
             if (await exists(t.worktree)) {
               io.stdout(`kantoku が作ったものではないので残します: ${path.relative(repo, t.worktree)}\n`);
             }
+            continue;
+          }
+          if (unreadable.has(t.worktree)) {
+            kept = true;
             continue;
           }
           // 上で調べたときにあったものだけを扱う

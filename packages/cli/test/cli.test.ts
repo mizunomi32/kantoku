@@ -297,6 +297,23 @@ describe("run", () => {
     });
   });
 
+  test("clean は、変更の有無を確かめられない worktree を残し、ほかの worktree は片付ける", async () => {
+    await writeTasks(TWO_TASKS);
+    const res = await cli(repo, "run", "kantoku.yaml");
+    const runId = /実行 (\S+)（/.exec(res.stdout)?.[1] as string;
+    const alpha = path.join(repo, ".kantoku", "worktrees", runId, "alpha");
+    await writeFile(path.join(alpha, ".git"), "broken");
+    const clean = await cliWith(scan([]), repo, "clean", runId, "--delete-branches");
+    expect(clean.code).toBe(1);
+    expect(clean.stderr).toContain(
+      `変更の有無を確かめられないので残します: .kantoku/worktrees/${runId}/alpha（`,
+    );
+    expect(await exists(alpha)).toBe(true);
+    expect(await git(repo, ["branch", "--list", `kantoku/${runId}/alpha`])).not.toBe("");
+    expect(clean.stdout).toContain(`worktree を削除: .kantoku/worktrees/${runId}/beta`);
+    expect(await git(repo, ["branch", "--list", `kantoku/${runId}/beta`])).toBe("");
+  });
+
   test("clean は、プロセスを確かめられない環境では、復旧で閉じた実行だけを --force なしでは消さない", async () => {
     await writeTasks(TWO_TASKS);
     // /proc のない環境 (macOS など) にあたる
