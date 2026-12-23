@@ -18,7 +18,7 @@ const health = {
   repo: "/home/me/project",
   pid: 42,
 };
-const open = (path = "/") =>
+const open = (path = "/daemon") =>
   render(<App router={createAppRouter(createMemoryHistory({ initialEntries: [path] }))} />);
 
 beforeEach(() => {
@@ -233,12 +233,12 @@ test("複数行の ApiText は、改行を残す", () => {
 test("main.tsx は、画面を出す前に URL のトークンを受け取る", async () => {
   stubFetch(() => Response.json(health));
   session.reject("good-token");
-  window.history.replaceState(null, "", "/#token=from-link");
+  window.history.replaceState(null, "", "/daemon#token=from-link");
   const root = document.createElement("div");
   root.id = "root";
   document.body.append(root);
   await act(() => import("../src/main.tsx"));
-  expect(window.location.href).toBe("http://localhost:3000/");
+  expect(window.location.href).toBe("http://localhost:3000/daemon");
   expect(session.state.token).toBe("from-link");
   expect(await screen.findByText("/home/me/project")).toBeDefined();
   // 開いたままの画面で URL が変わっても受け取る

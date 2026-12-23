@@ -120,6 +120,11 @@ button.primary {
   color: var(--muted);
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-decoration: none;
+}
+
+.header-repo:hover {
+  text-decoration: underline;
 }
 
 .header-scope {
@@ -257,6 +262,220 @@ button.primary {
   margin: 0;
 }
 
+/* 見出しと補足 */
+h2 {
+  margin: 2.25rem 0 0.75rem;
+  font-size: 1.125rem;
+}
+
+h3,
+h4 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.beside {
+  margin-left: 0.875rem;
+}
+
+.back {
+  margin: -0.75rem 0 1rem;
+}
+
+.visually-hidden {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+/* 自動の更新のようす。文が変わっても、下の内容を動かさない */
+.live {
+  min-height: 1.5rem;
+  margin-bottom: 1rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* 実行の一覧 */
+.runs,
+.tasks,
+.attempts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.run {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6rem 7.5rem 11rem 6.5rem;
+  gap: 0 1rem;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+
+.run:hover {
+  background: var(--surface);
+}
+
+.runs .muted {
+  grid-column: 1 / -1;
+  min-width: 0;
+  font-size: 0.875rem;
+}
+
+/* 行のどこを押しても開く */
+.row-link::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+/* タスク */
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.filters [aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.task {
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.task-row,
+.attempt-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 1.25rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-row h3 {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+.disclosure {
+  width: 100%;
+  padding-left: 0;
+  border: 0;
+  background: none;
+  font-weight: 650;
+  text-align: left;
+}
+
+.disclosure::before {
+  display: inline-block;
+  width: 0.4rem;
+  height: 0.4rem;
+  margin: 0 0.75rem 0.15rem 0.2rem;
+  border: solid var(--muted);
+  border-width: 0 2px 2px 0;
+  content: "";
+  transform: rotate(-45deg);
+}
+
+.disclosure[aria-expanded="true"]::before {
+  transform: rotate(45deg);
+}
+
+.disclosure:hover {
+  color: var(--accent);
+}
+
+.task-error {
+  overflow: hidden;
+  padding-left: 1.4rem;
+  color: var(--bad);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-warn {
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
+
+.task > .task-warn {
+  padding-left: 1.4rem;
+}
+
+.task-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  padding: 0.75rem 0 1.25rem 1.4rem;
+}
+
+.attempt {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.25rem;
+}
+
+.attempt + .attempt {
+  margin-top: 1rem;
+}
+
+/* 高さを抑え、長い文でも、ほかの内容を押し出さない */
+.long-text-body {
+  max-height: 20rem;
+  overflow: auto;
+  margin-top: 0.25rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.875rem;
+}
+
+.long-text button {
+  margin-top: 0.5rem;
+}
+
+/* コピーできる文字列 */
+.copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+}
+
+.copy-result {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* 横に並べる列が入りきらない幅。列の幅の合計より、十分に広いところで切り替える */
+@media (max-width: 52rem) {
+  .run {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .runs .row-link,
+  .runs .muted {
+    flex-basis: 100%;
+  }
+}
+
 @media (max-width: 30rem) {
   main {
     padding: 1.25rem 1rem 3rem;
@@ -273,6 +492,24 @@ button.primary {
 
   .facts dd + dt {
     margin-top: 0.875rem;
+  }
+
+  /* 短い項目だけの並びは、狭い画面でも 2 列のまま、詰めて並べる */
+  .facts.facts-short {
+    grid-template-columns: max-content 1fr;
+    gap: 0.25rem 1rem;
+  }
+
+  .facts.facts-short dt {
+    margin-top: 0;
+  }
+
+  .task-row h3 {
+    flex-basis: 100%;
+  }
+
+  .task-detail {
+    padding-left: 0;
   }
 }
 
@@ -327,6 +564,10 @@ main:has(.log-page) {
 .log-page h1 {
   margin-bottom: 0.75rem;
   overflow-wrap: anywhere;
+}
+
+.log-page .back {
+  margin: -0.375rem 0 0.75rem;
 }
 
 .log-page .notice {

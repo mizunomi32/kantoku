@@ -9,8 +9,13 @@ import {
 import { Empty, ErrorNotice } from "./components/feedback.tsx";
 import { Frame } from "./components/frame.tsx";
 import { Page } from "./components/page.tsx";
+import { moveFocusOnNavigation } from "./focus.ts";
 import { parseTaskLogSearch, TASK_LOG_PATH } from "./log/link.ts";
 import { HealthPage } from "./pages/health.tsx";
+
+import { RunDetailPage } from "./pages/run-detail.tsx";
+import { RunsPage } from "./pages/runs.tsx";
+
 import { TaskLogPage } from "./pages/task-log.tsx";
 
 const rootRoute = createRootRoute({
@@ -30,7 +35,16 @@ const rootRoute = createRootRoute({
   ),
 });
 
-const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: HealthPage });
+const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: RunsPage });
+const daemonRoute = createRoute({ getParentRoute: () => rootRoute, path: "/daemon", component: HealthPage });
+const runRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs/$runId",
+  component: () => {
+    const { runId } = runRoute.useParams();
+    return <RunDetailPage key={runId} runId={runId} />;
+  },
+});
 
 const taskLogRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -44,17 +58,21 @@ const taskLogRoute = createRoute({
   },
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, taskLogRoute]);
+const routeTree = rootRoute.addChildren([indexRoute, daemonRoute, runRoute, taskLogRoute]);
 
 /** URL からトークンを取り除いたあとで呼ぶ (作るときに URL を読むため) */
 export function createAppRouter(history?: RouterHistory) {
-  return createRouter({
+  const router = createRouter({
     routeTree,
+    // 一覧に戻ったときに、見ていた位置に戻す
+    scrollRestoration: true,
     defaultErrorComponent: ({ error, reset }) => (
       <ErrorNotice title="画面を表示できませんでした" error={error} onRetry={reset} />
     ),
     ...(history ? { history } : {}),
   });
+  moveFocusOnNavigation(router);
+  return router;
 }
 
 export type AppRouter = ReturnType<typeof createAppRouter>;

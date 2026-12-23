@@ -197,6 +197,7 @@ describe("Store", () => {
     expect(store.listRuns()).toEqual([
       {
         id: "run-new",
+        taskFile: "/repo/kantoku.yaml",
         status: "running",
         startedAt: "2026-12-20T10:00:00.000Z",
         taskCount: 2,
@@ -204,6 +205,7 @@ describe("Store", () => {
       },
       {
         id: "run-old",
+        taskFile: "/repo/kantoku.yaml",
         status: "running",
         startedAt: "2026-12-19T10:00:00.000Z",
         taskCount: 2,

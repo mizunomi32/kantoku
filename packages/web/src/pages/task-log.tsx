@@ -1,12 +1,15 @@
-import { formatCodexLine, formatStreamJsonLine, sanitizeLine } from "@kantoku/shared";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { formatCodexLine, formatStreamJsonLine } from "@kantoku/shared";
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useState } from "react";
-import { runQuery } from "../api/client.ts";
-import { followEvents } from "../api/events.ts";
-import { Empty, ErrorNotice, Loading } from "../components/feedback.tsx";
+import { type ReactNode, useState } from "react";
+import { useRun } from "../api/live.ts";
+import type { Task } from "../api/records.ts";
+import { ApiText } from "../components/api-text.tsx";
+import { Empty, Loading } from "../components/feedback.tsx";
+import { LiveStatus } from "../components/live-status.tsx";
 import { LogPanel } from "../components/log-panel.tsx";
 import { Page } from "../components/page.tsx";
+import { TaskStatusLabel } from "../components/record-status.tsx";
+import { RunUnavailable } from "../components/run-unavailable.tsx";
 import { type TaskLogSearch, taskLogLink } from "../log/link.ts";
 import type { LineFormat } from "../log/window.ts";
 
@@ -15,9 +18,6 @@ const FORMATS: Partial<Record<string, LineFormat>> = {
   claude: formatStreamJsonLine,
   codex: formatCodexLine,
 };
-
-/** イベントを受け取れない間に、実行の記録を取り直す間隔 */
-export const POLL_MS = 5000;
 
 /** ルーターは、いまの URL に合うリンクに aria-current を付ける。URL に余分な指定があるときは、合うと見なさない */
 const EXACT = { activeOptions: { exact: true } };
@@ -34,45 +34,31 @@ function Choice({ label, children }: { label: string; children: ReactNode }) {
 /** 1 つのタスクのログの画面 */
 export function TaskLogPage(props: { runId: string; taskId: string; search: TaskLogSearch }) {
   const { runId, taskId, search } = props;
-  const query = runQuery(runId);
-  // イベントを受け取れているか。この daemon が動かしていない実行 (kantoku run --local など) は 409 になる
-  const [live, setLive] = useState(false);
-  const { data, error, refetch } = useQuery({
-    ...query,
-    refetchInterval: ({ state }) => (state.data?.run.status === "running" && !live ? POLL_MS : false),
-  });
-  const queryClient = useQueryClient();
-  const refresh = () => void queryClient.invalidateQueries({ queryKey: query.queryKey });
-  const running = data?.run.status === "running";
-
-  // 動いている間は、試行の始まりと終わりを受け取り、記録を取り直す
-  useEffect(() => {
-    if (!running) return;
-    const sync = () => void queryClient.invalidateQueries({ queryKey: runQuery(runId).queryKey });
-    const close = followEvents({
-      runId,
-      onSync: sync,
-      onEvent: sync,
-      onState: (state) => setLive(state.kind === "open"),
-    });
-    return () => {
-      close();
-      setLive(false);
-    };
-  }, [running, runId, queryClient]);
-
-  const task = data?.run.tasks.find((t) => t.id === taskId);
+  const { run, live, error, refetch } = useRun(runId);
+  const running = run?.status === "running";
+  const task = run?.tasks.find((t) => t.id === taskId);
   return (
     <div className="log-page">
-      <Page title={`${sanitizeLine(taskId)} のログ`}>
-        {error && (
-          <ErrorNotice title="実行の記録を読めませんでした" error={error} onRetry={() => void refetch()} />
+      <Page title={`${taskId} のログ`}>
+        <p className="back">
+          <Link to="/runs/$runId" params={{ runId }}>
+            実行 <ApiText>{runId}</ApiText>
+          </Link>
+          {task && (
+            <span className="beside">
+              <TaskStatusLabel status={task.status} />
+            </span>
+          )}
+        </p>
+        {!run && error && <RunUnavailable error={error} onRetry={refetch} />}
+        {run && ((running && live === "ended") || error) && (
+          <LiveStatus live={live} error={error} onRetry={refetch} />
         )}
-        {!data && !error && <Loading />}
-        {data && !task && (
+        {!run && !error && <Loading />}
+        {run && !task && (
           <Empty title="このタスクはありません">
             <p>
-              実行 <code>{sanitizeLine(runId)}</code> に、この名前のタスクはありません。
+              実行 <ApiText>{runId}</ApiText> に、この名前のタスクはありません。
             </p>
           </Empty>
         )}
@@ -80,14 +66,12 @@ export function TaskLogPage(props: { runId: string; taskId: string; search: Task
           <Empty title="まだ試行が始まっていません">{running && <p>始まると、ここにログが出ます。</p>}</Empty>
         )}
         {task && task.attempts.length > 0 && (
-          <TaskLog {...props} search={search} task={task} running={running} onEnded={refresh} />
+          <TaskLog {...props} search={search} task={task} running={running} onEnded={refetch} />
         )}
       </Page>
     </div>
   );
 }
-
-type Run = NonNullable<Awaited<ReturnType<NonNullable<ReturnType<typeof runQuery>["queryFn"]>>>>["run"];
 
 function TaskLog({
   runId,
@@ -100,7 +84,7 @@ function TaskLog({
   runId: string;
   taskId: string;
   search: TaskLogSearch;
-  task: Run["tasks"][number];
+  task: Task;
   running: boolean;
   onEnded(): void;
 }) {

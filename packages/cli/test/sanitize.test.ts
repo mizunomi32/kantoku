@@ -129,7 +129,9 @@ describe("表と進捗の表示", () => {
     expect(text).toContain(`片付け: kantoku clean r${shown}`);
     expect(
       hasControl(
-        formatRunList([{ id: evil, status: "completed", startedAt: evil, taskCount: 1, passedCount: 1 }]),
+        formatRunList([
+          { id: evil, taskFile: evil, status: "completed", startedAt: evil, taskCount: 1, passedCount: 1 },
+        ]),
       ),
     ).toBe(false);
   });

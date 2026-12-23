@@ -24,9 +24,9 @@ export function Frame({ children }: { children: ReactNode }) {
           kantoku
         </Link>
         {health && (
-          <span className="header-repo" title={sanitizeLine(health.repo)}>
+          <Link className="header-repo" to="/daemon" title={`接続先の daemon: ${sanitizeLine(health.repo)}`}>
             <ApiText>{health.repo.split("/").filter(Boolean).at(-1) ?? health.repo}</ApiText>
-          </span>
+          </Link>
         )}
         {health?.scope === "read" && <span className="header-scope">参照のみ</span>}
       </header>

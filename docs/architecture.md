@@ -2,7 +2,7 @@
 
 この文書は、実装を始める前に決めた方針と、実装してわかったことをまとめたものです。実装を進める中で変わった点は、この文書も合わせて更新します。
 
-**現在の状況**: フェーズ 0（MVP）と、フェーズ 1 の daemon・API・CLI からの利用（`daemon`、`run` の投入、`cancel`、`status --watch`、`logs -f`）を実装済み。フェーズ 2 は Web UI の土台まで。`packages/core`・`packages/api`・`packages/daemon`・`packages/cli`・`packages/shared`・`packages/web` があります。
+**現在の状況**: フェーズ 0（MVP）と、フェーズ 1 の daemon・API・CLI からの利用（`daemon`、`run` の投入、`cancel`、`status --watch`、`logs -f`）を実装済み。フェーズ 2 は Web UI の、実行の一覧・詳細・ログの画面まで。`packages/core`・`packages/api`・`packages/daemon`・`packages/cli`・`packages/shared`・`packages/web` があります。
 
 ## 1. 目的
 
@@ -42,7 +42,7 @@ packages/
   api      … Hono。daemon の状態を返し、SSE / WebSocket で配信する。ビルドした web も配信する
   web      … TanStack Router + Query の SPA
   cli      … コマンドラインから実行・確認する
-  shared   … cli と web の両方で使う処理（SSE の読み取り、制御文字の置き換え、エージェントのログの整形）。Node にもブラウザにも依存しない
+  shared   … cli と web の両方で使う処理（SSE の読み取り、制御文字の置き換え、状態の名前、エージェントのログの整形）。Node にもブラウザにも依存しない
 ```
 
 ### 方針
@@ -338,7 +338,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - `ApiDeps.readToken` は省略できる。省略するか空文字なら、参照用のトークンは使えない（空のトークンを示されても合わない）。`token` と同じ値にすると `createApp` が例外を投げる
   - `GET /api/health` は `{ ok, scope, idempotencyKey, version, repo, pid }` を返す。`scope` は示したトークンの種類で、`"full"` か `"read"`。参照用のトークンにも `repo` と `pid` を返す（`repo` は実行の記録からも分かり、`pid` だけでは何もできないので、隠しても守れるものがない）
 - エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`forbidden`（403、参照用のトークンで `GET` と `HEAD` 以外を呼んだ）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`idempotency_key_reused`（422）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）、SSE の同時接続数の上限を超えると `too_many_streams`（429）を返す。daemon が起動の途中（前の実行の片付け）で失敗すると、待たせていた要求に、認証の前に `daemon_start_failed`（503）を返す
-- `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）
+- `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）。一覧の 1 件には、状態・開始と終了・タスクファイル・タスクの数・成功した数がある
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
 - 実行の投入: `POST /api/runs`
   - 本文は JSON の `{ config, taskFile?, concurrency? }`。`config` はタスクファイルの YAML、`taskFile` は履歴に残す表示用のパス（省略すると、担当リポジトリの下の `(api)`）、`concurrency` はタスクファイルの値の上書き（1〜32）。知らないキーは断る。本文は 1 MiB まで（超えたら 413）
@@ -622,19 +622,22 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 
 `packages/web` は、Vite でビルドする React の SPA。ビルドすると `packages/web/dist` に、`index.html` と、名前にハッシュの入った `assets/` の下のファイルができる。
 
-| モジュール           | 役割                                                                            |
-| -------------------- | ------------------------------------------------------------------------------- |
-| `src/session.ts`     | トークンの持ち主。`sessionStorage` に置き、401 なら捨てる                       |
-| `src/token-url.ts`   | URL からトークンを受け取って消す                                                |
-| `src/api/request.ts` | トークンを付けて要求を送る。失敗を `ApiFailure` と `ConnectionFailure` に分ける |
-| `src/api/client.ts`  | `hc<AppType>` の型付きのクライアント。応答は `call` で読む                      |
-| `src/api/stream.ts`  | SSE を受け取り続け、切れたら繋ぎ直す                                            |
-| `src/api/events.ts`  | `/api/events` を受け取る。状態を取り直す合図と、イベントに分ける                |
-| `src/router.tsx`     | 画面の URL                                                                      |
-| `src/api/log.ts`     | ログの API を読む                                                               |
-| `src/log/`           | タスクのログの画面の中身（下の「ログの画面」）とその画面へのリンク              |
-| `src/components/`    | 共通の部品（枠、状態の表示、失敗・読み込み中・空の表示、トークンの入力）        |
-| `build-check.ts`     | ビルドした画面が、下の決まりに合っているかを確かめる                            |
+| モジュール           | 役割                                                                                                       |
+| -------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `src/session.ts`     | トークンの持ち主。`sessionStorage` に置き、401 なら捨てる                                                  |
+| `src/token-url.ts`   | URL からトークンを受け取って消す                                                                           |
+| `src/api/request.ts` | トークンを付けて要求を送る。失敗を `ApiFailure` と `ConnectionFailure` に分ける                            |
+| `src/api/client.ts`  | `hc<AppType>` の型付きのクライアント。応答は `call` で読む                                                 |
+| `src/api/stream.ts`  | SSE を受け取り続け、切れたら繋ぎ直す                                                                       |
+| `src/api/events.ts`  | `/api/events` を受け取る。状態を取り直す合図と、イベントに分ける                                           |
+| `src/api/live.ts`    | 画面の自動の更新。イベントを受け取って記録を取り直し、届かないときは一定の間隔で読み直す                   |
+| `src/api/records.ts` | 実行の記録の型と、応答の形の確かめ                                                                         |
+| `src/api/log.ts`     | ログの API を読む                                                                                          |
+| `src/log/`           | タスクのログの画面の中身（下の「ログの画面」）とその画面へのリンク                                         |
+| `src/pages/`         | 画面（`/` 実行の一覧、`/runs/:runId` 実行の詳細、`/runs/:runId/tasks/:taskId/log` ログ、`/daemon` 接続先） |
+| `src/router.tsx`     | 画面の URL                                                                                                 |
+| `src/components/`    | 共通の部品（枠、状態の表示、失敗・読み込み中・空の表示、トークンの入力）                                   |
+| `build-check.ts`     | ビルドした画面が、下の決まりに合っているかを確かめる                                                       |
 
 - トークンは `#token=...` で受け取る。`history.replaceState` で、履歴の項目を増やさずに URL から消す。ルーターが URL を読むより先に行う。開いたままのタブに新しい URL を貼り付けると、`#` より後ろしか違わないときは画面が読み直されないので、`popstate` と `hashchange` でも受け取る
   - `sessionStorage` に置くので、タブを閉じると消える。トークンの形（Bearer に使える文字だけ）でないものは使わない
@@ -650,6 +653,17 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - タブが見えていない間は閉じる（ブラウザは 1 つの相手に 6 本ほどしか同時に繋がないため）。見えるようになったら、続きから繋ぎ直す
   - `/api/events` の `end`（daemon の停止）では、止まったことを画面に伝えたうえで繋ぎ直しを続ける。daemon が起動し直していれば 401 になり、入力欄に戻る
   - 401・409 など、送り直しても変わらない失敗では繋ぎ直さない。429（接続の上限）と 5xx は、待って繋ぎ直す
+- 自動の更新（`useLive`）: イベントは「変わった」という合図としてだけ使い、内容は必ず記録の API から取り直す
+  - 続けて届いたイベントは 1 回の取り直しにまとめる（`createRefresher`）。間隔は 1 秒以上で、応答に時間がかかるほど空ける。取り直している間に届いた合図は、その応答に入っていないことがあるので、必ずもう 1 回取り直す
+  - 1 つの画面が開く `/api/events` は 1 本まで。終わった実行の詳細では開かない
+  - 一覧は、実行中のものがあれば 5 秒、なければ 10 秒ごとにも読み直す（別のプロセスの実行のイベントは届かないため）。詳細は、`run_not_managed` のときと、つながらないときに 5 秒ごと、イベントが届いている間も念のため 30 秒ごとに読み直す
+  - 1 つの実行を見る画面（詳細とログ）は、同じ `useRun` を使う
+  - 記録がない実行（`run_not_found`）の画面は、10 秒ごとに探し続ける（記録ができる前に開いたとき）
+  - つながらないと表示するのは、2 回続けて失敗してから。読めない間は最後の内容を残し、経過時間も進めない
+  - 応答の形を確かめるとき、知らない状態は断らずにそのまま表示する（CLI の表と違い、新しい版の記録でも分かる分は見せる）
+- 画面を移ったら、フォーカスを本文に移す。ブラウザの「戻る」では、見ていた画面へのリンクが見えていれば、そこに置く（`src/focus.ts`）。詳細で開いていたタスクと絞り込みは、戻ったときも同じにする
+- 長い記録: タスクの詳しい内容は開いたときだけ描く。プロンプトやエラーは 1 万文字まで描き、残りは押したときに出す
+- 貼り付けるためのコマンド（`shellCommand`）に入れる値は、必要なら引用符で囲む。制御文字や見えない文字を含むものと `-` で始まるものは、コマンドもコピーのボタンも出さない
 - SSE の読み取り（`readSse`）は `packages/shared` に置き、CLI と共有する。`shared` は依存を持たず、Node の型を入れずにビルドする（Node にしかないものを使うと失敗する）
 - `packages/web` の依存は、すべて `devDependencies` に置く。ビルドした画面にまとめて入るので、配るときに入れる必要がない
 - テストは jsdom で動かす。型チェックは、ブラウザ向けの設定（`packages/web/tsconfig.json`）で別に行う
@@ -670,7 +684,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - 整形: Claude Code の `stream-json` は CLI と同じもの、Codex の JSON は `shared` の `formatCodexLine`（CLI では使わない）。行がそろってから整形する。途中の位置から始まる最初の行は、整形できないので、続きの印を付けてそのまま出す（隠すと、出していない量が画面の数字と合わなくなる）。前を読むと整形する。どちらの形でも、制御文字と向きを変える文字は見える形にし、中身は文字としてだけ描く
 - 追いかけ: 末尾を見ている間だけ、足された行に合わせて末尾に留まる。`Home` と `End` は自分で動かす（ブラウザの少しずつのスクロールは、行の高さが決まって位置が直されると、端に着かないことがある）
 - 状態: `end` の `state` が `complete` のときだけ、そろっていると出す。`incomplete` と `cut` は理由と一緒に出し、試行の記録にあれば、終わる前でも出す。`unknown` と知らない値は、分からないと出す
-- 実行が動いている間は `/api/events` も受け取り、試行の始まりと終わりで記録を取り直す（この画面の SSE は、最大で 2 本）。受け取れない間（`kantoku run --local` の実行は 409 になる）は、5 秒ごとに取り直す
+- 実行が動いている間は `/api/events` も受け取り、詳細の画面と同じ `useRun` で記録を取り直す（この画面の SSE は、最大で 2 本）
 - まだないログの大きさを調べると 404 が返り、ブラウザのコンソールに 1 行残る（失敗ではない）
 
 ### 開発環境の決めごと

@@ -3,11 +3,11 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { POLL_MS } from "../src/api/live.ts";
 import { App } from "../src/app.tsx";
 import { LogLines } from "../src/components/log-lines.tsx";
 import { parseTaskLogSearch, taskLogLink } from "../src/log/link.ts";
 import { CHUNK_BYTES, MAX_CHARS } from "../src/log/window.ts";
-import { POLL_MS } from "../src/pages/task-log.tsx";
 import { createAppRouter } from "../src/router.tsx";
 import { session } from "../src/session.ts";
 import { apiFailure } from "./helpers.ts";
@@ -23,9 +23,18 @@ const attempt = (n: number, rest: object = {}) => ({
   ...rest,
 });
 const ended = { endedAt: "2026-01-01T00:01:00Z" };
+/** 記録のうち、テストごとに変えない項目 */
+const RUN = {
+  id: "r1",
+  startedAt: "2026-01-01T00:00:00Z",
+  baseRef: "main",
+  baseCommit: "0123456789",
+  taskFile: "/repo/kantoku.yaml",
+  concurrency: 1,
+};
 let run: { status: string; tasks: object[] };
 const setTask = (agent: string, attempts: object[], status = "running") => {
-  run = { status, tasks: [{ id: "t1", agent, status: "running", attempts }] };
+  run = { status, tasks: [{ id: "t1", agent, status: "running", branch: "b", attempts }] };
 };
 
 /** false なら、この daemon が動かしていない実行 (kantoku run --local など) */
@@ -33,12 +42,12 @@ let managed = true;
 const openLog = (initial: string | undefined) =>
   stubLog(initial, ({ url }) => {
     const { pathname } = new URL(url);
-    if (pathname === "/api/runs/r1") return Response.json({ run: { id: "r1", ...run } });
+    if (pathname === "/api/runs/r1") return Response.json({ run: { ...RUN, ...run } });
     if (pathname === "/api/events") {
       if (!managed) return apiFailure(409, "run_not_managed");
       return new Response("event: ready\ndata: {}\n\n", { headers: { "Content-Type": "text/event-stream" } });
     }
-    return apiFailure(404, "not_found");
+    return apiFailure(404, "run_not_found");
   });
 
 function open(search = "", path = "/runs/r1/tasks/t1/log") {
@@ -282,7 +291,7 @@ test("大きなログは、前の部分を出していないことを伝え、�
 });
 
 test.each([
-  ["incomplete", "このログは、書き込みに失敗し、欠けているかもしれません"],
+  ["incomplete", "このログは書き込みに失敗し、欠けているかもしれません"],
   ["cut", "このログは途中までです（出力を読むのを打ち切りました）"],
 ] as const)("state が %s なら、欠けていることと理由を出す", async (state, title) => {
   setTask("command", [attempt(1, ended)], "completed");
@@ -345,7 +354,7 @@ test("繋ぎ直しているときと、読めなかったときは、そう伝�
 test("ない実行・タスク・試行は、そう伝える", async () => {
   openLog("a");
   open("", "/runs/nope/tasks/t1/log");
-  expect((await screen.findByRole("alert")).textContent).toContain("実行の記録を読めませんでした");
+  expect(await screen.findByText("この実行の記録はありません")).toBeDefined();
   cleanup();
   open("", "/runs/r1/tasks/other/log");
   expect(await screen.findByText("このタスクはありません")).toBeDefined();
