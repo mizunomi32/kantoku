@@ -122,6 +122,14 @@ describe("参照用のトークン", () => {
     expect(await one.json()).toEqual({ run: store.getRun("run-1", { details: true }) });
   });
 
+  test("記録に残した設定は、読むだけでも断る", async () => {
+    for (const method of ["GET", "HEAD"]) {
+      const res = await app().request("/api/runs/run-1/config", { method, headers: read });
+      expect(res.status).toBe(403);
+      if (method === "GET") expect(await res.json()).toEqual(forbidden);
+    }
+  });
+
   test("試行のログを読める", async () => {
     const res = await app().request(LOG, { headers: read });
     expect(res.status).toBe(200);

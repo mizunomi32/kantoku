@@ -2,11 +2,14 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import {
   type CommitDiff,
+  ConfigError,
   commitDiff,
+  formatConfig,
   MissingCommitError,
   OddTreeError,
   OversizedCommitError,
   parseConfig,
+  type RunConfig,
   type RunRecord,
   type RunSummary,
 } from "@kantoku/core";
@@ -55,6 +58,8 @@ export interface RunReader {
   listRuns(limit?: number): RunSummary[];
   /** details なら、再実行できるかと、タスクごとのプロンプトと検証コマンドも入れる */
   getRun(runId: string, opts?: { details?: boolean }): RunRecord | undefined;
+  /** 記録に残した設定。残していなければ undefined、この版で使えなければ ConfigError を投げる */
+  storedConfig(runId: string, repo: string): RunConfig | undefined;
 }
 
 /** daemon が API に渡すもの。api は daemon の実装には依存しない */
@@ -62,7 +67,7 @@ export interface ApiDeps {
   /** Bearer トークン。すべての操作を許す。daemon の起動ごとに作る */
   token: string;
   /**
-   * 参照だけを許す Bearer トークン。GET (と HEAD) のルートだけを通し、ほかは 403 にする。
+   * 参照だけを許す Bearer トークン。GET (と HEAD) のルートだけを通し、ほかは 403 にする (設定を返すルートは、GET でも 403)。
    * 省略するか空文字なら、参照用のトークンは使えない。token と同じ値にはできない
    */
   readToken?: string;
@@ -100,6 +105,15 @@ export interface ApiDeps {
  * 参照用のトークンだけでは埋まらないので、すべてを許すトークンの分は残る
  */
 const DIFF_SLOTS = { total: 3, read: 2, full: 3 };
+
+/** 書き出したタスクファイルの先頭に付ける、元のファイルとの違い */
+const configNote = (
+  runId: string,
+) => `実行 ${runId} の記録から書き出したタスクファイル。元のファイルとは、次のところが違います。
+- 入っているのは、この実行で動かしたタスクだけです（一部だけの再実行なら、ほかのタスクはありません）
+- コメントと、項目の並びは残っていません。省いた項目には、動かしたときの値が入っています
+- repo は絶対パスです。concurrency は、-j などで替えていれば、替えたあとの値です
+- base は、書いてあった名前のままです。動かすと、その名前のいまのコミットから始まります`;
 
 /** トークンで許される範囲。read は参照だけ、full はすべて */
 export type TokenScope = "read" | "full";
@@ -344,6 +358,42 @@ export function createApp(deps: ApiDeps) {
       // 止め始めたことは記録に残らないので、動かしている daemon が答える
       if (run.status === "running" && deps.runs.cancelling(runId)) run.cancelling = true;
       return c.json({ run }, 200);
+    })
+    // 記録に残した設定を、タスクファイルの YAML にして返す。前の実行を元に、新しいタスクファイルを書き始めるためのもの。
+    // エージェントの設定や引数には、実行の詳細に出さないものも入るので、GET でも、参照用のトークンでは断る
+    .get("/runs/:runId/config", (c) => {
+      // 秘密が入っているかもしれないので、ブラウザのキャッシュに残さない
+      c.header("cache-control", "no-store");
+      if (c.get("scope") !== "full") {
+        return c.json(
+          apiError(
+            "forbidden",
+            "このトークンは参照専用です。実行の設定には、エージェントに渡す引数なども入るので、読めません",
+          ),
+          403,
+        );
+      }
+      const runId = c.req.param("runId");
+      if (!deps.store.getRun(runId)) {
+        return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
+      }
+      try {
+        const config = deps.store.storedConfig(runId, deps.info.repo);
+        if (config) return c.json({ config: formatConfig(config, configNote(runId)) }, 200);
+        return c.json(
+          apiError(
+            "config_unavailable",
+            `実行 ${runId} は、設定を記録に残す前の版の kantoku で動かしたものなので、タスクファイルを書き出せません。元のタスクファイルを使ってください`,
+          ),
+          409,
+        );
+      } catch (e) {
+        if (!(e instanceof ConfigError)) throw e;
+        return c.json(
+          apiError("config_unavailable", `実行 ${runId} のタスクファイルを書き出せません。${e.message}`),
+          409,
+        );
+      }
     })
     // 実行を投入する。記録を作った時点で実行 ID を返し、実行は裏で進む。
     // Idempotency-Key が前の投入と同じなら、新しく登録せずに前の実行 ID を返す (Idempotency-Replayed: true を付ける)

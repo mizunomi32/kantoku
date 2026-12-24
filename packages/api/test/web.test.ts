@@ -9,7 +9,7 @@ import { idle } from "./helpers.ts";
 const TOKEN = "web-test-token";
 const INDEX =
   '<!doctype html><div id="root"></div><script type="module" src="/assets/index-abc.js"></script>';
-const store = { listRuns: () => [], getRun: () => undefined };
+const store = { storedConfig: () => undefined, listRuns: () => [], getRun: () => undefined };
 
 let base: string;
 let dir: string;

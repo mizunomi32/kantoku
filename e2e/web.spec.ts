@@ -201,6 +201,20 @@ test.describe("新しい実行", () => {
     await expect(page.getByText("1 / 1 成功", { exact: true })).toBeVisible();
     // 始まった内容は、ブラウザに残さない
     expect(await page.evaluate(() => localStorage.length)).toBe(0);
+
+    // 動かした実行の内容から、書き始める
+    await checkLooks(page);
+    await press(page.getByRole("link", { name: "この内容を元に書く" }));
+    await expect(editor).toHaveValue(/^# 実行 .* の記録から[\s\S]*run: echo ok > web\.txt/);
+    await expect(page).toHaveURL(/\/new$/);
+    await editor.fill("書きかけ");
+    await page.goBack();
+    await press(page.getByRole("link", { name: "この内容を元に書く" }));
+    await expect(page.getByRole("alert")).toContainText("書きかけの内容があります");
+    await press(page.getByText("前の実行の内容", { exact: true }));
+    await checkLooks(page);
+    await press(page.getByRole("button", { name: "前の実行の内容に替える（書きかけの内容は消える）" }));
+    await expect(editor).toHaveValue(/run: echo ok > web\.txt/);
   });
 });
 

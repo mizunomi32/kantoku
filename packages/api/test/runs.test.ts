@@ -1,5 +1,6 @@
 import {
   type OrchestratorEvent,
+  parseConfig,
   RerunError,
   type RerunErrorCode,
   type RunConfig,
@@ -33,7 +34,7 @@ let reruns: { runId: string; tasks?: string[]; submission?: Submission }[];
 const active = new Set<string>();
 const cancelling = new Set<string>();
 
-function addRun(id: string, status: "running" | "completed" = "running") {
+function addRun(id: string, status: "running" | "completed" = "running", config?: RunConfig) {
   store.createRun({
     id,
     repo: "/repo",
@@ -44,6 +45,7 @@ function addRun(id: string, status: "running" | "completed" = "running") {
     status: "running",
     startedAt: "2026-12-20T10:00:00.000Z",
     tasks: [{ id: "a", agent: "command", status: "pending", branch: `kantoku/${id}/a`, worktree: "/wt/a" }],
+    ...(config ? { config } : {}),
   });
   if (status !== "running") store.closeRun(id, "2026-12-20T10:01:00.000Z");
 }
@@ -282,6 +284,48 @@ describe("POST /api/runs/:runId/rerun", () => {
     const res = await rerun();
     expect(res.status).toBe(status);
     expect(await res.json()).toEqual({ error: { code, message: "理由" } });
+  });
+});
+
+describe("GET /api/runs/:runId/config", () => {
+  const get = async (runId: string) => {
+    const res = await app().request(`/api/runs/${runId}/config`, { headers: auth });
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    return { status: res.status, body: (await res.json()) as { config: string; error?: object } };
+  };
+
+  test("残した設定を YAML で返す。そのまま投入すると、同じ設定で動く", async () => {
+    // concurrency は -j で替えたあとの値、repo は解決したあとのパス
+    const config = { ...parseConfig(YAML, "/repo"), concurrency: 7 };
+    addRun("run-1", "completed", config);
+    const { status, body } = await get("run-1");
+    expect(status).toBe(200);
+    expect(body.config).toMatch(
+      /^# 実行 run-1 の記録から.*この実行で動かしたタスクだけ.*コメント.*-j.*\n\nrepo: \/repo\n/s,
+    );
+    await post({ config: body.config });
+    expect(submitted[0]?.config).toEqual(store.storedConfig("run-1", "/repo"));
+    expect(submitted[0]?.config).toMatchObject({ concurrency: 7, tasks: [{ id: "a", prompt: "やって" }] });
+  });
+
+  test("ない実行は 404、設定を残していない版の実行は 409 で、code を分ける", async () => {
+    expect(await get("none")).toMatchObject({ status: 404, body: { error: { code: "run_not_found" } } });
+    addRun("old", "completed");
+    expect(await get("old")).toMatchObject({
+      status: 409,
+      body: { error: { code: "config_unavailable", message: expect.stringContaining("前の版") } },
+    });
+  });
+
+  test("残した設定がこの版で使えないか大きすぎれば、理由を付けて 409 にする", async () => {
+    const config = parseConfig(YAML, "/repo");
+    const [task] = config.tasks;
+    if (!task) throw new Error("タスクがない");
+    addRun("big", "completed", { ...config, tasks: [{ ...task, prompt: "x".repeat(MAX_SUBMIT_BYTES) }] });
+    expect(await get("big")).toMatchObject({
+      status: 409,
+      body: { error: { code: "config_unavailable", message: expect.stringContaining("大きすぎて") } },
+    });
   });
 });
 

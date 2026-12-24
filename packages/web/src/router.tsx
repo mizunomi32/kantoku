@@ -13,7 +13,7 @@ import { moveFocusOnNavigation } from "./focus.ts";
 import { parseTaskLogSearch, TASK_LOG_PATH } from "./log/link.ts";
 import { HealthPage } from "./pages/health.tsx";
 
-import { NewRunPage } from "./pages/new-run.tsx";
+import { NewRunPage, parseNewRunSearch } from "./pages/new-run.tsx";
 import { RunDetailPage } from "./pages/run-detail.tsx";
 import { RunsPage } from "./pages/runs.tsx";
 
@@ -39,7 +39,17 @@ const rootRoute = createRootRoute({
 
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: RunsPage });
 const daemonRoute = createRoute({ getParentRoute: () => rootRoute, path: "/daemon", component: HealthPage });
-const newRunRoute = createRoute({ getParentRoute: () => rootRoute, path: "/new", component: NewRunPage });
+const newRunRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/new",
+  validateSearch: parseNewRunSearch,
+  component: () => {
+    // useSearch は、validateSearch が除いた値も返す。読めない from を、黙って無視しないために使う
+    const search: Record<string, unknown> = { ...newRunRoute.useSearch() };
+    const { from } = parseNewRunSearch(search);
+    return <NewRunPage from={from} badFrom={from === undefined && search.from !== undefined} />;
+  },
+});
 const runRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs/$runId",

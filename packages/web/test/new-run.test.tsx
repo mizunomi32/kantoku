@@ -25,6 +25,7 @@ tasks:
     prompt: b
     agent: codex
 `;
+const FROM_RUN = `# 実行 r1 の記録から書き出したもの\n${YAML}`;
 const DRAFT = "kantoku.draft./repo";
 const SUBMIT = "kantoku.submit./repo";
 
@@ -33,6 +34,9 @@ function fakeDaemon() {
   const daemon = {
     scope: "full",
     repo: "/repo",
+    /** GET /api/runs/r1/config の応答と、呼ばれた数 */
+    config: () => Response.json({ config: FROM_RUN }) as Response | Promise<Response>,
+    configReads: 0,
     posts: [] as { path: string; key: string | null; token: string | null; body: unknown }[],
     registered: new Map<string, string>(),
     intercept: undefined as ((register: () => void) => Response | Promise<Response>) | undefined,
@@ -56,6 +60,10 @@ function fakeDaemon() {
     }
     if (pathname === "/api/health") {
       return Response.json({ ok: true, scope: daemon.scope, version: "1", repo: daemon.repo, pid: 1 });
+    }
+    if (/^\/api\/runs\/r[12]\/config$/.test(pathname)) {
+      daemon.configReads++;
+      return daemon.config();
     }
     if (pathname === "/api/runs") return Response.json({ runs: [] });
     return apiFailure(404, "run_not_found");
@@ -423,6 +431,317 @@ describe("下書き", () => {
     write(YAML);
     expect(screen.getByRole("alert").textContent).toContain("残せません");
     expect(editor().value).toBe(YAML);
+  });
+});
+
+describe("前の実行の内容を元に書く", () => {
+  const REPLACE = "前の実行の内容に替える（書きかけの内容は消える）";
+  const KEEP = "書きかけの内容を残す";
+
+  test("書きかけがなければ入れる。URL には残さず、読み直しても入れ直さない。始めるには、いつもの確認が要る", async () => {
+    const daemon = fakeDaemon();
+    const router = await open("/new?from=r1");
+    expect(editor().value).toBe(FROM_RUN);
+    expect(router.state.location.href).toBe("/new");
+    expect(window.localStorage.getItem(DRAFT)).toContain("実行 r1 の記録");
+    expect(screen.getAllByRole("status").map((e) => e.textContent)).toContainEqual(
+      expect.stringContaining("実行 r1 の内容を入れました"),
+    );
+    write(YAML);
+    await advance(100);
+    expect(editor().value).toBe(YAML);
+    expect(daemon.configReads).toBe(1);
+    expect(daemon.posts).toEqual([]);
+    const dialog = await ask();
+    expect(dialog.getByText(/費用がかかります/)).toBeDefined();
+    expect(daemon.posts).toEqual([]);
+  });
+
+  test("書きかけがあれば、替える前に選んでもらう", async () => {
+    window.localStorage.setItem(DRAFT, JSON.stringify({ config: "mine", concurrency: "5" }));
+    fakeDaemon();
+    const router = await open("/new?from=r1");
+    expect(editor().value).toBe("mine");
+    expect(screen.getByRole("alert").textContent).toContain("id: one");
+    press(KEEP);
+    await advance(0);
+    expect(editor().value).toBe("mine");
+    expect(concurrency().value).toBe("5");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.activeElement).toBe(editor());
+
+    await act(() => router.navigate({ to: "/new", search: { from: "r1" } }));
+    await advance(0);
+    press(REPLACE);
+    await advance(0);
+    expect(editor().value).toBe(FROM_RUN);
+    // 並列数は、書き出した内容に入っている
+    expect(concurrency().value).toBe("");
+    expect(router.state.location.href).toBe("/new");
+    expect(window.localStorage.getItem(DRAFT)).toBe(JSON.stringify({ config: FROM_RUN, concurrency: "" }));
+  });
+
+  const INSERT = "前の実行の内容を入れる";
+  const store = (config: string, concurrency = "") =>
+    window.localStorage.setItem(DRAFT, JSON.stringify({ config, concurrency }));
+  /** daemon に断られるまで進める */
+  const refuse = async (daemon: ReturnType<typeof fakeDaemon>) => {
+    daemon.intercept = () => apiFailure(400, "invalid_config", "tasks[0] の間違い");
+    await ask();
+    press("2 件のタスクを動かす");
+    await advance(100);
+    expect(document.body.textContent).toContain("tasks[0] の間違い");
+  };
+
+  test("並列数だけを書いてあっても、黙って消さない", async () => {
+    store("", "5");
+    fakeDaemon();
+    await open("/new?from=r1");
+    expect(concurrency().value).toBe("5");
+    expect(editor().value).toBe("");
+    expect(screen.getByRole("button", { name: REPLACE })).toBeDefined();
+  });
+
+  test("もう同じ内容なら、選ばせない", async () => {
+    store(FROM_RUN);
+    fakeDaemon();
+    const router = await open("/new?from=r1");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(editor().value).toBe(FROM_RUN);
+    expect(router.state.location.href).toBe("/new");
+  });
+
+  test("URL から消すときに、履歴を増やさない", async () => {
+    fakeDaemon();
+    const router = await open("/");
+    const { length } = router.history;
+    await act(() => router.navigate({ to: "/new", search: { from: "r1" } }));
+    await advance(0);
+    expect(router.state.location.href).toBe("/new");
+    expect(router.history.length).toBe(length + 1);
+    act(() => router.history.back());
+    await advance(0);
+    expect(router.state.location.pathname).toBe("/");
+  });
+
+  test.each<[string, () => Promise<void>]>([
+    ["手で空にした", async () => void write("")],
+    [
+      "ボタンで消した",
+      async () => {
+        press("書いた内容を消す…");
+        await advance(600);
+        press("消す");
+      },
+    ],
+  ])("選ぶ前に%sら、勝手には入れず、押したら入れる", async (_, erase) => {
+    store("mine");
+    fakeDaemon();
+    await open("/new?from=r1");
+    await erase();
+    await advance(100);
+    expect(editor().value).toBe("");
+    expect(window.localStorage.getItem(DRAFT)).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("いまは空です");
+    press(INSERT);
+    await advance(0);
+    expect(editor().value).toBe(FROM_RUN);
+    expect(document.activeElement).toBe(editor());
+  });
+
+  test("空にしてから「入れずに書く」を選んだら、入れない", async () => {
+    store("mine");
+    fakeDaemon();
+    const router = await open("/new?from=r1");
+    write("");
+    press("入れずに書く");
+    await advance(100);
+    expect(editor().value).toBe("");
+    expect(window.localStorage.getItem(DRAFT)).toBeNull();
+    expect(router.state.location.href).toBe("/new");
+  });
+
+  test("選ばずに書きかけのほうを始めたら、前の実行の内容を、次の下書きとして残さない", async () => {
+    store(YAML);
+    const daemon = fakeDaemon();
+    await open("/new?from=r1");
+    await ask();
+    press("2 件のタスクを動かす");
+    await advance(100);
+    expect(daemon.posts).toHaveLength(1);
+    expect(window.localStorage.getItem(DRAFT)).toBeNull();
+  });
+
+  test("内容を替えたら、前の内容について断られた知らせを消す", async () => {
+    const daemon = fakeDaemon();
+    const router = await open();
+    write(YAML);
+    await refuse(daemon);
+    // 手で直している間は、見ながら直せるように残す
+    write(`${YAML}# 直した`);
+    expect(document.body.textContent).toContain("tasks[0] の間違い");
+    await act(() => router.navigate({ to: "/new", search: { from: "r1" } }));
+    await advance(0);
+    expect(document.body.textContent).toContain("tasks[0] の間違い");
+    press(REPLACE);
+    await advance(0);
+    expect(document.body.textContent).not.toContain("tasks[0] の間違い");
+  });
+
+  test("送る前に分かった間違いも、内容を替えたら消す", async () => {
+    fakeDaemon();
+    const router = await open();
+    write("tasks: []");
+    press("実行を始める…");
+    expect(editor().getAttribute("aria-invalid")).toBe("true");
+    await act(() => router.navigate({ to: "/new", search: { from: "r1" } }));
+    await advance(0);
+    press(REPLACE);
+    await advance(0);
+    expect(editor().getAttribute("aria-invalid")).toBe("false");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("ほかのタブの内容に替えても、断られた知らせを消す", async () => {
+    const daemon = fakeDaemon();
+    await open();
+    write(YAML);
+    await refuse(daemon);
+    store("theirs");
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key: DRAFT })));
+    expect(document.body.textContent).toContain("tasks[0] の間違い");
+    press("ほかのタブの内容に替える（この画面の内容は消える）");
+    await advance(0);
+    expect(editor().value).toBe("theirs");
+    expect(document.body.textContent).not.toContain("tasks[0] の間違い");
+  });
+
+  test("結果の分からない要求の知らせは、内容を替えても残す", async () => {
+    const daemon = fakeDaemon();
+    daemon.intercept = lost;
+    const router = await open();
+    write(YAML);
+    await ask();
+    press("2 件のタスクを動かす");
+    await advance(10_000);
+    await act(() => router.navigate({ to: "/new", search: { from: "r1" } }));
+    await advance(0);
+    press(REPLACE);
+    await advance(0);
+    expect(editor().value).toBe(FROM_RUN);
+    expect(screen.getByRole("button", { name: "同じ要求を送り直す" })).toBeDefined();
+    expect(window.sessionStorage.getItem(SUBMIT)).toContain("id: one");
+  });
+
+  test("送っている間は、結果が出るまで替えさせない", async () => {
+    const daemon = fakeDaemon();
+    let answer: ((res: Response) => void) | undefined;
+    daemon.intercept = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const router = await open();
+    write(YAML);
+    await ask();
+    press("2 件のタスクを動かす");
+    await advance(0);
+    await act(() => router.navigate({ to: "/new", search: { from: "r1" } }));
+    await advance(0);
+    expect(screen.queryByRole("button", { name: REPLACE })).toBeNull();
+    answer?.(apiFailure(400, "invalid_config"));
+    await advance(100);
+    expect(editor().value).toBe(YAML);
+    expect(screen.getByRole("button", { name: REPLACE })).toBeDefined();
+  });
+
+  test("読み直しても、フォーカスの行き場をなくさない", async () => {
+    const daemon = fakeDaemon();
+    const { config } = daemon;
+    daemon.config = lost;
+    await open("/new?from=r1");
+    await advance(3000);
+    const retry = () => screen.getByRole("button", { name: "もう一度読み込む" });
+    retry().focus();
+    press("もう一度読み込む");
+    await advance(3000);
+    // また失敗した。フォーカスは、知らせの入れ物にある
+    expect(document.activeElement?.contains(retry())).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+    daemon.config = config;
+    retry().focus();
+    press("もう一度読み込む");
+    await advance(100);
+    expect(editor().value).toBe(FROM_RUN);
+    expect(document.activeElement).toBe(editor());
+  });
+
+  test("別の実行に替えたら、前の実行の知らせの続きにしない", async () => {
+    store("mine");
+    fakeDaemon();
+    // r2 は、もう読んであるので、読み込み中の表示をはさまない
+    const router = await open("/new?from=r2");
+    await act(() => router.navigate({ to: "/new", search: { from: "r1" } }));
+    await advance(0);
+    const details = () => screen.getByText("前の実行の内容").closest("details") as HTMLDetailsElement;
+    details().open = true;
+    await act(() => router.navigate({ to: "/new", search: { from: "r2" } }));
+    await advance(0);
+    expect(screen.getByRole("alert").textContent).toContain("実行 r2");
+    expect(details().open).toBe(false);
+  });
+
+  test.each(["from=123", "from=%5B%22r1%22%5D", "from=r1&from=r2", "from="])(
+    "読めない from (%s) は、黙って無視しない",
+    async (search) => {
+      const daemon = fakeDaemon();
+      await open(`/new?${search}`);
+      expect(screen.getByRole("alert").textContent).toContain("リンクが正しくありません");
+      expect(daemon.configReads).toBe(0);
+      expect(editor().value).toBe("");
+    },
+  );
+
+  test("読み込みを待つ間に書いたものも、ほかのタブが置いたものも、黙って上書きしない", async () => {
+    const daemon = fakeDaemon();
+    let answer: ((res: Response) => void) | undefined;
+    daemon.config = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const router = await open("/new?from=r1");
+    write("typed");
+    answer?.(Response.json({ config: FROM_RUN }));
+    await advance(100);
+    expect(editor().value).toBe("typed");
+    expect(screen.getByRole("button", { name: REPLACE })).toBeDefined();
+    // イベントの届いていない、ほかのタブの内容
+    const theirs = JSON.stringify({ config: "theirs", concurrency: "" });
+    window.localStorage.setItem(DRAFT, theirs);
+    press(REPLACE);
+    await advance(0);
+    expect(window.localStorage.getItem(DRAFT)).toBe(theirs);
+    expect(screen.getByRole("alert").textContent).toContain("theirs");
+    expect(router.state.location.href).toBe("/new");
+  });
+
+  test("書き出せない実行では、理由を出し、書いた内容には触れない", async () => {
+    window.localStorage.setItem(DRAFT, JSON.stringify({ config: "mine", concurrency: "" }));
+    const daemon = fakeDaemon();
+    daemon.config = () => apiFailure(409, "config_unavailable", "前の版の<b>実行</b>です");
+    await open("/new?from=r1");
+    const alert = screen.getByRole("alert").textContent;
+    expect(alert).toContain("実行 r1 の内容を読めませんでした");
+    expect(alert).toContain("前の版の<b>実行</b>です");
+    expect(screen.queryByRole("button", { name: "もう一度読み込む" })).toBeNull();
+    expect(editor().value).toBe("mine");
+  });
+
+  test("参照用のトークンでは、読みに行かない", async () => {
+    const daemon = fakeDaemon();
+    daemon.scope = "read";
+    await open("/new?from=r1");
+    expect(screen.getByText(/実行の開始\s*はできません/)).toBeDefined();
+    expect(daemon.configReads).toBe(0);
   });
 });
 
