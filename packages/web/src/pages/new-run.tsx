@@ -104,7 +104,8 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
   /** 元の実行の内容を扱い終えた。読み直したときに、もう一度入れようとしないよう、URL からも消す */
   const settle = (runId?: string) => {
     setFilledFrom(runId);
-    setTouched(false);
+    // 入れないと選んだら、触ったのと同じ。URL から消えるまでの間に、空だからといって入れない
+    setTouched(runId === undefined);
     void navigate({ to: "/new", search: {}, replace: true });
   };
 
@@ -330,7 +331,11 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
             setAsking(undefined);
             focusBack();
           }}
-          onConfirm={() => void follow(submits.start(repo, asking.content))}
+          onConfirm={() => {
+            // 始まると下書きは空になる。そこへ、選んでいない前の実行の内容を入れない
+            setTouched(true);
+            void follow(submits.start(repo, asking.content));
+          }}
         />
       )}
       {erasing && (

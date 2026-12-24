@@ -549,6 +549,29 @@ describe("前の実行の内容を元に書く", () => {
     expect(document.activeElement).toBe(editor());
   });
 
+  test("空にしてから「入れずに書く」を選んだら、入れない", async () => {
+    store("mine");
+    fakeDaemon();
+    const router = await open("/new?from=r1");
+    write("");
+    press("入れずに書く");
+    await advance(100);
+    expect(editor().value).toBe("");
+    expect(window.localStorage.getItem(DRAFT)).toBeNull();
+    expect(router.state.location.href).toBe("/new");
+  });
+
+  test("選ばずに書きかけのほうを始めたら、前の実行の内容を、次の下書きとして残さない", async () => {
+    store(YAML);
+    const daemon = fakeDaemon();
+    await open("/new?from=r1");
+    await ask();
+    press("2 件のタスクを動かす");
+    await advance(100);
+    expect(daemon.posts).toHaveLength(1);
+    expect(window.localStorage.getItem(DRAFT)).toBeNull();
+  });
+
   test("内容を替えたら、前の内容について断られた知らせを消す", async () => {
     const daemon = fakeDaemon();
     const router = await open();
