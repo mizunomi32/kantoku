@@ -153,6 +153,7 @@ describe("git", () => {
         /^リポジトリにコミットがまだありません.*もう一度実行してください$/,
       );
     }
+    expect(await messageOf("HEAD~1")).toMatch(/もう一度実行してください$/);
     // 最初のコミットを作っても、base の名前が違うままなら、また失敗する
     expect(await messageOf("develop")).toMatch(
       /^リポジトリにコミットがまだありません.*いまのブランチは main で、base の develop とは違います/,
@@ -175,6 +176,23 @@ describe("git", () => {
 
   test("ブランチのファイルが壊れているのを、コミットがまだないことにしない", async () => {
     await writeFile(path.join(repo, ".git", "refs", "heads", "main"), "");
+    for (const ref of ["HEAD", "main"]) {
+      await expect(resolveCommit(repo, ref)).rejects.toThrow("Needed a single revision");
+    }
+  });
+
+  test.each([
+    ["まとめたファイルが空", "packed-refs", ""],
+    ["まとめたファイルがない", "packed-refs", undefined],
+    ["ブランチのファイルがない", "refs/heads/main", undefined],
+  ])("ブランチが失われたリポジトリ (%s) を、コミットがまだないことにしない", async (_, file, text) => {
+    // git は、これらを警告なしに、まだコミットのないブランチとして扱う。
+    // ここで最初のコミットを勧めると、元のコミットを見失わせる
+    if (file === "packed-refs") await git(repo, ["pack-refs", "--all"]);
+    else await git(repo, ["branch", "other"]);
+    const target = path.join(repo, ".git", file);
+    if (text === undefined) await rm(target);
+    else await writeFile(target, text);
     for (const ref of ["HEAD", "main"]) {
       await expect(resolveCommit(repo, ref)).rejects.toThrow("Needed a single revision");
     }

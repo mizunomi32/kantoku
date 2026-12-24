@@ -147,9 +147,17 @@ async function firstCommitHint(repo: string, ref: string): Promise<string | unde
     return stdout;
   };
   await refs(head);
+  // ブランチのファイルが失われても、git はまだコミットのないブランチとして扱い、警告もしない。
+  // 履歴が残っていれば、前にはコミットがあった
+  const hadCommits = await git(repo, ["reflog", "exists", head]).then(
+    () => true,
+    () => false,
+  );
+  if (hadCommits) return undefined;
   const current = ["HEAD", "@", branch, `heads/${branch}`, head].includes(ref);
   if (!(await refs("--count=1"))) {
-    const other = current ? "" : `（いまのブランチは ${branch} で、base の ${ref} とは違います）`;
+    const other =
+      current || /[~^:@]/.test(ref) ? "" : `（いまのブランチは ${branch} で、base の ${ref} とは違います）`;
     return `リポジトリにコミットがまだありません。worktree の起点にするので、最初のコミットを作ってから、もう一度実行してください${other}`;
   }
   if (!current) return undefined;
