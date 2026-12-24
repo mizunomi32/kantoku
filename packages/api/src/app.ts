@@ -361,6 +361,8 @@ export function createApp(deps: ApiDeps) {
     // 記録に残した設定を、タスクファイルの YAML にして返す。前の実行を元に、新しいタスクファイルを書き始めるためのもの。
     // エージェントの設定や引数には、実行の詳細に出さないものも入るので、GET でも、参照用のトークンでは断る
     .get("/runs/:runId/config", (c) => {
+      // 秘密が入っているかもしれないので、ブラウザのキャッシュに残さない
+      c.header("cache-control", "no-store");
       if (c.get("scope") !== "full") {
         return c.json(
           apiError(

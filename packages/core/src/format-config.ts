@@ -12,11 +12,12 @@ const tooLarge = () =>
 
 /**
  * そのまま書くと、見えないか、読むときに変わるかもしれない文字。改行とタブを除く制御文字、文字の向きを変える文字、
- * 行の区切り、BOM、片方だけのサロゲート。どれも \uXXXX の形で書ける
+ * 幅のない空白、行の区切り、BOM、片方だけのサロゲート。どれも \uXXXX の形で書ける。
+ * 絵文字などをつなぐ文字 (U+200C と U+200D) は、そのまま書く
  */
 const ODD =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: 制御文字を見つけるため
-  /[\0-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]|\p{Cs}/gu;
+  /[\0-\x08\x0b-\x1f\x7f-\x9f\xad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]|\p{Cs}/gu;
 
 /** 二重引用符で書く文字列か。空白だけのものは、行ごとに書く形 (|) だと、yaml が元と違う内容を書くことがある */
 const needsQuotes = (text: string) => text.search(ODD) >= 0 || text.trim() === "";
@@ -114,9 +115,9 @@ export function formatConfig(config: RunConfig, comment?: string): string {
     },
   });
   if (comment) doc.commentBefore = comment.replace(/^/gm, " ");
-  // 長い行を折り返さない
+  // 長い行を折り返さない。二重引用符の文字列も複数の行に分けない (yaml が、空白だけの行を落とすことがある)
   const text = doc
-    .toString({ lineWidth: 0 })
+    .toString({ lineWidth: 0, doubleQuotedMinMultiLineLength: Number.POSITIVE_INFINITY })
     .replace(ODD, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
   if (Buffer.byteLength(text) > MAX_FORMATTED_CONFIG_BYTES) throw tooLarge();
   // 黙って違う動かし方にならないよう、読み直して確かめる

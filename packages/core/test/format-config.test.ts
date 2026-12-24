@@ -26,6 +26,8 @@ function random(seed: number) {
 }
 
 const ODD_STRINGS = [
+  // yaml が複数の行に分けて書くと、空白だけの行が落ちるもの
+  "\t\u0001\u0001\n \n\u0001\r\n\u0001\r\n",
   "yes",
   "null",
   "~",
@@ -200,9 +202,10 @@ tasks:
 
   test("制御文字や文字の向きを変える文字は、見える形で書く", () => {
     const original = parseConfig(YAML, "/repo");
-    const text = formatConfig({ ...original, base: "a\u202eb\u2028c\u0085d" });
-    expect(text).not.toMatch(/[\u202e\u2028\u0085]/);
-    expect((parse(text) as { base: string }).base).toBe("a\u202eb\u2028c\u0085d");
+    const text = formatConfig({ ...original, base: "a\u202eb\u2028c\u0085d\u200be👩\u200d💻" });
+    expect(text).not.toMatch(/[\u202e\u2028\u0085\u200b]/);
+    expect(text).toContain("👩\u200d💻");
+    expect((parse(text) as { base: string }).base).toBe("a\u202eb\u2028c\u0085d\u200be👩\u200d💻");
   });
 
   test("同じ設定に戻せないなら断る", () => {

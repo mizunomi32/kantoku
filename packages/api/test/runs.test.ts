@@ -290,6 +290,7 @@ describe("POST /api/runs/:runId/rerun", () => {
 describe("GET /api/runs/:runId/config", () => {
   const get = async (runId: string) => {
     const res = await app().request(`/api/runs/${runId}/config`, { headers: auth });
+    expect(res.headers.get("cache-control")).toBe("no-store");
     return { status: res.status, body: (await res.json()) as { config: string; error?: object } };
   };
 
