@@ -20,6 +20,13 @@ import { shellCommand } from "../text/shell.ts";
 const OPEN_FILE_LINES = 300;
 const OPEN_TOTAL_LINES = 1500;
 
+/** 名前の変更を、探し切れていない理由 */
+const RENAMES_TEXT: Record<NonNullable<Diff["renames"]>, string> = {
+  exact: "大きいファイルがあるので、名前の変更は、中身が同じものだけを探しています。",
+  some: "削除と追加が多すぎるので、中身も変わった名前の変更は、一部しか探していません。",
+  none: "変更が多すぎるか、時間が足りないので、名前の変更を探していません。",
+};
+
 /** 初めから開いておくファイル。大きいものと、中身を出せないものは閉じておく */
 function initiallyOpen({ files }: Diff): Set<string> {
   const open = new Set<string>();
@@ -162,16 +169,12 @@ function DiffView({
       {error && !busy && (
         <ErrorNotice title="読み直せませんでした（下は、前に読めた内容です）" error={error} />
       )}
-      {diff.renames &&
-        files.some((f) => f.status === "added") &&
-        files.some((f) => f.status === "deleted") && (
-          <p className="hint">
-            {diff.renames === "exact"
-              ? "大きいファイルがあるので、名前の変更は、中身が同じものだけを探しています。"
-              : "変更が多すぎるか、時間が足りないので、名前の変更を探していません。"}
-            ほかの名前の変更は、削除と追加として出ています
-          </p>
-        )}
+      {diff.renames && (
+        <p className="hint">
+          {RENAMES_TEXT[diff.renames]}
+          ほかの名前の変更は、削除と追加として出ています
+        </p>
+      )}
       <ul className="diff-files">
         {files.map((file, i) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: 並びは変わらない

@@ -108,6 +108,12 @@ test("実行の詳細のタスクから開き、ファイルごとの変更を�
   expect(text()).toContain("+y.ts の後");
 });
 
+test("量の集計だけに失敗したタスクでも、コミットがあれば、変更を見られる", async () => {
+  await open("/runs/r1", () => Response.json({ diff: diffOf([file("x.ts")]) }), { diff: undefined as never });
+  fireEvent.click(await screen.findByRole("link", { name: "変更を見る" }));
+  await button("x.ts");
+});
+
 test.each<[string, Partial<Task>]>([
   ["変更のない", { diff: { commits: 0, files: 0, insertions: 0, deletions: 0 } }],
   ["コミットの記録がない", { commit: undefined as never }],
@@ -224,6 +230,12 @@ test("数えていないファイルと、名前の変更を探していない�
   await button("a");
   expect(text()).toContain("+1,234 -5（大きすぎて比べていない 1 ファイルの行数は、入っていません）");
   expect(text()).toContain("名前の変更は、中身が同じものだけを探しています");
+  cleanup();
+  // 出しているファイルに、追加と削除の両方がなくても伝える
+  const some = diffOf([file("a", { status: "added" })], { totalFiles: 1200, renames: "some" });
+  await open(PAGE, () => Response.json({ diff: some }));
+  await button("a");
+  expect(text()).toContain("中身も変わった名前の変更は、一部しか探していません");
 });
 
 test("見えない文字を、見える形にする。絵文字は崩さない", async () => {
