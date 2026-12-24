@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { parse as parseYaml } from "yaml";
 import { z } from "zod";
+import { parseYaml } from "./yaml.ts";
 
 /** 時間上限の最大 (1 週間)。Node.js のタイマーは約 24.8 日までしか待てない */
 export const MAX_TIMEOUT_MINUTES = 7 * 24 * 60;
