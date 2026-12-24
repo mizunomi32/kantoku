@@ -101,7 +101,7 @@ export async function planRerun(
     const missing = e.stderr.includes("Needed a single revision");
     throw new RerunError(
       "base_not_found",
-      `元の実行のベース ${JSON.stringify(config.base)} をコミットとして解決できないので、再実行できません${missing ? "（消したか、名前を変えたのかもしれません）" : ""}: ${e.stderr.trim() || e.message}`,
+      `元の実行のベース ${JSON.stringify(config.base)} をコミットとして解決できないので、再実行できません${missing ? "（消したか、名前を変えたか、いまのブランチにまだコミットがないのかもしれません）" : ""}: ${e.stderr.trim() || e.message}`,
       e,
     );
   }

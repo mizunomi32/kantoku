@@ -38,6 +38,9 @@ jobs:
       - run: pnpm build
       - run: pnpm exec playwright install --with-deps --only-shell chromium
       - run: pnpm test:e2e
+      # 時間切れで止まった Playwright は、記録を書き終える前に終わる
+      - run: sleep 15
+        if: failure()
       # trace にはトークンの入った URL も残るが、テストごとの daemon のもので、もう使えない
       - uses: actions/upload-artifact@v7
         if: failure()
