@@ -76,10 +76,10 @@ core: タスクごとに
 - 最初は CLI をサブプロセスとして起動する。承認フローなど細かい制御が必要になったら Claude Agent SDK に移行する
 - 無人で動かすため、権限は必要な範囲に絞る（Claude Code は `--permission-mode` と `--allowed-tools`、Codex は `--sandbox workspace-write`）
 - プロンプト（再試行に添える検証の出力を含む）は、`claude` と `codex` には標準入力で、`command` には環境変数 `KANTOKU_PROMPT` で渡す。コマンドラインの引数は、同じマシンのほかの利用者にも `ps` や `/proc/<pid>/cmdline` で見え、Linux では 1 つが 128 KiB までしか入らない
-  - Claude Code は、`-p` でプロンプトの引数がなければ、標準入力の全体をプロンプトにする（[文書](https://code.claude.com/docs/en/headless)。上限は 10 MB）。Codex は、プロンプトの引数を `-` にすると標準入力から読む（[文書](https://learn.chatgpt.com/docs/non-interactive-mode)。ソースコードでは、引数でも標準入力でも上限は 1,048,576 文字）
+  - Claude Code は、`-p` でプロンプトの引数がなければ、標準入力の全体をプロンプトにする（[文書](https://code.claude.com/docs/en/errors)。上限は [10 MB](https://code.claude.com/docs/en/headless)）。Codex は、プロンプトの引数を `-` にすると標準入力から読む（[文書](https://learn.chatgpt.com/docs/non-interactive-mode)。ソースコードでは、引数でも標準入力でも上限は 1,048,576 文字）
   - 引数に残るもの: モデル名、権限の設定、予算、`extraArgs`、worktree と最終メッセージのファイルのパス（実行 ID とタスク ID が入る）、`command` の `run`、検証コマンド
   - `run` と検証コマンドは `/bin/sh -c <コマンド>` のまま動かし、隠さない。環境変数で渡して `eval` すると、エラーの文（dash では `eval:` が付く）と、シェルが最後のコマンドに置き換わるか（bash）が変わり、ファイルから読ませると `$0` も変わる。隠しても、そこから起動したプログラムの引数は見える
-  - 標準入力は、起動したらすぐに、プロセスの ID を記録するより先に書いて閉じる（DB のロック待ちで遅れると、入力が 3 秒来ない Claude Code は待つのをやめる）。読まずに終わったエージェントへの書き込みの失敗（`EPIPE`）は無視し、結果は終わり方と出力だけで決める。書き終える前に kantoku が落ちると、エージェントには途中までのプロンプトが届く
+  - 標準入力は、起動したらすぐに、プロセスの ID を記録するより先に書いて閉じる（DB のロック待ちで遅れると、入力が 3 秒来ない Claude Code は待つのをやめる）。読まずに終わったエージェントへの書き込みの失敗（`EPIPE`）は無視し、結果は終わり方と出力だけで決める。標準入力はソケットなので、`/dev/stdin` を開くプログラムは読めない（`claude` や `codex` を自作のスクリプトで包むときは、記述子 0 から読む）。書き終える前に kantoku が落ちると、エージェントには途中までのプロンプトが届く
 
 ### 制御
 
