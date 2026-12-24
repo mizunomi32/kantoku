@@ -173,7 +173,18 @@ test.describe("新しい実行", () => {
     await page.reload();
     await expect(editor).toHaveValue(yaml("nobody"));
 
+    // ほかのタブが書き替えた下書きは、選ぶまで上書きしない (同じタブで書くと、イベントは届かない)
+    await page.evaluate(() => {
+      for (const key of Object.keys(localStorage)) {
+        localStorage.setItem(key, JSON.stringify({ config: `theirs ${"x".repeat(200)}`, concurrency: "" }));
+      }
+    });
     await editor.fill(yaml("command"));
+    await expect(page.getByRole("alert")).toContainText("ほかのタブで、下書きが変わりました");
+    await press(page.getByText("ほかのタブの内容", { exact: true }));
+    await checkLooks(page);
+    await press(page.getByRole("button", { name: "この画面の内容を残す（ほかのタブの内容を上書き）" }));
+    await expect(editor).toBeFocused();
     await press(start);
     await confirm(page, "この内容で始めますか", "やめる", "1 件のタスクを動かす", press);
     await expect(heading).toContainText("実行 2");

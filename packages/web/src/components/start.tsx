@@ -66,6 +66,7 @@ export function UnknownStart({
   container,
   onResend,
   onForget,
+  children,
 }: {
   what: string;
   /** 始まるタスクの数。分からなければ undefined */
@@ -75,6 +76,8 @@ export function UnknownStart({
   /** なければ、操作のボタンを出さない */
   onResend: (() => void) | undefined;
   onForget: () => void;
+  /** ほかに伝えること */
+  children?: ReactNode;
 }) {
   return (
     <ErrorNotice title={`${what}が始まったか、分かりません`} error={error}>
@@ -94,6 +97,7 @@ export function UnknownStart({
         daemon を起動し直すと URL が変わることがあり、新しい URL の画面には、この知らせは出ません。
         <code>kantoku web</code> の新しい URL を開き、もう一度動かす前に、一覧を確かめてください。
       </p>
+      {children}
       {onResend && (
         <div className="notice-buttons">
           <ActionButton container={container} onPress={onResend}>

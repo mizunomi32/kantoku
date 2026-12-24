@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { MAX_CONCURRENCY as CORE_MAX_CONCURRENCY, parseConfig } from "../../core/src/config.ts";
 import { resetActions } from "../src/api/actions.ts";
-import { START_ATTEMPTS } from "../src/api/start-once.ts";
+import { OnceStarter, START_ATTEMPTS } from "../src/api/start-once.ts";
 import { App } from "../src/app.tsx";
 import { MAX_BODY_BYTES, MAX_CONCURRENCY } from "../src/pages/new-run.tsx";
 import { createAppRouter } from "../src/router.tsx";
@@ -33,7 +33,7 @@ function fakeDaemon() {
   const daemon = {
     scope: "full",
     repo: "/repo",
-    posts: [] as { path: string; key: string | null; body: unknown }[],
+    posts: [] as { path: string; key: string | null; token: string | null; body: unknown }[],
     registered: new Map<string, string>(),
     intercept: undefined as ((register: () => void) => Response | Promise<Response>) | undefined,
   };
@@ -41,7 +41,12 @@ function fakeDaemon() {
     const { pathname } = new URL(url, "http://localhost");
     if (init.method === "POST") {
       const key = headers.get("Idempotency-Key") ?? "";
-      daemon.posts.push({ path: pathname, key, body: JSON.parse(String(init.body)) });
+      daemon.posts.push({
+        path: pathname,
+        key,
+        token: headers.get("Authorization"),
+        body: JSON.parse(String(init.body)),
+      });
       const accept = () => {
         const runId = daemon.registered.get(key) ?? `new${daemon.registered.size + 1}`;
         daemon.registered.set(key, runId);
@@ -124,12 +129,27 @@ test("画面で使う上限は、API と core のものと同じ", () => {
 test.each([YAML, "tasks: [{ id: a, prompt: x }]"])(
   "確認で見せるタスクとエージェントは、daemon が動かすものと同じ",
   (text) => {
-    const { tasks, base } = parseConfig(text, "/repo");
+    const { tasks, base, concurrency } = parseConfig(text, "/repo");
     const plan = readPlan(text);
     expect(plan.tasks).toEqual(tasks.map(({ id, agent }) => ({ id, agent })));
     expect(plan.base).toBe(base);
+    expect(plan.concurrency).toBe(concurrency);
   },
 );
+
+test("長い内容でも、確かめる手間が 2 乗で増えない。確認に並べる数にも上限がある", async () => {
+  // 重なったキーは、短ければここで見つけ、長ければ daemon に任せる
+  const repeated = "x: 1\nx: 2\ntasks: [{ id: a, prompt: x }]\n";
+  expect(() => readPlan(repeated)).toThrow(/YAML を読めません/);
+  expect(readPlan(`${repeated}#${" ".repeat(20_000)}`).tasks).toHaveLength(1);
+  fakeDaemon();
+  await open();
+  write(`tasks: [${Array.from({ length: 203 }, (_, i) => `{ id: t${i} }`).join(", ")}]`);
+  const dialog = await ask();
+  expect(dialog.getAllByRole("listitem")).toHaveLength(200);
+  expect(dialog.getByText("ほかに 3 件")).toBeDefined();
+  expect(dialog.getByRole("button", { name: "203 件のタスクを動かす" })).toBeDefined();
+});
 
 test("費用と動かすタスクを確かめてから送り、始まった実行に移る。下書きは消える", async () => {
   const daemon = fakeDaemon();
@@ -153,6 +173,7 @@ test("費用と動かすタスクを確かめてから送り、始まった実�
     {
       path: "/api/runs",
       key: expect.stringMatching(/^[0-9a-f]{32}$/),
+      token: "Bearer good-token",
       body: { config: YAML, concurrency: 2 },
     },
   ]);
@@ -290,6 +311,78 @@ describe("下書き", () => {
     expect(window.localStorage.getItem(DRAFT)).toBe(newer);
   });
 
+  /** 別のタブが置き、storage のイベントが届いた */
+  const elsewhere = (value: string | null, event = true) => {
+    if (value === null) window.localStorage.removeItem(DRAFT);
+    else window.localStorage.setItem(DRAFT, value);
+    if (event) act(() => void window.dispatchEvent(new StorageEvent("storage", { key: DRAFT })));
+  };
+  const saved = (config: string) => JSON.stringify({ config, concurrency: "" });
+  const KEEP = "この画面の内容を残す（ほかのタブの内容を上書き）";
+  const TAKE = "ほかのタブの内容に替える（この画面の内容は消える）";
+
+  test("ほかのタブが書いた下書きを、黙って上書きしない。選ぶまで、どちらも残す", async () => {
+    fakeDaemon();
+    await open();
+    // イベントが届く前に書いても、書く前に比べて気付く
+    elsewhere(saved("long <img src=x>"), false);
+    write("a");
+    write("ab");
+    expect(window.localStorage.getItem(DRAFT)).toBe(saved("long <img src=x>"));
+    expect(editor().value).toBe("ab");
+    expect(screen.getByRole("alert").textContent).toContain("long <img src=x>");
+    expect(document.querySelector("img")).toBeNull();
+    expect(screen.queryByRole("button", { name: "書いた内容を消す…" })).toBeNull();
+    press(TAKE);
+    expect(editor().value).toBe("long <img src=x>");
+    expect(screen.queryByRole("alert")).toBeNull();
+    write("long2");
+    expect(window.localStorage.getItem(DRAFT)).toBe(saved("long2"));
+  });
+
+  test("この画面の内容を残すと上書きする。見せたあとで変わっていれば、もう一度選んでもらう", async () => {
+    fakeDaemon();
+    await open();
+    write("mine");
+    elsewhere(saved("theirs"));
+    expect(screen.getByRole("alert").textContent).toContain("theirs");
+    elsewhere(saved("theirs, more"), false);
+    press(KEEP);
+    expect(window.localStorage.getItem(DRAFT)).toBe(saved("theirs, more"));
+    expect(screen.getByRole("alert").textContent).toContain("theirs, more");
+    press(KEEP);
+    expect(window.localStorage.getItem(DRAFT)).toBe(saved("mine"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.activeElement).toBe(editor());
+  });
+
+  test("空の画面には、ほかのタブの下書きを出す。ほかのタブで消えたら、勝手に置き直さない", async () => {
+    fakeDaemon();
+    await open();
+    elsewhere(saved("theirs"));
+    expect(editor().value).toBe("theirs");
+    elsewhere(null);
+    write("theirs!");
+    expect(window.localStorage.getItem(DRAFT)).toBeNull();
+    expect(editor().value).toBe("theirs!");
+    expect(screen.getByRole("alert").textContent).toContain("下書きは空です");
+    press(KEEP);
+    expect(window.localStorage.getItem(DRAFT)).toBe(saved("theirs!"));
+  });
+
+  test("置けていない内容も、画面を移っただけでは失わない", async () => {
+    fakeDaemon();
+    const router = await open();
+    write("mine");
+    elsewhere(saved("theirs"));
+    await act(() => router.navigate({ to: "/" }));
+    await advance(0);
+    await act(() => router.navigate({ to: "/new" }));
+    await advance(0);
+    expect(editor().value).toBe("mine");
+    expect(screen.getByRole("button", { name: KEEP })).toBeDefined();
+  });
+
   test("残せなければ、そう伝える", async () => {
     fakeDaemon();
     await open();
@@ -321,6 +414,90 @@ describe("二重に始めない", () => {
     expect(router.state.location.pathname).toBe("/runs/new1");
   });
 
+  test("送るのは、確認で見せた内容。確認を開いたあとで変わった下書きではない", async () => {
+    const daemon = fakeDaemon();
+    await open();
+    write(YAML);
+    write("2", concurrency());
+    await ask();
+    write("tasks: [{ id: other, prompt: x }]");
+    write("9", concurrency());
+    press("2 件のタスクを動かす");
+    await advance(100);
+    expect(daemon.posts.map((p) => p.body)).toEqual([{ config: YAML, concurrency: 2 }]);
+    expect(window.localStorage.getItem(DRAFT)).toContain("other");
+  });
+
+  test.each([
+    ["別の daemon のリンクを開いたとき", () => session.accept("other-token")],
+    [
+      "トークンが断られ、別のものを入力したとき",
+      () => {
+        session.reject("good-token");
+        session.accept("other-token", true);
+      },
+    ],
+    ["トークンが断られたままのとき", () => session.reject("good-token")],
+  ])("送り直すまでに%sは、送らずに、分からないと伝える", async (_, change) => {
+    const daemon = fakeDaemon();
+    daemon.intercept = lost;
+    await open();
+    write(YAML);
+    await ask();
+    press("2 件のタスクを動かす");
+    await advance(0);
+    expect(daemon.posts).toHaveLength(1);
+    daemon.intercept = undefined;
+    act(change);
+    await advance(5000);
+    expect(daemon.posts).toHaveLength(1);
+    expect(daemon.registered.size).toBe(0);
+    expect(window.localStorage.getItem(DRAFT)).toContain("id: one");
+    if (session.state.token === undefined) act(() => session.accept("other-token", true));
+    await advance(0);
+    const alert = screen.getByRole("alert").textContent;
+    expect(alert).toContain("トークンが替わりました");
+    expect(alert).toContain("別のマシンに替えたときは");
+  });
+
+  test("要求を組み立てている間にトークンが替わっても、確認したときのトークンで送る", async () => {
+    const sent = stubFetch(() => Response.json({}));
+    const starter = new OnceStarter<object>({
+      name: "test",
+      what: "実行",
+      parse: () => ({}),
+      post: async (_id, _request, { fetch }) => {
+        await Promise.resolve();
+        await fetch("/api/runs", { method: "POST" });
+        return "new1";
+      },
+    });
+    const started = starter.start("id", {});
+    session.accept("other-token");
+    expect(await started).toBe("new1");
+    expect(sent.map((r) => r.headers.get("Authorization"))).toEqual(["Bearer good-token"]);
+  });
+
+  test("確認したときのトークンで送る。答えが届く前に替わっても、受け付けられたものは始まったと伝える", async () => {
+    const daemon = fakeDaemon();
+    let answer: ((res: Response) => void) | undefined;
+    daemon.intercept = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    await open();
+    write(YAML);
+    await ask();
+    press("2 件のタスクを動かす");
+    act(() => session.accept("other-token"));
+    await advance(0);
+    expect(daemon.posts.map((p) => p.token)).toEqual(["Bearer good-token"]);
+    answer?.(Response.json({ runId: "new1" }, { status: 202 }));
+    await advance(5000);
+    expect(daemon.posts).toHaveLength(1);
+    expect(screen.getByRole("link", { name: "new1" })).toBeDefined();
+  });
+
   test("分からないままなら、読み直しても忘れない。書き直していても、確かめるのは前に送った内容", async () => {
     const daemon = fakeDaemon();
     daemon.intercept = lost;
@@ -334,6 +511,11 @@ describe("二重に始めない", () => {
     const alert = screen.getByRole("alert").textContent;
     expect(alert).toContain("実行が始まったか、分かりません");
     expect(alert).toContain("2 件のタスク");
+    expect(alert).toContain("いま欄に書いてある内容ではありません");
+    // 送り直すための内容が残っているので、消したと言うボタンは出さず、残ることを伝える
+    expect(window.sessionStorage.getItem(SUBMIT)).toContain("id: one");
+    expect(alert).toMatch(/前に送った内容は.*このタブに残ります/);
+    expect(screen.queryByRole("button", { name: "書いた内容を消す…" })).toBeNull();
     // 別の実行は、始められない。並列数の欄の Enter でも
     expect(screen.queryByRole("button", { name: "実行を始める…" })).toBeNull();
     const next = `${YAML}  - id: three\n    prompt: c\n`;
@@ -378,6 +560,7 @@ describe("二重に始めない", () => {
     await ask();
     press("2 件のタスクを動かす");
     await advance(0);
+    expect(screen.getAllByRole("status").map((e) => e.textContent)).toContain("実行を始めています");
     await act(() => router.navigate({ to: "/" }));
     await advance(0);
     await act(() => router.navigate({ to: "/new" }));
@@ -389,6 +572,23 @@ describe("二重に始めない", () => {
     expect(screen.getByRole("link", { name: "new1" })).toBeDefined();
     expect(editor().value).toBe("");
   });
+});
+
+test("トークンが断られたら、入れ直したあとで、始まっていないことを伝える", async () => {
+  const daemon = fakeDaemon();
+  daemon.intercept = () => apiFailure(401, "unauthorized");
+  await open();
+  write(YAML);
+  await ask();
+  press("2 件のタスクを動かす");
+  await advance(100);
+  expect(session.state.token).toBeUndefined();
+  act(() => session.accept("next-token"));
+  await advance(0);
+  await advance(0);
+  expect(screen.getByRole("alert").textContent).toContain("トークンが断られました。実行は始まっていません");
+  expect(editor().value).toBe(YAML);
+  expect(daemon.posts).toHaveLength(1);
 });
 
 test("参照用のトークンでは、入力欄も入口も出さず、理由を出す", async () => {

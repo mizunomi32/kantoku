@@ -5,20 +5,26 @@ import { isObject } from "../api/records.ts";
 export interface Plan {
   tasks: { id: string; agent: string }[];
   base: string;
-  /** 書いていなければ undefined (既定の値は daemon が決める) */
+  /** 数として読めなければ undefined (daemon が断る) */
   concurrency: number | undefined;
 }
 
-/** エージェントを書いていないときの既定 (core の TaskFileSchema と同じ) */
+/** 書いていないときの既定 (core の TaskFileSchema と同じ。テストで確かめる) */
 const DEFAULT_AGENT = "claude";
+const DEFAULT_CONCURRENCY = 3;
 
 const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+
+/**
+ * 重なったキーを、ここでも調べる長さ。調べる手間はキーの数の 2 乗で増え、長いと画面が止まるので、超えたら daemon に任せる
+ */
+const UNIQUE_KEYS_LENGTH = 20_000;
 
 /** タスクを読み取る。daemon に送っても必ず断られるもの (YAML として読めない、タスクがない) なら、理由を投げる */
 export function readPlan(config: string): Plan {
   let file: unknown;
   try {
-    file = parse(config, { logLevel: "error" });
+    file = parse(config, { logLevel: "error", uniqueKeys: config.length <= UNIQUE_KEYS_LENGTH });
   } catch (e) {
     // 行と列、その行の写しも入っている
     throw new Error(`YAML を読めません: ${(e as Error).message}`);
@@ -33,6 +39,11 @@ export function readPlan(config: string): Plan {
       agent: (isObject(t) && text(t.agent)) || agent,
     })),
     base: text(file.base) ?? "HEAD",
-    concurrency: typeof file.concurrency === "number" ? file.concurrency : undefined,
+    concurrency:
+      file.concurrency === undefined
+        ? DEFAULT_CONCURRENCY
+        : typeof file.concurrency === "number"
+          ? file.concurrency
+          : undefined,
   };
 }

@@ -1,22 +1,28 @@
 import { sanitize } from "@kantoku/shared";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { type FormEvent, useId, useMemo, useRef, useState } from "react";
 import { type SubmitContent, submitBody, submits } from "../api/actions.ts";
 import { healthQuery } from "../api/client.ts";
 import { useStart } from "../api/start-once.ts";
 import { ApiText } from "../components/api-text.tsx";
 import { ConfirmDialog } from "../components/confirm-dialog.tsx";
 import { ErrorNotice, Loading } from "../components/feedback.tsx";
+import { Announcement } from "../components/live-status.tsx";
 import { Page } from "../components/page.tsx";
 import { ActionButton, ReadOnly, UnknownStart, useFollow } from "../components/start.tsx";
-import { type Draft, readDraft, writeDraft } from "../draft.ts";
+import { type Draft, editDraft, keepOwn, takeOther, useDraft } from "../draft.ts";
 import { type Plan, readPlan } from "../text/task-file.ts";
 
 /** 送る本文の上限。@kantoku/api の MAX_SUBMIT_BYTES と同じ (テストで確かめる) */
 export const MAX_BODY_BYTES = 1024 * 1024;
 /** 並列数の上限。@kantoku/core の MAX_CONCURRENCY と同じ (テストで確かめる) */
 export const MAX_CONCURRENCY = 32;
+
+/** 確認の一覧に並べるタスクの数。多すぎると、画面が止まる */
+const SHOWN_TASKS = 200;
+
+const README_URL = "https://github.com/mizunomi32/kantoku#タスクファイル";
 
 const EXAMPLE = `defaults:
   verify: npm test
@@ -54,8 +60,9 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
   const state = useStart(submits, repo);
   const container = useRef<HTMLDivElement>(null);
   const follow = useFollow(() => submits.forget(repo));
-  const [draft, setDraft] = useState(() => readDraft(repo));
-  const [kept, setKept] = useState(true);
+  const { draft, other, failed } = useDraft(repo);
+  const pending = state.kind === "unknown" ? state.request.config : undefined;
+  const pendingCount = useMemo(() => pending && taskCount(pending), [pending]);
   /** 送る前に分かった間違い。field は、直す欄 */
   const [problem, setProblem] = useState<{ field: "config" | "concurrency"; message: string }>();
   const [asking, setAsking] = useState<Asking>();
@@ -64,17 +71,7 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
   const concurrencyInput = useRef<HTMLInputElement>(null);
   const id = useId();
 
-  // ほかの画面から戻ったあとで始まったら、消えた下書きに合わせる
-  const started = state.kind === "started";
-  useEffect(() => {
-    if (started) setDraft(readDraft(repo));
-  }, [started, repo]);
-
-  const edit = (change: Partial<Draft>) => {
-    const next = { ...draft, ...change };
-    setDraft(next);
-    setKept(writeDraft(repo, next));
-  };
+  const edit = (change: Partial<Draft>) => editDraft(repo, change);
   const reject = (field: "config" | "concurrency", message: string) => {
     submits.forget(repo);
     setProblem({ field, message });
@@ -142,17 +139,40 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
               書いた内容は、実行を始めるか、消すまで、このブラウザに残ります。タブを閉じても、daemon
               を止めても消えません。パスワードなどの秘密は書かないでください。
             </p>
-          </div>
-          {!kept && (
-            <p className="field-error" role="alert">
-              このブラウザに書きかけの内容を残せません。画面を閉じると失われます。
+            <p>
+              残した内容が出るのは、いまと同じアドレスで開いたときだけです。<code>--port</code> を付けずに
+              daemon を起動し直すとアドレスが変わり、前の内容は、ブラウザに残ったまま出なくなります。
             </p>
+          </div>
+          {failed && (
+            <p className="field-error" role="alert">
+              このブラウザに書きかけの内容を残せません。画面を閉じるか読み直すと失われます。
+            </p>
+          )}
+          {other && (
+            <OtherDraft
+              other={other}
+              onTake={() => {
+                takeOther(repo);
+                configInput.current?.focus();
+              }}
+              onKeep={() => {
+                keepOwn(repo);
+                configInput.current?.focus();
+              }}
+            />
           )}
           <details>
             <summary>書き方の例</summary>
             <pre>{EXAMPLE}</pre>
             <p className="hint">
-              <code>repo</code> は省けます（書くなら、この daemon のリポジトリからの相対パス）。
+              <code>verify</code> は、このリポジトリのテストのコマンドに替えてください。<code>agent</code>
+              （claude、codex、command）を省くと claude、<code>base</code> を省くと HEAD、<code>repo</code>{" "}
+              を省くとこの daemon のリポジトリを使います。ほかの項目は、
+              <a href={README_URL} target="_blank" rel="noreferrer">
+                README（新しいタブで開きます）
+              </a>
+              にあります。
             </p>
           </details>
           <label htmlFor={`${id}-concurrency`}>並列数（省略できます）</label>
@@ -179,6 +199,7 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
           )}
         </form>
       )}
+      <Announcement>{sending && "実行を始めています"}</Announcement>
       <div className="actions" ref={container} tabIndex={-1}>
         {state.kind === "started" && (
           <p role="status">
@@ -196,12 +217,18 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
         {state.kind === "unknown" && (
           <UnknownStart
             what="実行"
-            count={taskCount(state.request.config)}
+            count={pendingCount || undefined}
             error={state.error}
             container={container}
             onResend={readOnly ? undefined : () => void follow(submits.resend(repo))}
             onForget={() => submits.forget(repo)}
-          />
+          >
+            <p>
+              {!readOnly &&
+                "送り直すのは、前に送った内容です。いま欄に書いてある内容ではありません。送る先は、この画面がいまつながっている daemon です。SSH のトンネルなどで別のマシンに替えたときは、同じパスのリポジトリでも別のものなので、送り直さないでください。"}
+              前に送った内容は、結果が分かるか、この知らせを消すか、タブを閉じるまで、このタブに残ります。
+            </p>
+          </UnknownStart>
         )}
         {readOnly ? (
           <ReadOnly action="実行の開始" />
@@ -212,7 +239,8 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
                 {sending ? "実行を始めています…" : "実行を始める…"}
               </ActionButton>
             )}
-            {(draft.config || draft.concurrency) && !sending && (
+            {/* 結果が分からない間は、送り直すための内容も残っているので、「消した」とは言えない */}
+            {(draft.config || draft.concurrency) && !sending && state.kind !== "unknown" && !other && (
               <ActionButton container={container} onPress={() => setErasing(true)}>
                 書いた内容を消す…
               </ActionButton>
@@ -235,7 +263,11 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
           title="書いた内容を消しますか"
           confirm="消す"
           cancel="やめる"
-          note={<p>この画面と、このブラウザから消します。元には戻せません。</p>}
+          note={
+            <p>
+              この画面と、このブラウザに残した下書きを消します。元には戻せません。ほかのタブの画面に出ている分は、そちらで消してください。
+            </p>
+          }
           onClose={() => {
             setErasing(false);
             focusBack();
@@ -248,6 +280,41 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
         />
       )}
     </>
+  );
+}
+
+/** ほかのタブが下書きを書き替えたとき。どちらも、黙っては消さない */
+function OtherDraft({ other, onTake, onKeep }: { other: Draft; onTake: () => void; onKeep: () => void }) {
+  return (
+    <div className="notice notice-bad" role="alert">
+      <p className="notice-title">ほかのタブで、下書きが変わりました</p>
+      <p>
+        この画面の内容は、どちらを残すか選ぶまで、ブラウザに残しません。画面を閉じるか読み直すと失われます。
+      </p>
+      {other.config || other.concurrency ? (
+        <details>
+          <summary>ほかのタブの内容</summary>
+          <pre>
+            <ApiText multiline>{other.config}</ApiText>
+          </pre>
+          {other.concurrency && (
+            <p>
+              並列数: <ApiText>{other.concurrency}</ApiText>
+            </p>
+          )}
+        </details>
+      ) : (
+        <p>ほかのタブで消したか、実行が始まったので、下書きは空です。</p>
+      )}
+      <div className="notice-buttons">
+        <button type="button" onClick={onKeep}>
+          この画面の内容を残す（ほかのタブの内容を上書き）
+        </button>
+        <button type="button" onClick={onTake}>
+          ほかのタブの内容に替える（この画面の内容は消える）
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -280,7 +347,7 @@ function StartDialog({
       {/* biome-ignore lint/a11y/noNoninteractiveTabindex: キーボードでもスクロールできるようにする */}
       <section className="dialog-tasks" tabIndex={0} aria-label="動かすタスクの一覧">
         <ul>
-          {plan.tasks.map((t, i) => (
+          {plan.tasks.slice(0, SHOWN_TASKS).map((t, i) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: ID は、重なっていることがある。並びは変わらない
             <li key={i}>
               <ApiText>{t.id}</ApiText>{" "}
@@ -290,6 +357,7 @@ function StartDialog({
             </li>
           ))}
         </ul>
+        {plan.tasks.length > SHOWN_TASKS && <p>ほかに {plan.tasks.length - SHOWN_TASKS} 件</p>}
       </section>
       <p id={hintId} className="hint">
         ベースは、<ApiText>{plan.base}</ApiText> のいまのコミットです。
