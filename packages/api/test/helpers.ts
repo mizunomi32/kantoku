@@ -7,6 +7,7 @@ export const idle: { runs: RunControl; events: EventFeed } = {
     rerun: () => Promise.reject(new Error("このテストでは実行を投入しません")),
     cancel: () => false,
     manages: () => false,
+    cancelling: () => false,
   },
   events: {
     epoch: "test",

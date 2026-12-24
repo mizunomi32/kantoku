@@ -78,13 +78,19 @@ export function RunActions({ run, live, onChanged }: { run: Run; live: Live; onC
   };
 
   const running = run.status === "running";
+  const stopping = useStopping(run);
   const readOnly = health?.scope === "read";
   return (
     <>
       <div className="actions" ref={container} tabIndex={-1}>
         {health &&
           (running && readOnly ? (
-            <ReadOnly action="取り消し" />
+            <>
+              <span className="hint" role="status">
+                {stopping && "この実行は、止めている途中です"}
+              </span>
+              <ReadOnly action="取り消し" />
+            </>
           ) : running ? (
             <Cancel run={run} live={live} container={container} onAsk={() => setAsking("cancel")} />
           ) : (
@@ -124,12 +130,10 @@ function ReadOnly({ action }: { action: string }) {
   );
 }
 
-/** 止めている途中か。終わっていない実行に中断したタスクがあれば、ほかのタブか CLI が止めている */
+/** 止めている途中か。記録の cancelling は、ほかのタブや CLI からの取り消しでも、受け付けたときから付く */
 const useStopping = (run: Run) => {
   const { kind } = useCancelState(run.id);
-  return (
-    run.status === "running" && (kind === "stopping" || run.tasks.some((t) => t.status === "interrupted"))
-  );
+  return run.status === "running" && (kind === "stopping" || run.cancelling === true);
 };
 
 function Cancel({

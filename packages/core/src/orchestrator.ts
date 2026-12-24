@@ -49,6 +49,8 @@ export type OrchestratorEventData =
       recordError?: string;
     }
   | { type: "task.finished"; taskId: string; status: TaskStatus; diff?: DiffStat; error?: string }
+  /** 実行を止め始めた (取り消しか、daemon の停止)。daemon だけが送る。終わりは、このあとの run.finished で分かる */
+  | { type: "run.cancelling" }
   | { type: "run.finished"; status: RunRecord["status"] };
 
 export type OrchestratorEvent = OrchestratorEventData & {

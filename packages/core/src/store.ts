@@ -159,6 +159,8 @@ export interface RunRecord {
    * ベースがまだあるかは確かめていない
    */
   rerunnable?: boolean;
+  /** 動かしている daemon が、止め始めたか。DB には残さず、daemon の API が、止めている途中の実行にだけ入れる */
+  cancelling?: boolean;
   tasks: TaskRecord[];
 }
 
