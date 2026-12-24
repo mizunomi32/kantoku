@@ -1,6 +1,7 @@
 import { constants, isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -106,28 +107,66 @@ async function gitOutput(
 
 /** リポジトリの最上位ディレクトリ。git リポジトリでなければ GitError */
 export async function repoRoot(dir: string): Promise<string> {
-  return git(dir, ["rev-parse", "--show-toplevel"]);
+  return git(dir, ["rev-parse", "--show-toplevel"]).catch((e) => {
+    // ディレクトリがないと、git のコマンドがないときと同じ ENOENT になる
+    if (existsSync(dir)) throw e;
+    throw new GitError(`リポジトリのディレクトリがありません: ${dir}`, { cause: e });
+  });
 }
 
 export async function resolveCommit(repo: string, ref: string): Promise<string> {
   try {
     return await git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
   } catch (e) {
-    // git init をしただけのリポジトリ。git の文 (Needed a single revision) からは分からない。
-    // コミットのオブジェクトが失われていても同じ文になるので、HEAD の指す先がまだないことを確かめる
-    if (
-      ref === "HEAD" &&
-      e instanceof GitError &&
-      e.stderr.includes("Needed a single revision") &&
-      !(await git(repo, ["rev-parse", "--verify", "--quiet", "HEAD"]).catch(() => ""))
-    ) {
-      throw new GitError(
-        "リポジトリにコミットがまだありません。worktree の起点にするので、最初のコミットを作ってから、もう一度実行してください",
-        { stderr: e.stderr, ...(e.exitCode !== undefined ? { exitCode: e.exitCode } : {}), cause: e },
-      );
-    }
-    throw e;
+    if (!(e instanceof GitError && e.stderr.includes("Needed a single revision"))) throw e;
+    // git の文からは、何をすればよいかが分からない。確かめられなければ、git の文のまま伝える
+    const hint = await firstCommitHint(repo, ref).catch(() => undefined);
+    if (hint === undefined) throw e;
+    throw new GitError(hint, {
+      stderr: e.stderr,
+      ...(e.exitCode !== undefined ? { exitCode: e.exitCode } : {}),
+      cause: e,
+    });
   }
+}
+
+/**
+ * ref のコミットがない原因が、いまのブランチにコミットがまだないことなら、何をすればよいか。
+ * コミットのオブジェクトが失われていても、ブランチのファイルが壊れていても、git は同じ文で失敗する。
+ * そこへコミットを勧めないよう、ref も HEAD の指す先も本当にまだないことを確かめる
+ */
+async function firstCommitHint(repo: string, ref: string): Promise<string | undefined> {
+  for (const name of new Set([ref, "HEAD"])) {
+    const found = await git(repo, ["rev-parse", "--verify", "--quiet", "--end-of-options", name]).catch(
+      () => "",
+    );
+    if (found) return undefined;
+  }
+  // HEAD がブランチを指していなければ、ここで失敗する
+  const head = await git(repo, ["symbolic-ref", "--quiet", "HEAD"]);
+  const branch = head.replace(/^refs\/heads\//, "");
+  const refs = async (...args: string[]) => {
+    const { stdout, stderr } = await gitOutput(repo, ["for-each-ref", "--format=%(refname)", ...args]);
+    // 壊れた ref は、一覧に出ずに警告になる
+    if (stderr) throw new GitError(stderr);
+    return stdout;
+  };
+  await refs(head);
+  // ブランチのファイルが失われても、git はまだコミットのないブランチとして扱い、警告もしない。
+  // 履歴が残っていれば、前にはコミットがあった
+  const hadCommits = await git(repo, ["reflog", "exists", head]).then(
+    () => true,
+    () => false,
+  );
+  if (hadCommits) return undefined;
+  const current = ["HEAD", "@", branch, `heads/${branch}`, head].includes(ref);
+  if (!(await refs("--count=1"))) {
+    const other =
+      current || /[~^:@]/.test(ref) ? "" : `（いまのブランチは ${branch} で、base の ${ref} とは違います）`;
+    return `リポジトリにコミットがまだありません。worktree の起点にするので、最初のコミットを作ってから、もう一度実行してください${other}`;
+  }
+  if (!current) return undefined;
+  return `ブランチ ${branch} にコミットがまだありません。worktree の起点にするので、最初のコミットを作るか、タスクファイルの base にコミットのあるブランチを書いてから、もう一度実行してください`;
 }
 
 /** entry を .git/info/exclude に追加する。リポジトリで管理しているファイルは変更しない */
