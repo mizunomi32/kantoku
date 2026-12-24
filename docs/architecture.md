@@ -146,6 +146,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 | `config.ts`       | タスクファイル（YAML）を zod で検証し、既定値を埋めて `RunConfig` にする                      |
 | `process.ts`      | プロセスをプロセスグループで起動し、ログの書き出し・JSON 行の収集・時間切れと中断の処理を行う |
 | `git.ts`          | worktree の作成と削除、自動コミット、差分の集計、`.git/info/exclude` への追加                 |
+| `diff.ts`         | 2 つのコミットの差分を、上限を付けて、リポジトリの設定の影響を受けずに読む                    |
 | `branch.ts`       | 試行のあとに作業をコミットし、タスクのブランチに入っていることを確かめて、差分を数える        |
 | `worktree.ts`     | worktree の一覧と、片付けてよいかを決めるための様子（登録、ロック、`.git`）の確認             |
 | `identity.ts`     | プロセスを pid 以外でも見分ける値と、実行を動かしていたプロセスがもういないと言えるかの判断   |
@@ -349,7 +350,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 照合: 示されたトークンと 2 つのトークンは、それぞれハッシュをとってから `timingSafeEqual` で比べる。片方が合っても、参照用のトークンがなくても、必ず両方と比べるので、どちらに近かったかは時間から分からない。どちらとも合わなければ、種類を区別せず 401 `unauthorized`
   - `ApiDeps.readToken` は省略できる。省略するか空文字なら、参照用のトークンは使えない（空のトークンを示されても合わない）。`token` と同じ値にすると `createApp` が例外を投げる
   - `GET /api/health` は `{ ok, scope, idempotencyKey, version, repo, pid }` を返す。`scope` は示したトークンの種類で、`"full"` か `"read"`。参照用のトークンにも `repo` と `pid` を返す（`repo` は実行の記録からも分かり、`pid` だけでは何もできないので、隠しても守れるものがない）
-- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`forbidden`（403、参照用のトークンで `GET` と `HEAD` 以外を呼んだ）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`idempotency_key_reused`（422）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）、SSE の同時接続数の上限を超えると `too_many_streams`（429）を返す。daemon が起動の途中（前の実行の片付け）で失敗すると、待たせていた要求に、認証の前に `daemon_start_failed`（503）を返す
+- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`forbidden`（403、参照用のトークンで `GET` と `HEAD` 以外を呼んだ）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`idempotency_key_reused`（422）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）、SSE の同時接続数の上限を超えると `too_many_streams`（429）を返す。差分では、`commit_not_recorded`（404）、`commit_gone`（410）、`commit_too_large` / `tree_unreadable`（422）、`too_many_diffs`（429）を返す。daemon が起動の途中（前の実行の片付け）で失敗すると、待たせていた要求に、認証の前に `daemon_start_failed`（503）を返す
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）。一覧の 1 件には、状態・開始と終了・タスクファイル・タスクの数・成功した数がある
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
 - 実行の投入: `POST /api/runs`
@@ -389,6 +390,15 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 15 秒ごとにコメント行（`: keep-alive`）を送って接続を保つ。切断されたら購読を外す。実行が終わっても接続は閉じない（クライアントが `run.finished` を見て閉じる）
   - daemon が止まるときは、止めた実行の `run.finished` までを送ってから `event: end`（`data: { seq }`）を送って閉じる。daemon は、実行を止め終えてから EventHub を閉じ（`close`）、応答を終えた接続から閉じていく。送り終えていない接続は 1 秒（`closeGraceMs`）まで待って切るので、読むのが遅い接続は `end` を受け取れずに切られることがある
   - `HEAD` は 405 `method_not_allowed`（本文を読まない要求で購読を始めると、閉じられずに残るため）。ログの追従（`?follow=1`）も同じ
+- 差分: `GET /api/runs/:runId/tasks/:taskId/diff`。実行の開始点（`baseCommit`）とタスクの記録にあるコミット（`commit`）を比べて、`{ diff }`（core の `CommitDiff`）を返す。要求の値は記録を探すのにだけ使い、git に渡すのは記録にある完全なハッシュだけ
+  - コミットの中身も、`.gitattributes` やリポジトリの設定も、エージェントが書ける。外部の差分コマンド、textconv、フィルター、フック、fsmonitor、属性、`git replace` を 1 つずつ打ち消す代わりに、空の `.git` を一時的に作り、`GIT_OBJECT_DIRECTORY` でオブジェクトだけを借りて `git diff-tree` を動かす（`commitDiff`）。partial clone で足りないオブジェクトも取り寄せない。worktree と submodule の中は読まない。submodule の変更は、コミットの違いとして返す
+  - git のメモリーも抑える。`git diff-tree` は一覧を全部作ってから出すので、同じツリーを何重にも入れ子にした数十 KB のコミットで、何 GB も使う。先に自分でツリーを 1 段ずつ比べ（`walkTrees`）、読むツリーの合計（32 MiB）と一覧の大きさ（16 MiB。1 件をパスの長さ + 100 バイトと数える）が上限に達したら、git には一覧を作らせずに `incompleteList` で返す。ツリーの大きさは、同じツリーでも比べる組ごとに数え、2000 件ごとに daemon のほかの処理に譲って、期限と中断を確かめる。深さは 1000 段まで。git と読み方が違うと上限をすり抜けられるので、git の書かない形のツリー（知らない書き方のモード、並びの違い、重なり、`/` の入った名前、途中で切れたものなど）は、diff-tree を動かさずに 422 `tree_unreadable` で断る。1 MiB より大きいコミット（メッセージなど）は 422 `commit_too_large`。`ulimit` は、使えない環境があり、大きなふつうのリポジトリを読めなくするおそれもあるので使わない。手で作った pack に、巨大なオブジェクトとの差として小さなオブジェクトを入れられると、git がそれを読む間のメモリーは抑えられない。Linux では、足りなくなったときに daemon より先に git が止められるようにしてある（`oom_score_adj`）
+  - リポジトリの設定を読むのは、置き場を調べる `git rev-parse --git-common-dir` だけ。設定が FIFO を include していても残らないように、これも同じ期限と中断で止める
+  - ファイルの一覧は `--raw --numstat -z` から読み、パッチは同じ順に割り当てる。`index` の行のハッシュが一覧と違えば失敗にし、別のファイルの中身を見せない。UTF-8 でないパスと行は、ASCII でないバイトを `\xNN` にする。パスでは `\` も `\\` にして、`\xe9` という名前と区別する（行の中身ではそのまま）
+  - 上限（`DEFAULT_DIFF_LIMITS`）: 全体で 15 秒、1000 ファイル、4 万行、2 MiB（応答の JSON での大きさ。パスも数え、パスだけで半分を超えたら残りのファイルは数だけを返す）。1 つのファイルで 5000 行、512 KiB。1 行で 2000 バイト。パスは 4096 バイトで切り、全体の長さを添える。5 MiB より大きいファイルは中身を読まない（そのときの名前の変更は、中身が同じものだけを見つける）。空のファイルの名前の変更と、500 件を超えるときの、中身も変わった名前の変更は、削除と追加として出る。名前の変更を探すのに残り時間の半分を使ったら、探さずにやり直す（どちらの場合も `renames` で分かる）。パッチは届いた順に読み、上限に達したら自分の起動した git だけを止める
+  - 省いたことは必ず分かる。ファイルごとの `omitted`（`binary` / `too-large` / `file-limit` / `total-limit` / `time`）、切った行の `cutLines`、返していないファイルがあれば `files` の数より大きい `totalFiles`、数え終えていなければ `incompleteList`、大きすぎて行を数えていないファイルの数は `uncounted`。時間切れでも、一覧まで読めていれば 200 で返す
+  - 同時に作るのは、全体で 3 つ、参照用のトークンで 2 つまで。応答を渡し終えるまで数え、超えた要求は 429 `too_many_diffs`。相手が切れたら git を止める
+  - コミットか、その中のファイルがリポジトリになければ 410 `commit_gone`（`kantoku clean --delete-branches` のあとに `git gc` で消えたときなど）
 - ログ: `GET /api/runs/:runId/tasks/:taskId/attempts/:attempt/log?kind=agent|verify&offset=`
   - `offset` バイト目から最大 1 MiB を `text/plain` で返す。次に読む位置を `X-Log-Offset`、ファイルの大きさを `X-Log-Size` で返す
   - ログの状態を `X-Log-State` で返す。`complete`（完全）、`incomplete`（書き込みに失敗し、欠けたかもしれない）、`cut`（出力を読むのを打ち切ったところまで）、`unknown`（記録がなく、分からない）のどれか。動いている途中の試行でも、`unknown` とは限らない。`unknown` なのは、そのログの書き出しを終えるか、欠けたと分かるまでの間で、エージェントが終わって検証に進んだ試行のエージェントのログには、もう状態が付いている。途中で親が落ちた試行は、落ちる前に記録した状態があればそれを返す。`complete` は書き出しを終えたあとにだけ付くので、`X-Log-State: complete` で `X-Log-Offset` が `X-Log-Size` に届いていれば、ログを最後まで欠けずに読めている。理由は試行の記録（`GET /api/runs/:runId` の `agentLog` / `verifyLog` の `reason`）にある
@@ -416,6 +426,10 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - ファイルは `createApp` のときにすべてメモリーに読み、要求のパスはその名前と比べるだけにする。要求からファイルの場所を作らないので、`..` やエンコードした `/` で外に出られない。シンボリックリンクと、`.` で始まる名前は読まない。動いている間にビルドし直したり版を上げたりしても、前の `index.html` と新しいファイルが混ざらない代わりに、新しい画面を出すには daemon を起動し直す
 - ファイルにないパスは `index.html` を返す（画面のルーティング）。`/assets/` の下だけは 404 にする（前の版の画面が読もうとしたファイルに、HTML を返さない）
 - キャッシュ: `/assets/`（Vite が名前にハッシュを入れる）は 1 年、ほかは `no-cache` と `ETag` で毎回確かめさせる
+- 圧縮: 画面のビルドの最後に（`packages/web/compress.ts`）、1 KiB 以上の js・css・html・svg の隣に `.br` と `.gz` を書いておき、`Accept-Encoding` に合えば、それを返す（重みが同じなら brotli を先にする）。要求のたびには圧縮しない
+  - 起動のときに 1 度ずつ戻してみて、元のファイルと同じにならないもの（前のビルドの残り、壊れたもの）は使わず、元のファイルを返す。圧縮したものを読めないとき（権限など）は、ほかのファイルと同じで、画面を配信しない
+  - `Content-Type`、CSP、キャッシュの指示は元のファイルと同じ。`ETag` は形ごとに変え、圧縮したものがあるファイルには、どの応答にも `Vary: Accept-Encoding` を付ける。`.br` と `.gz` の名前では返さない（`/assets/` の下なら 404）
+  - API の応答と SSE は圧縮しない。記録を含む応答の大きさから中身を推測されないようにするためと、イベントを遅らせないため
 - CSP: 許すのは、自分のオリジンのスクリプト・スタイル・フォント・接続と、画像の `data:` だけ。インラインのスクリプトとスタイルは、どちらも許さない（`unsafe-inline` も nonce も使わない）
   - Vite 8・React 19・TanStack Router 1.17x の本番ビルドは、このままで動く（遅延読み込み、CSS の分割、`scrollRestoration`、`viewTransition` を含めて Chromium で確かめた）。React の `style` 属性は CSSOM で付くので止められない
   - 止まるもの: `<style>` を実行中に足すもの（CSS-in-JS、開発用の devtools）、HTML に直接書いたスクリプト、外のオリジンのフォントなど。4 KiB 未満のフォントは Vite が `data:` にするので、使うなら `build.assetsInlineLimit` で外す
@@ -636,22 +650,22 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 
 `packages/web` は、Vite でビルドする React の SPA。ビルドすると `packages/web/dist` に、`index.html` と、名前にハッシュの入った `assets/` の下のファイルができる。
 
-| モジュール           | 役割                                                                                                       |
-| -------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `src/session.ts`     | トークンの持ち主。`sessionStorage` に置き、401 なら捨てる                                                  |
-| `src/token-url.ts`   | URL からトークンを受け取って消す                                                                           |
-| `src/api/request.ts` | トークンを付けて要求を送る。失敗を `ApiFailure` と `ConnectionFailure` に分ける                            |
-| `src/api/client.ts`  | `hc<AppType>` の型付きのクライアント。応答は `call` で読む                                                 |
-| `src/api/stream.ts`  | SSE を受け取り続け、切れたら繋ぎ直す                                                                       |
-| `src/api/events.ts`  | `/api/events` を受け取る。状態を取り直す合図と、イベントに分ける                                           |
-| `src/api/live.ts`    | 画面の自動の更新。イベントを受け取って記録を取り直し、届かないときは一定の間隔で読み直す                   |
-| `src/api/records.ts` | 実行の記録の型と、応答の形の確かめ                                                                         |
-| `src/api/log.ts`     | ログの API を読む                                                                                          |
-| `src/log/`           | タスクのログの画面の中身（下の「ログの画面」）とその画面へのリンク                                         |
-| `src/pages/`         | 画面（`/` 実行の一覧、`/runs/:runId` 実行の詳細、`/runs/:runId/tasks/:taskId/log` ログ、`/daemon` 接続先） |
-| `src/router.tsx`     | 画面の URL                                                                                                 |
-| `src/components/`    | 共通の部品（枠、状態の表示、失敗・読み込み中・空の表示、トークンの入力）                                   |
-| `build-check.ts`     | ビルドした画面が、下の決まりに合っているかを確かめる                                                       |
+| モジュール           | 役割                                                                                                                                               |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/session.ts`     | トークンの持ち主。`sessionStorage` に置き、401 なら捨てる                                                                                          |
+| `src/token-url.ts`   | URL からトークンを受け取って消す                                                                                                                   |
+| `src/api/request.ts` | トークンを付けて要求を送る。失敗を `ApiFailure` と `ConnectionFailure` に分ける                                                                    |
+| `src/api/client.ts`  | `hc<AppType>` の型付きのクライアント。応答は `call` で読む                                                                                         |
+| `src/api/stream.ts`  | SSE を受け取り続け、切れたら繋ぎ直す                                                                                                               |
+| `src/api/events.ts`  | `/api/events` を受け取る。状態を取り直す合図と、イベントに分ける                                                                                   |
+| `src/api/live.ts`    | 画面の自動の更新。イベントを受け取って記録を取り直し、届かないときは一定の間隔で読み直す                                                           |
+| `src/api/records.ts` | 実行の記録の型と、応答の形の確かめ                                                                                                                 |
+| `src/api/log.ts`     | ログの API を読む                                                                                                                                  |
+| `src/log/`           | タスクのログの画面の中身（下の「ログの画面」）とその画面へのリンク                                                                                 |
+| `src/pages/`         | 画面（`/` 実行の一覧、`/runs/:runId` 実行の詳細、`/runs/:runId/tasks/:taskId/log` ログ、`/runs/:runId/tasks/:taskId/diff` 変更、`/daemon` 接続先） |
+| `src/router.tsx`     | 画面の URL                                                                                                                                         |
+| `src/components/`    | 共通の部品（枠、状態の表示、失敗・読み込み中・空の表示、トークンの入力）                                                                           |
+| `build-check.ts`     | ビルドした画面が、下の決まりに合っているかを確かめる                                                                                               |
 
 - トークンは `#token=...` で受け取る。`history.replaceState` で、履歴の項目を増やさずに URL から消す。ルーターが URL を読むより先に行う。開いたままのタブに新しい URL を貼り付けると、`#` より後ろしか違わないときは画面が読み直されないので、`popstate` と `hashchange` でも受け取る
   - `sessionStorage` に置くので、タブを閉じると消える。トークンの形（Bearer に使える文字だけ）でないものは使わない
@@ -718,9 +732,18 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - 実行が動いている間は `/api/events` も受け取り、詳細の画面と同じ `useRun` で記録を取り直す（この画面の SSE は、最大で 2 本）
 - まだないログの大きさを調べると 404 が返り、ブラウザのコンソールに 1 行残る（失敗ではない）
 
+### 変更の画面（フェーズ 2）
+
+`/runs/<実行 ID>/tasks/<タスク ID>/diff`。差分の API を 1 度だけ読み、ファイルごとに出す。同じコミットの差分は変わらないので読み直さず、記録のコミットが変わったら（動いている間に終わったなど）読む。
+
+- 描くのは開いたファイルの行だけ。行の多いファイル（300 行より多い）と、中身を全部は出せないファイルは閉じておく。残りも、合計 1500 行までだけを初めから開く。1 つのファイルは API の上限（5000 行）までなので、仮想の行は使わない
+- ファイル名も行も `ApiText` で文字としてだけ描く。追加と削除は、背景の色のほかに、行の先頭の `+` と `-` でも分かる
+- 出していないものがあれば、一覧の上にまとめて出し、全部を見る `git diff` のコマンドを添える
+- 幅のない文字と改行しない空白も、見える形にする（コードに紛れても気づけるように。ほかの画面では、そのまま出す）
+
 ### ブラウザのテスト（フェーズ 2）
 
-`e2e/`（Playwright、Chromium だけ）。ビルドした CLI と本物の daemon を使い、`kantoku web` の URL から、一覧 → 詳細 → 動いているログ → 取り消し → 再実行 → 完了までを通す。新しい実行は、断られて直し、終わるまでを、幅 360 px のキーボードだけで通す。jsdom では分からないこと（CSP、配置、色、本当のフォーカスの動き）を確かめるためのもので、細かい場合分けは Vitest に置く。
+`e2e/`（Playwright、Chromium だけ）。ビルドした CLI と本物の daemon を使い、`kantoku web` の URL から、一覧 → 詳細 → 動いているログ → 取り消し → 再実行 → 完了 → 変更までを通す。新しい実行は、断られて直し、終わるまでを、幅 360 px のキーボードだけで通す。jsdom では分からないこと（CSP、配置、色、本当のフォーカスの動き）を確かめるためのもので、細かい場合分けは Vitest に置く。
 
 - 同じ流れを、広い画面のマウスと、幅 360 px のキーボードだけの 2 通りで通す。どの画面でも、明るい表示と暗い表示の両方で文字と背景の明るさの差（axe の `color-contrast`）を調べ、横にはみ出さないことを確かめる。コンソールのエラーと警告、CSP で止められたものがあれば失敗にする
 - テストごとに、リポジトリ・`HOME`・daemon・ポートを分ける。環境変数は引き継がず、PATH の先頭に失敗する `claude` と `codex` を置く。daemon は `--foreground` の子として動かし、失敗しても中断されても、自分の子だけを止める

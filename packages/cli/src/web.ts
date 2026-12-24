@@ -46,7 +46,7 @@ export async function showWebUrl(opts: { repo: string; read: boolean; io: Io }):
   io.stdout(`${url}/#token=${token}\n`);
   io.stderr(
     (read
-      ? "この URL を知っている人は、実行の記録とログを見られます（実行の投入や取り消しはできません）。\n"
+      ? "この URL を知っている人は、実行の記録とログ、変更されたソースコードを見られます（実行の投入や取り消しはできません）。\n"
       : "警告: この URL を知っている人は、daemon を動かしている利用者の権限で、任意のコマンドを実行できます。ほかの人に渡さないでください。\n" +
         "  見せるだけなら、kantoku web --read の URL を使ってください\n") +
       "  daemon を起動し直すと、この URL は使えなくなります。もう一度 kantoku web を実行してください\n",

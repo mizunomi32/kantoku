@@ -9,6 +9,10 @@ export type Run = InferResponseType<Api["runs"][":runId"]["$get"], 200>["run"];
 export type Task = Run["tasks"][number];
 export type Attempt = Task["attempts"][number];
 
+/** タスクの変更 */
+export type Diff = InferResponseType<Api["runs"][":runId"]["tasks"][":taskId"]["diff"]["$get"], 200>["diff"];
+export type DiffFile = Diff["files"][number];
+
 export const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -47,6 +51,24 @@ const isTask = (v: unknown) =>
     (isObject(v.diff) && has(v.diff, "number", ["files", "insertions", "deletions"]))) &&
   Array.isArray(v.attempts) &&
   v.attempts.every(isAttempt);
+
+const isDiffFile = (v: unknown) =>
+  isObject(v) &&
+  has(v, "string", ["path", "status"]) &&
+  has(v, "string", ["oldPath", "oldMode", "newMode", "omitted"], true) &&
+  has(v, "number", ["oldSize", "newSize", "insertions", "deletions", "omittedLines"], true) &&
+  Array.isArray(v.lines) &&
+  v.lines.every((line) => typeof line === "string") &&
+  (v.cutLines === undefined || (Array.isArray(v.cutLines) && v.cutLines.every(Array.isArray)));
+
+export const isDiff = (v: unknown): v is Diff =>
+  isObject(v) &&
+  has(v, "string", ["base", "commit"]) &&
+  has(v, "number", ["totalFiles"]) &&
+  has(v, "number", ["insertions", "deletions", "uncounted"], true) &&
+  has(v, "string", ["renames"], true) &&
+  Array.isArray(v.files) &&
+  v.files.every(isDiffFile);
 
 export const isRun = (v: unknown): v is Run =>
   isObject(v) &&

@@ -40,7 +40,7 @@ const REPO_LOCATION_ENV = [
   "GIT_PREFIX",
 ];
 
-function gitEnv(): NodeJS.ProcessEnv {
+export function gitEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of REPO_LOCATION_ENV) delete env[key];
   // エラーや警告の文を見分けるので、翻訳させない (LC_ALL と違い、フィルターやフックの文字コードは変えない)

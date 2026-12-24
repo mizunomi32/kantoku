@@ -70,6 +70,13 @@ async function walkThrough(page: Page, kantoku: Kantoku, press: (target: Locator
   await checkLooks(page);
   const newId = new URL(page.url()).pathname.split("/").at(-1) ?? "";
   expect(await runStatus(kantoku, newId)).toBe("completed");
+
+  await press(page.getByRole("button", { name: "first", exact: true }));
+  await press(page.getByRole("link", { name: "変更を見る" }));
+  await expect(heading).toHaveText("first の変更");
+  await expect(page.getByRole("button", { name: "first.txt" })).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByText("+ok", { exact: true })).toBeVisible();
+  await checkLooks(page);
 }
 
 const runStatus = async (kantoku: Kantoku, runId: string): Promise<string> =>
@@ -118,7 +125,10 @@ test("低い画面でも、再実行の確認を開いてすぐ、費用の注�
   await kantoku.finish();
   const runId = await kantoku.cli("run", "kantoku.yaml", "--detach");
   await expect.poll(() => runStatus(kantoku, runId)).toBe("completed");
+  const script = page.waitForResponse((r) => /\/assets\/.*\.js$/.test(new URL(r.url()).pathname));
   await page.goto(await kantoku.cli("web"));
+  // ビルドで作った圧縮済みのファイルが、本物の daemon から届いている
+  expect(await (await script).headerValue("content-encoding")).toBe("br");
   await page.getByRole("listitem").getByRole("link").click();
   // 不合格のタスクの表示がある画面は、ここだけ
   await expect(

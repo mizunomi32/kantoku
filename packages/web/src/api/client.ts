@@ -2,7 +2,7 @@ import type { AppType } from "@kantoku/api";
 import { queryOptions } from "@tanstack/react-query";
 import { type ClientResponse, hc } from "hono/client";
 import type { SuccessStatusCode } from "hono/utils/http-status";
-import { isObject, isRun, isRunSummary } from "./records.ts";
+import { isDiff, isObject, isRun, isRunSummary } from "./records.ts";
 import { invalidResponse, readJson, timedFetch } from "./request.ts";
 
 /**
@@ -69,5 +69,20 @@ export const runQuery = (runId: string) =>
       call(
         api.runs[":runId"].$get({ param: { runId: encodeURIComponent(runId) } }, { init: { signal } }),
         (b) => isRun(b.run),
+      ),
+  });
+
+/** タスクの変更。同じコミットなら変わらないので、読み直さない (commit が変われば、別のものとして読む) */
+export const diffQuery = (runId: string, taskId: string, commit: string) =>
+  queryOptions({
+    queryKey: ["diff", runId, taskId, commit],
+    staleTime: Number.POSITIVE_INFINITY,
+    queryFn: ({ signal }) =>
+      call(
+        api.runs[":runId"].tasks[":taskId"].diff.$get(
+          { param: { runId: encodeURIComponent(runId), taskId: encodeURIComponent(taskId) } },
+          { init: { signal } },
+        ),
+        (b) => isDiff(b.diff),
       ),
   });
