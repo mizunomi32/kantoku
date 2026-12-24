@@ -34,7 +34,7 @@ function initiallyOpen({ files }: Diff): Set<string> {
 
 /** 1 つのタスクの変更の画面 */
 export function TaskDiffPage({ runId, taskId }: { runId: string; taskId: string }) {
-  const { run, live, error, refetch } = useRun(runId);
+  const { run, live, stalled, error, refetch } = useRun(runId);
   const running = run?.status === "running";
   const task = run?.tasks.find((t) => t.id === taskId);
   return (
@@ -50,8 +50,9 @@ export function TaskDiffPage({ runId, taskId }: { runId: string; taskId: string 
         )}
       </p>
       {!run && error && <RunUnavailable error={error} onRetry={refetch} />}
-      {run && ((running && live === "ended") || error) && (
-        <LiveStatus live={live} error={error} onRetry={refetch} />
+      {/* コミットがあれば、変更はもう変わらないので、応答を待っていることは出さない */}
+      {run && ((running && (live === "ended" || (stalled && !task?.commit))) || error) && (
+        <LiveStatus live={live} stalled={stalled} error={error} onRetry={refetch} />
       )}
       {!run && !error && <Loading />}
       {run && !task && (
