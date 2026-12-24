@@ -356,6 +356,37 @@ describe("下書き", () => {
     expect(document.activeElement).toBe(editor());
   });
 
+  test("このタブで書いていなければ、ほかのタブの続きを、選ばせずに追う。書いたあとは追わない", async () => {
+    fakeDaemon();
+    await open();
+    for (const text of ["t", "th", "the"]) {
+      elsewhere(saved(text));
+      expect(editor().value).toBe(text);
+      expect(screen.queryByRole("alert")).toBeNull();
+    }
+    write("mine");
+    // 同じ内容になっただけでは、書いたことを忘れない
+    elsewhere(saved("mine"));
+    elsewhere(saved("theirs"));
+    expect(editor().value).toBe("mine");
+    press(TAKE);
+    elsewhere(saved("theirs, more"));
+    expect(editor().value).toBe("theirs, more");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("止まっていて「戻る」で戻った画面は、イベントがなくても比べ直す", async () => {
+    fakeDaemon();
+    await open();
+    write("mine");
+    elsewhere(saved("theirs"), false);
+    const back = new Event("pageshow");
+    Object.defineProperty(back, "persisted", { value: true });
+    act(() => void window.dispatchEvent(back));
+    expect(screen.getByRole("alert").textContent).toContain("theirs");
+    expect(editor().value).toBe("mine");
+  });
+
   test("空の画面には、ほかのタブの下書きを出す。ほかのタブで消えたら、勝手に置き直さない", async () => {
     fakeDaemon();
     await open();

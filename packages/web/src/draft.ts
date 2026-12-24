@@ -23,6 +23,8 @@ export interface DraftState {
 }
 
 interface Entry extends DraftState {
+  /** このタブで書いた。ブラウザにあったものを見せているだけなら false */
+  own: boolean;
   /** このタブが最後に読み書きした値 */
   seen: string | null;
   /** other のもとの値 */
@@ -71,6 +73,7 @@ function set(repo: string, entry: Entry): void {
 
 const stored = (raw: string | null): Entry => ({
   draft: decode(raw),
+  own: false,
   seen: raw,
   other: undefined,
   otherRaw: null,
@@ -97,7 +100,7 @@ const conflict = (entry: Entry, raw: string | null): Entry => ({
 function save(repo: string, draft: Draft, seen: string | null): void {
   const raw = read(repo);
   const next = encode(draft);
-  const entry: Entry = { draft, seen, other: undefined, otherRaw: null, failed: false };
+  const entry: Entry = { draft, own: true, seen, other: undefined, otherRaw: null, failed: false };
   if (raw !== seen && raw !== next) {
     set(repo, conflict(entry, raw));
     return;
@@ -115,9 +118,13 @@ function save(repo: string, draft: Draft, seen: string | null): void {
 function sync(repo: string): void {
   const entry = get(repo);
   const raw = read(repo);
-  // 失うものがないか、同じ内容になったら、そのまま合わせる
-  if (isEmpty(entry.draft) || raw === encode(entry.draft)) set(repo, stored(raw));
-  else if (raw !== entry.seen) set(repo, conflict(entry, raw));
+  const same = raw !== null && raw === encode(entry.draft);
+  // 失うものがないか、同じ内容になったら、そのまま合わせる。このタブで書いていなければ、ほかのタブの続きを追う
+  // (消されたときは追わない。画面にある内容が、最後の写しかもしれない)
+  if (same || isEmpty(entry.draft) || (!entry.own && !isEmpty(decode(raw)))) {
+    // このタブで書いたものと同じなら、このあと違う内容になったときに選んでもらう
+    set(repo, { ...stored(raw), own: entry.own && same });
+  } else if (raw !== entry.seen) set(repo, conflict(entry, raw));
 }
 
 window.addEventListener("storage", (event) => {
