@@ -716,7 +716,8 @@ describe("上限", () => {
       },
       { listBytes: 5000 },
     );
-    expect(diff.incompleteList).toBe(true);
+    // 追加しか受け取れていなくても、残りに削除があるかもしれない
+    expect(diff).toMatchObject({ incompleteList: true, renames: "none" });
     expect(diff.totalFiles).toBeGreaterThan(0);
     expect(diff.totalFiles).toBeLessThan(2000);
   });

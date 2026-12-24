@@ -172,7 +172,7 @@ function DiffView({
       {diff.renames && (
         <p className="hint">
           {RENAMES_TEXT[diff.renames]}
-          ほかの名前の変更は、削除と追加として出ています
+          ほかの名前の変更は、削除と追加として出ていることがあります
         </p>
       )}
       <ul className="diff-files">
