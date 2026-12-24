@@ -1,4 +1,4 @@
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, test } from "vitest";
 import { type AgentContext, adapters, claudeAdapter, codexAdapter, commandAdapter } from "../src/agents.ts";
@@ -54,21 +54,13 @@ describe("claude", () => {
   test("既定の引数で起動する", () => {
     expect(claudeAdapter.command(ctx("claude"))).toEqual({
       command: "claude",
-      args: [
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--permission-mode",
-        "acceptEdits",
-        "--",
-        "do it",
-      ],
+      args: ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
       shell: false,
+      input: "do it",
     });
   });
 
-  test("オプションを引数に変換し、プロンプトは最後に置く", () => {
+  test("オプションを引数に変換し、プロンプトは引数に入れない", () => {
     const spec = claudeAdapter.command(
       ctx(
         "claude",
@@ -99,9 +91,8 @@ describe("claude", () => {
       "--max-budget-usd",
       "1.5",
       "--bare",
-      "--",
-      "--help を表示しないで",
     ]);
+    expect(spec.input).toBe("--help を表示しないで");
   });
 
   test("最後の result イベントから費用・セッション ID・最終メッセージを読む", async () => {
@@ -148,27 +139,6 @@ describe("claude", () => {
   test("result イベントがなければ何も返さない", async () => {
     expect(await claudeAdapter.outcome(ctx("claude"), result([]))).toEqual({});
   });
-
-  test("偽の claude コマンドで起動すると、引数がそのまま届く", async () => {
-    const bin = path.join(dir, "bin");
-    await mkdir(bin);
-    const fake = path.join(bin, "claude");
-    await writeFile(
-      fake,
-      `#!/usr/bin/env node
-console.log(JSON.stringify({ type: "result", is_error: false, result: JSON.stringify(process.argv.slice(2)), total_cost_usd: 0.01 }));
-`,
-    );
-    await chmod(fake, 0o755);
-    const c = ctx("claude", {}, "$(rm -rf ~); 'quoted' \"double\"");
-    const spec = claudeAdapter.command(c);
-    const res = await runProcess(
-      { ...spec, env: { PATH: `${bin}:${process.env.PATH}` } },
-      { cwd: dir, logFile: path.join(dir, "claude.log"), timeoutMs: 10_000 },
-    );
-    const out = await claudeAdapter.outcome(c, res);
-    expect(JSON.parse(out.summary ?? "[]")).toEqual(spec.args);
-  });
 });
 
 describe("codex", () => {
@@ -190,9 +160,10 @@ describe("codex", () => {
         "m",
         "-x",
         "--",
-        "do it",
+        "-",
       ],
       shell: false,
+      input: "do it",
     });
     expect(codexAdapter.command(ctx("codex")).args).toContain("workspace-write");
   });
@@ -240,6 +211,43 @@ describe("codex", () => {
       ]),
     );
     expect(out).toEqual({ summary: "2 つ目" });
+  });
+});
+
+describe.each([claudeAdapter, codexAdapter])("偽の $kind コマンドで起動する", (adapter) => {
+  test.each([
+    ["記号", "$(rm -rf ~); 'quoted' \"double\"\n2 行目"],
+    ["- だけ", "-"],
+    ["- で始まる", "--help を表示しないで"],
+    ["/ で始まる", "/review 全部"],
+    // 1 つの引数に入る長さ (Linux では 128 KiB) も、パイプに溜められる量も超える
+    ["長い", `始め${"あ".repeat(1_000_000)}終わり`],
+  ])("プロンプト (%s) は、引数には出さず、標準入力からそのまま届く", async (_name, prompt) => {
+    const bin = path.join(dir, "bin");
+    await mkdir(bin);
+    const [argv, stdin] = [path.join(dir, "argv.json"), path.join(dir, "stdin.txt")];
+    await writeFile(
+      path.join(bin, adapter.kind),
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(argv)}, JSON.stringify(process.argv.slice(2)));
+process.stdin.pipe(fs.createWriteStream(${JSON.stringify(stdin)}));
+`,
+      { mode: 0o755 },
+    );
+    const spec = adapter.command(ctx(adapter.kind, {}, prompt));
+    const res = await runProcess(
+      { ...spec, env: { PATH: `${bin}:${process.env.PATH}` } },
+      { cwd: dir, logFile: path.join(dir, "agent.log"), timeoutMs: 30_000 },
+    );
+    expect(res).toMatchObject({ exitCode: 0 });
+    expect(res.spawnError).toBeUndefined();
+    const args = JSON.parse(await readFile(argv, "utf8"));
+    expect(args).toEqual(spec.args);
+    // codex の "-" は、標準入力から読ませる印
+    expect(args.slice(0, -1)).not.toContain(prompt);
+    if (prompt !== "-") expect(args.join("\n")).not.toContain(prompt);
+    expect((await readFile(stdin, "utf8")) === prompt).toBe(true);
   });
 });
 

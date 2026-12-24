@@ -478,6 +478,8 @@ kantoku rerun <runId> --dry-run # 動かすタスクとベースのコミット�
 | `agents.command`          |          | `run`: 実行するシェルコマンド。プロンプトは環境変数 `KANTOKU_PROMPT` で渡す                                |
 | `tasks[]`                 |          | `id`、`prompt` は必須。`agent`、`verify`、`retries`、`timeoutMinutes`、`agents` でタスクごとに上書きできる |
 
+プロンプトは、`claude` と `codex` には標準入力で渡します（コマンドラインの引数は、同じマシンのほかの利用者にも `ps` などで見えるため）。`model` や `allowedTools`、`extraArgs`、`agents.command` の `run`、`verify` はコマンドラインに載るので、秘密の値を書かないでください。
+
 `verify` を設定しないタスクは合否を判定せず、エージェントが変更を残せば `passed`、残さなければ `no-changes` になります。エージェントが終わったときに残っていた子プロセス（開発サーバーなど）は止めますが、それだけでは失敗にしません。作業が最後まで終わったかを確かめたいときは `verify` を設定してください。
 
 ### 実行データの置き場所
