@@ -13,9 +13,11 @@ import { moveFocusOnNavigation } from "./focus.ts";
 import { parseTaskLogSearch, TASK_LOG_PATH } from "./log/link.ts";
 import { HealthPage } from "./pages/health.tsx";
 
+import { NewRunPage } from "./pages/new-run.tsx";
 import { RunDetailPage } from "./pages/run-detail.tsx";
 import { RunsPage } from "./pages/runs.tsx";
 
+import { TaskDiffPage } from "./pages/task-diff.tsx";
 import { TaskLogPage } from "./pages/task-log.tsx";
 
 const rootRoute = createRootRoute({
@@ -37,6 +39,7 @@ const rootRoute = createRootRoute({
 
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: RunsPage });
 const daemonRoute = createRoute({ getParentRoute: () => rootRoute, path: "/daemon", component: HealthPage });
+const newRunRoute = createRoute({ getParentRoute: () => rootRoute, path: "/new", component: NewRunPage });
 const runRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs/$runId",
@@ -58,7 +61,23 @@ const taskLogRoute = createRoute({
   },
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, daemonRoute, runRoute, taskLogRoute]);
+const taskDiffRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs/$runId/tasks/$taskId/diff",
+  component: () => {
+    const { runId, taskId } = taskDiffRoute.useParams();
+    return <TaskDiffPage key={`${runId}/${taskId}`} runId={runId} taskId={taskId} />;
+  },
+});
+
+const routeTree = rootRoute.addChildren([
+  indexRoute,
+  daemonRoute,
+  newRunRoute,
+  runRoute,
+  taskLogRoute,
+  taskDiffRoute,
+]);
 
 /** URL からトークンを取り除いたあとで呼ぶ (作るときに URL を読むため) */
 export function createAppRouter(history?: RouterHistory) {

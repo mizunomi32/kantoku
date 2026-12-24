@@ -70,6 +70,13 @@ async function walkThrough(page: Page, kantoku: Kantoku, press: (target: Locator
   await checkLooks(page);
   const newId = new URL(page.url()).pathname.split("/").at(-1) ?? "";
   expect(await runStatus(kantoku, newId)).toBe("completed");
+
+  await press(page.getByRole("button", { name: "first", exact: true }));
+  await press(page.getByRole("link", { name: "変更を見る" }));
+  await expect(heading).toHaveText("first の変更");
+  await expect(page.getByRole("button", { name: "first.txt" })).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByText("+ok", { exact: true })).toBeVisible();
+  await checkLooks(page);
 }
 
 const runStatus = async (kantoku: Kantoku, runId: string): Promise<string> =>
@@ -118,7 +125,10 @@ test("低い画面でも、再実行の確認を開いてすぐ、費用の注�
   await kantoku.finish();
   const runId = await kantoku.cli("run", "kantoku.yaml", "--detach");
   await expect.poll(() => runStatus(kantoku, runId)).toBe("completed");
+  const script = page.waitForResponse((r) => /\/assets\/.*\.js$/.test(new URL(r.url()).pathname));
   await page.goto(await kantoku.cli("web"));
+  // ビルドで作った圧縮済みのファイルが、本物の daemon から届いている
+  expect(await (await script).headerValue("content-encoding")).toBe("br");
   await page.getByRole("listitem").getByRole("link").click();
   // 不合格のタスクの表示がある画面は、ここだけ
   await expect(
@@ -138,6 +148,60 @@ test("低い画面でも、再実行の確認を開いてすぐ、費用の注�
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
   }
+});
+
+test.describe("新しい実行", () => {
+  test.use({ viewport: { width: 360, height: 740 } });
+
+  test("キーボードだけで、間違いを直して始め、終わるところまで見える", async ({
+    page,
+    kantoku,
+    problems,
+  }) => {
+    const yaml = (agent: string) =>
+      `tasks:\n  - id: from-web\n    prompt: x\n    agent: ${agent}\n    agents: { command: { run: "echo ok > web.txt" } }\n`;
+    const press = async (target: Locator) => {
+      await tabTo(page, target);
+      await page.keyboard.press("Enter");
+    };
+    await page.goto(await kantoku.cli("web"));
+    await press(page.getByRole("link", { name: "新しい実行を始める" }));
+    const heading = page.getByRole("heading", { level: 1 });
+    await expect(heading).toHaveText("新しい実行");
+    const editor = page.getByRole("textbox", { name: "タスクファイル（YAML）" });
+    const start = page.getByRole("button", { name: "実行を始める…" });
+
+    // daemon が断る間違い。書いた内容は、読み直しても残る
+    await editor.fill(yaml("nobody"));
+    await editor.focus();
+    await press(start);
+    await confirm(page, "この内容で始めますか", "やめる", "1 件のタスクを動かす", press);
+    await expect(page.getByRole("alert")).toContainText("tasks[0].agent");
+    // 断られた要求は、ブラウザがコンソールに出す
+    expect(problems.splice(0)).toEqual([expect.stringContaining("400")]);
+    await checkLooks(page);
+    await page.reload();
+    await expect(editor).toHaveValue(yaml("nobody"));
+
+    // ほかのタブが書き替えた下書きは、選ぶまで上書きしない (同じタブで書くと、イベントは届かない)
+    await page.evaluate(() => {
+      for (const key of Object.keys(localStorage)) {
+        localStorage.setItem(key, JSON.stringify({ config: `theirs ${"x".repeat(200)}`, concurrency: "" }));
+      }
+    });
+    await editor.fill(yaml("command"));
+    await expect(page.getByRole("alert")).toContainText("ほかのタブで、下書きが変わりました");
+    await press(page.getByText("ほかのタブの内容", { exact: true }));
+    await checkLooks(page);
+    await press(page.getByRole("button", { name: "この画面の内容を残す（ほかのタブの内容を上書き）" }));
+    await expect(editor).toBeFocused();
+    await press(start);
+    await confirm(page, "この内容で始めますか", "やめる", "1 件のタスクを動かす", press);
+    await expect(heading).toContainText("実行 2");
+    await expect(page.getByText("1 / 1 成功", { exact: true })).toBeVisible();
+    // 始まった内容は、ブラウザに残さない
+    expect(await page.evaluate(() => localStorage.length)).toBe(0);
+  });
 });
 
 /** スクロールしなくても全体が見えていて、ほかのものに隠れていない */

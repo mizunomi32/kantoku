@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "../src/app.ts";
 import { idle } from "./helpers.ts";
@@ -174,5 +175,125 @@ describe("画面の配信", () => {
     expect(logError).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ cause: expect.objectContaining({ code: "ELOOP" }) }),
     );
+  });
+});
+
+describe("圧縮した画面のファイル", () => {
+  const JS = "export {};";
+  const URL_JS = "/assets/index-abc.js";
+  const at = (...names: string[]) => path.join(dir, ...names);
+  beforeEach(async () => {
+    await writeFile(at("assets", "index-abc.js.br"), brotliCompressSync(JS));
+    await writeFile(at("assets", "index-abc.js.gz"), gzipSync(JS));
+    await writeFile(at("index.html.gz"), gzipSync(INDEX));
+  });
+  const get = (url: string, accept?: string, init: RequestInit = {}, a = app()) =>
+    a.request(url, {
+      ...init,
+      headers: { ...init.headers, ...(accept !== undefined ? { "Accept-Encoding": accept } : {}) },
+    });
+  const codingOf = async (accept?: string, url = URL_JS) =>
+    (await get(url, accept)).headers.get("Content-Encoding");
+
+  test.each([
+    [undefined, null],
+    ["", null],
+    ["gzip", "gzip"],
+    ["GZIP", "gzip"],
+    ["br", "br"],
+    ["gzip, deflate, br, zstd", "br"],
+    ["br;q=0.5, gzip", "gzip"],
+    ["br;q=0.5,gzip;q=0.5", "br"],
+    ["br;q=0, gzip", "gzip"],
+    ["br;q=0, gzip;q=0.000", null],
+    ["gzip ; q=0", null],
+    ["*", "br"],
+    ["*, br;q=0", "gzip"],
+    ["*;q=0", null],
+    ["*;q=0, gzip;q=0.1", "gzip"],
+    ["identity", null],
+    ["identity, gzip;q=0.5", null],
+    ["identity;q=0.5, gzip;q=0.5", "gzip"],
+    ["identity;q=0, gzip;q=0.1", "gzip"],
+    // 受け取れるものがなければ、圧縮せずに返す
+    ["identity;q=0, deflate", null],
+    ["gzip;q=x", null],
+    ["gzip;q=2", null],
+    ["gzipped, xbr", null],
+  ])("Accept-Encoding が %j なら %s で返す", async (accept, coding) => {
+    expect(await codingOf(accept)).toBe(coding);
+  });
+
+  test.each([
+    ["br", brotliDecompressSync],
+    ["gzip", gunzipSync],
+  ])("%s の応答は、中身とヘッダーが元のファイルと同じで、ETag だけが違う", async (coding, decode) => {
+    const [plain, packed] = [await get(URL_JS), await get(URL_JS, coding)];
+    expect(packed.status).toBe(200);
+    expect(String(decode(await packed.arrayBuffer()))).toBe(JS);
+    expect(await plain.text()).toBe(JS);
+    const headers = (res: Response) => {
+      const { etag, "content-encoding": _, ...rest } = Object.fromEntries(res.headers);
+      return { etag, rest };
+    };
+    expect(headers(packed).rest).toEqual(headers(plain).rest);
+    expect(headers(plain).rest).toMatchObject({ vary: "Accept-Encoding" });
+    expect(headers(packed).rest["content-type"]).toContain("text/javascript");
+    expect(headers(packed).etag).not.toBe(headers(plain).etag);
+  });
+
+  test("画面のルーティングのパスにも圧縮した index.html を返し、HEAD と 304 は本文なしで答える", async () => {
+    const page = await get("/runs/x", "gzip");
+    expect(String(gunzipSync(await page.arrayBuffer()))).toBe(INDEX);
+    expect(page.headers.get("Content-Type")).toContain("text/html");
+    expect(page.headers.get("Cache-Control")).toBe("no-cache");
+    const head = await get("/", "gzip", { method: "HEAD" });
+    expect(head.headers.get("Content-Encoding")).toBe("gzip");
+    expect(await head.text()).toBe("");
+    const known = { headers: { "If-None-Match": page.headers.get("ETag") ?? "" } };
+    const same = await get("/", "gzip", known);
+    expect(same.status).toBe(304);
+    expect(same.headers.get("Vary")).toBe("Accept-Encoding");
+    expect(await same.text()).toBe("");
+    // 圧縮したものの ETag では、元のファイルを持っていることにならない
+    expect((await get("/", undefined, known)).status).toBe(200);
+  });
+
+  test("圧縮したものがないか、元のファイルと合わないか、壊れていれば、ほかの形で返す", async () => {
+    expect(await codingOf("br", "/")).toBeNull();
+    expect((await get("/favicon.svg", "br, gzip")).headers.get("Vary")).toBeNull();
+    // 前のビルドの残り
+    await writeFile(at("assets", "index-abc.js.br"), brotliCompressSync("export { old };"));
+    expect(await codingOf("br, gzip")).toBe("gzip");
+    for (const broken of [gzipSync("x".repeat(1_000_000)), gzipSync(JS).subarray(0, 12), Buffer.from("no")]) {
+      await writeFile(at("assets", "index-abc.js.gz"), broken);
+      const res = await get(URL_JS, "br, gzip");
+      expect(res.headers.get("Content-Encoding")).toBeNull();
+      expect(await res.text()).toBe(JS);
+    }
+  });
+
+  test("圧縮したものは、その名前では返さず、シンボリックリンクなら使わない", async () => {
+    await writeFile(at("only.txt.gz"), gzipSync("SECRET"));
+    await rm(at("assets", "index-abc.js.br"));
+    await writeFile(path.join(base, "outside.br"), brotliCompressSync(JS));
+    await symlink(path.join(base, "outside.br"), at("assets", "index-abc.js.br"));
+    const a = app();
+    expect((await get(URL_JS, "br", {}, a)).headers.get("Content-Encoding")).toBeNull();
+    for (const url of [`${URL_JS}.gz`, `${URL_JS}.br`])
+      expect((await get(url, "gzip", {}, a)).status).toBe(404);
+    for (const url of ["/index.html.gz", "/only.txt.gz", "/only.txt"]) {
+      expect(await (await get(url, undefined, {}, a)).text(), url).toBe(INDEX);
+    }
+  });
+
+  test("API の応答は圧縮しない", async () => {
+    const headers = { Authorization: `Bearer ${TOKEN}` };
+    for (const url of ["/api/health", "/api/runs", "/api/nothing"]) {
+      const res = await get(url, "br, gzip", { headers });
+      expect(res.headers.get("Content-Encoding")).toBeNull();
+      expect(res.headers.get("Content-Type")).toContain("application/json");
+      await res.json();
+    }
   });
 });

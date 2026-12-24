@@ -2,8 +2,9 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { RERUN_ATTEMPTS, resetActions, startRerun } from "../src/api/actions.ts";
+import { reruns, resetActions } from "../src/api/actions.ts";
 import type { Run, Task } from "../src/api/records.ts";
+import { START_ATTEMPTS } from "../src/api/start-once.ts";
 import { App } from "../src/app.tsx";
 import { createAppRouter } from "../src/router.tsx";
 import { session } from "../src/session.ts";
@@ -262,7 +263,7 @@ describe("再実行", () => {
     await advance(100);
     // 置いた要求を読めなくても (sessionStorage が使えない)、記憶だけで断る
     window.sessionStorage.clear();
-    expect(await startRerun("r1", null)).toBeUndefined();
+    expect(await reruns.start("r1", { tasks: null })).toBeUndefined();
     expect(daemon.posts).toHaveLength(1);
     daemon.intercept = lost;
     fail?.(new TypeError("Failed to fetch"));
@@ -270,7 +271,7 @@ describe("再実行", () => {
     expect(screen.getByRole("alert").textContent).toContain("再実行が始まったか、分かりません");
     window.sessionStorage.clear();
     const sent = daemon.posts.length;
-    expect(await startRerun("r1", null)).toBeUndefined();
+    expect(await reruns.start("r1", { tasks: null })).toBeUndefined();
     expect(daemon.posts).toHaveLength(sent);
   });
 
@@ -314,7 +315,7 @@ describe("再実行", () => {
       await ask("再実行…");
       press("2 件のタスクを動かす");
       await advance(10_000);
-      expect(daemon.posts).toHaveLength(RERUN_ATTEMPTS);
+      expect(daemon.posts).toHaveLength(START_ATTEMPTS);
       expect(screen.getByRole("alert").textContent).toContain("再実行が始まったか、分かりません");
       // 別の再実行は、始められない
       expect(screen.queryByRole("button", { name: "再実行…" })).toBeNull();
@@ -324,7 +325,7 @@ describe("再実行", () => {
       resetActions();
       const router = await open();
       expect(screen.getByRole("alert").textContent).toContain("画面が読み直されました");
-      expect(daemon.posts).toHaveLength(RERUN_ATTEMPTS);
+      expect(daemon.posts).toHaveLength(START_ATTEMPTS);
       daemon.intercept = undefined;
       press("同じ要求を送り直す");
       await advance(100);
@@ -503,6 +504,20 @@ describe("再実行", () => {
       "再実行を始められませんでしたトークンが断られたので",
     );
     expect(daemon.posts).toHaveLength(1);
+  });
+
+  test("送り直すまでにトークンが替わったら、別の daemon かもしれないので送らない", async () => {
+    const daemon = fakeDaemon(record());
+    daemon.intercept = lost;
+    await open();
+    await ask("再実行…");
+    press("2 件のタスクを動かす");
+    await advance(0);
+    act(() => session.accept("other-token"));
+    daemon.intercept = undefined;
+    await advance(5000);
+    expect(daemon.posts).toHaveLength(1);
+    expect(screen.getByRole("alert").textContent).toContain("トークンが替わりました");
   });
 
   test("待つ間に別の画面に移ったら、勝手には移らず、戻ったときに始まった実行を示す", async () => {

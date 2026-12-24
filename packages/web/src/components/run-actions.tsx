@@ -1,52 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
-import { type ReactNode, type RefObject, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import {
-  cancelRun,
-  forgetRerun,
-  resendRerun,
-  startRerun,
-  useCancelState,
-  useRerunState,
-} from "../api/actions.ts";
+import { Link } from "@tanstack/react-router";
+import { useId, useRef, useState } from "react";
+import { cancelRun, reruns, useCancelState } from "../api/actions.ts";
 import { healthQuery } from "../api/client.ts";
 import type { Live } from "../api/live.ts";
 import type { Run } from "../api/records.ts";
 import { ApiFailure } from "../api/request.ts";
+import { useStart } from "../api/start-once.ts";
 import { failedTasks, formatCost, isUnfinished, taskCost } from "../text/record.ts";
 import { ApiText } from "./api-text.tsx";
 import { ConfirmDialog } from "./confirm-dialog.tsx";
 import { ErrorNotice } from "./feedback.tsx";
 import { TaskStatusLabel } from "./record-status.tsx";
-
-type Container = RefObject<HTMLDivElement | null>;
-
-/** 操作のボタン。フォーカスのあるまま消えるときは、入れ物にフォーカスを移して、行き場をなくさない */
-function ActionButton({
-  container,
-  busy = false,
-  onPress,
-  children,
-}: {
-  container: Container;
-  /** 送っている間など、押しても何もしない。disabled にするとフォーカスが外れるので、aria-disabled にする */
-  busy?: boolean;
-  onPress: () => void;
-  children: ReactNode;
-}) {
-  const button = useRef<HTMLButtonElement>(null);
-  useLayoutEffect(() => {
-    const element = button.current;
-    return () => {
-      if (document.activeElement === element) container.current?.focus({ preventScroll: true });
-    };
-  }, [container]);
-  return (
-    <button ref={button} type="button" aria-disabled={busy} onClick={() => !busy && onPress()}>
-      {children}
-    </button>
-  );
-}
+import { ActionButton, type Container, ReadOnly, UnknownStart, useFollow } from "./start.tsx";
 
 /** 実行に対してできる操作 (取り消し、再実行)。できないときは、理由を出す */
 export function RunActions({ run, live, onChanged }: { run: Run; live: Live; onChanged: () => unknown }) {
@@ -54,22 +20,7 @@ export function RunActions({ run, live, onChanged }: { run: Run; live: Live; onC
   const container = useRef<HTMLDivElement>(null);
   // 確認を開いている間に実行が終わっても、確認が急に消えないように、ここで持つ
   const [asking, setAsking] = useState<"cancel" | "rerun">();
-  const navigate = useNavigate();
-  const mounted = useRef(false);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  /** 頼んだ画面をまだ見ていれば、始まった実行に移る。ほかの画面に移っていれば、勝手には移らない */
-  const follow = async (started: Promise<string | undefined>) => {
-    const runId = await started;
-    if (runId === undefined || !mounted.current) return;
-    forgetRerun(run.id);
-    await navigate({ to: "/runs/$runId", params: { runId } });
-  };
+  const follow = useFollow(() => reruns.forget(run.id));
   const close = () => {
     setAsking(undefined);
     // 開いたボタンは、別のボタンに替わっていることがある
@@ -114,19 +65,10 @@ export function RunActions({ run, live, onChanged }: { run: Run; live: Live; onC
         <RerunDialog
           run={run}
           onClose={close}
-          onConfirm={(tasks) => void follow(startRerun(run.id, tasks))}
+          onConfirm={(tasks) => void follow(reruns.start(run.id, { tasks }))}
         />
       )}
     </>
-  );
-}
-
-function ReadOnly({ action }: { action: string }) {
-  return (
-    <p className="hint">
-      見るだけの（参照用の）トークンで開いているので、{action}
-      はできません。操作するには、<code>kantoku web</code> の URL を開いてください
-    </p>
   );
 }
 
@@ -227,7 +169,7 @@ function Rerun({
   onAsk: () => void;
   follow: (started: Promise<string | undefined>) => Promise<void>;
 }) {
-  const state = useRerunState(run.id);
+  const state = useStart(reruns, run.id);
   const cancelled = useCancelState(run.id);
   const sending = state.kind === "sending";
   return (
@@ -247,12 +189,13 @@ function Rerun({
       )}
       {state.kind === "refused" && <ErrorNotice title="再実行を始められませんでした" error={state.error} />}
       {state.kind === "unknown" ? (
-        <UnknownRerun
-          runId={run.id}
+        <UnknownStart
+          what="再実行"
           count={state.request.tasks?.length ?? run.tasks.length}
           error={state.error}
           container={container}
-          onResend={readOnly ? undefined : () => void follow(resendRerun(run.id))}
+          onResend={readOnly ? undefined : () => void follow(reruns.resend(run.id))}
+          onForget={() => reruns.forget(run.id)}
         />
       ) : readOnly ? null : run.rerunnable === true ? (
         <ActionButton container={container} busy={sending} onPress={onAsk}>
@@ -266,51 +209,6 @@ function Rerun({
       )}
       {readOnly && <ReadOnly action="再実行" />}
     </>
-  );
-}
-
-function UnknownRerun({
-  runId,
-  count,
-  error,
-  container,
-  onResend,
-}: {
-  runId: string;
-  count: number;
-  error: Error;
-  container: Container;
-  /** なければ、操作のボタンを出さない */
-  onResend: (() => void) | undefined;
-}) {
-  return (
-    <ErrorNotice title="再実行が始まったか、分かりません" error={error}>
-      {onResend && (
-        <p>
-          同じ要求を送り直すと、もう始まっていればその実行を開き、まだなら {count}{" "}
-          件のタスクをここで始めます（費用がかかります）。二重には始まりません。
-        </p>
-      )}
-      <p>
-        {onResend && "送り直さずに"}確かめるには、<Link to="/">実行の一覧</Link>
-        で新しい実行がないかを見てください。
-        {onResend && "この知らせを消したあとの再実行は、別の実行として始まります。"}
-      </p>
-      <p>
-        daemon を起動し直すと URL が変わることがあり、新しい URL の画面には、この知らせは出ません。
-        <code>kantoku web</code> の新しい URL を開き、もう一度動かす前に、一覧を確かめてください。
-      </p>
-      {onResend && (
-        <div className="notice-buttons">
-          <ActionButton container={container} onPress={onResend}>
-            同じ要求を送り直す
-          </ActionButton>
-          <ActionButton container={container} onPress={() => forgetRerun(runId)}>
-            知らせを消す
-          </ActionButton>
-        </div>
-      )}
-    </ErrorNotice>
   );
 }
 

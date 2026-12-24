@@ -66,7 +66,8 @@ main:focus {
 }
 
 button,
-input {
+input,
+textarea {
   min-height: 2.75rem;
   padding: 0.375rem 0.875rem;
   border: 1px solid var(--control-line);
@@ -662,6 +663,135 @@ dialog > .dialog-body {
 
 .field-error {
   color: var(--bad);
+}
+
+/* 新しい実行 */
+.new-run {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  margin-bottom: 1.25rem;
+}
+
+.new-run label {
+  font-weight: 650;
+}
+
+.new-run textarea {
+  width: 100%;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.new-run input {
+  width: 8rem;
+}
+
+.new-run [aria-invalid="true"] {
+  border-color: var(--bad);
+}
+
+.new-run pre {
+  margin: 0.5rem 0;
+  overflow-x: auto;
+}
+
+.new-run .notice {
+  margin: 0.75rem 0 0;
+}
+
+/* YAML のエラーは、間違いのある列を、行の下の印で示す */
+.problem {
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.875rem;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+/* タスクの変更 */
+.diff-total {
+  margin-bottom: 0.75rem;
+}
+
+.diff-files {
+  margin: 1.25rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.diff-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 1.25rem;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+
+.diff-row h2 {
+  flex: 1 1 14rem;
+  min-width: 0;
+  margin: 0;
+  font-size: 1rem;
+}
+
+@media (max-width: 30rem) {
+  .diff-row h2 {
+    flex-basis: 100%;
+  }
+}
+
+/* 長いパスを折り返しても、開閉の印の横に置く */
+.diff-row .disclosure {
+  display: flex;
+  align-items: baseline;
+}
+
+.diff-row .disclosure::before {
+  flex: none;
+}
+
+.diff-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  padding: 0.25rem 0 1.25rem;
+}
+
+.diff-lines {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Hiragino Sans", "Noto Sans JP", monospace;
+  font-size: 0.8125rem;
+  line-height: 20px;
+  white-space: pre-wrap;
+  tab-size: 4;
+}
+
+/* 折り返した続きは、先頭の + と - に重ねない */
+.diff-line {
+  min-height: 20px;
+  padding: 0 0.75rem 0 calc(0.75rem + 1ch);
+  text-indent: -1ch;
+}
+
+.diff-add {
+  background: light-dark(#e3f3e8, #17301f);
+}
+
+.diff-delete {
+  background: light-dark(#fbe7e5, #3a1f1d);
+}
+
+.diff-note {
+  color: var(--muted);
 }
 
 /* タスクのログ。本文だけがスクロールし、切り替えと状態はいつも見えるように、できるだけ画面の高さに収める */

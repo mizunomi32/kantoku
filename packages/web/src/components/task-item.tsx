@@ -1,4 +1,5 @@
 import { LOG_KIND_LABEL, LOG_STATE_LABEL } from "@kantoku/shared";
+import { Link } from "@tanstack/react-router";
 import { memo, useId } from "react";
 import type { Attempt, Task } from "../api/records.ts";
 import { formatCost, isUnfinished, taskCost } from "../text/record.ts";
@@ -103,7 +104,11 @@ function TaskDetail({
 }) {
   // 名前をそのまま貼り付けてよいときだけ、コピーのボタンを出す
   const plainBranch = shellArg(task.branch) === task.branch;
-  const diff = shellCommand("git diff", `${baseCommit.slice(0, 8)}...${task.branch}`);
+  // ブランチに入っていないコミットは、ブランチと比べても出ない
+  const compared = task.offBranch && task.commit ? task.commit.slice(0, 12) : task.branch;
+  const diff = shellCommand("git diff", `${baseCommit.slice(0, 8)}...${compared}`);
+  // 量を数えるのだけに失敗したタスクでも、コミットがあれば変更を見られる
+  const changed = task.diff ? task.diff.files > 0 : task.commit !== undefined && task.commit !== baseCommit;
   const merge = shellCommand("git merge --no-ff", task.branch);
   return (
     <>
@@ -136,11 +141,18 @@ function TaskDetail({
             </dd>
           </>
         )}
-        {task.diff && task.diff.files > 0 && diff && (
+        {changed && (diff || task.commit !== undefined) && (
           <>
             <dt>変更の確認</dt>
             <dd>
-              <CopyText text={diff} label="変更を確認するコマンド" />
+              {task.commit !== undefined && (
+                <p>
+                  <Link to="/runs/$runId/tasks/$taskId/diff" params={{ runId, taskId: task.id }}>
+                    変更を見る
+                  </Link>
+                </p>
+              )}
+              {diff && <CopyText text={diff} label="変更を確認するコマンド" />}
             </dd>
           </>
         )}

@@ -61,9 +61,12 @@ async function send(token: string, input: string | URL, init: RequestInit): Prom
   }
 }
 
-/** 使っているトークンを付けて、要求を送る。401 なら、そのトークンを捨てる (画面は入力欄に戻る) */
-export async function authorizedFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
-  const { token } = session.state;
+/** トークン (決めなければ、いま使っているもの) を付けて、要求を送る。401 なら、そのトークンを捨てる (画面は入力欄に戻る) */
+export async function authorizedFetch(
+  input: string | URL,
+  init: RequestInit = {},
+  token = session.state.token,
+): Promise<Response> {
   if (token === undefined) throw new ApiFailure(401, "unauthorized", "トークンがありません");
   const res = await send(token, input, init);
   if (res.status === 401) session.reject(token);
@@ -84,12 +87,14 @@ export async function isAccepted(token: string): Promise<boolean | undefined> {
 }
 
 /** 応答が届ききるまでの時間切れを付けた authorizedFetch。hc が使う */
-export function timedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+export function timedFetch(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  token = session.state.token,
+): Promise<Response> {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  return authorizedFetch(input instanceof Request ? input.url : input, {
-    ...init,
-    signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
-  });
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  return authorizedFetch(input instanceof Request ? input.url : input, { ...init, signal }, token);
 }
 
 /** 失敗した応答を ApiFailure にする */
