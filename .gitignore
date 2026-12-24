@@ -3,6 +3,7 @@ node_modules/
 dist/
 *.tsbuildinfo
 coverage/
+test-results/
 
 # kantoku の実行データ (worktree・エージェントのログ・状態DB)
 .kantoku/
