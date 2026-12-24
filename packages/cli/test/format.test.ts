@@ -58,6 +58,14 @@ const run: RunRecord = {
 };
 
 describe("formatRun", () => {
+  test("止めている途中の実行だけ、そのことを書く", () => {
+    const running: RunRecord = { ...run, status: "running" };
+    expect(formatRun({ ...running, cancelling: true })).toContain("\n止めています（");
+    expect(formatRun(running)).not.toContain("止めています");
+    const at = "2026-12-20T10:00:00.000Z";
+    expect(formatEvent({ type: "run.cancelling", runId: "r1", at })).toBe("実行 r1 を止めています");
+  });
+
   test("タスクの一覧・合計費用・エラー・マージの手順を表示する", () => {
     const text = formatRun(run);
     expect(text).toContain("実行 20261220-100000-abcd（完了）  ベース: main @ 01234567");

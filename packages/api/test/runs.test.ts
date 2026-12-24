@@ -31,6 +31,7 @@ let submitted: { config: RunConfig; taskFile: string; submission?: Submission }[
 let runs: RunControl;
 let reruns: { runId: string; tasks?: string[]; submission?: Submission }[];
 const active = new Set<string>();
+const cancelling = new Set<string>();
 
 function addRun(id: string, status: "running" | "completed" = "running") {
   store.createRun({
@@ -53,6 +54,7 @@ beforeEach(() => {
   submitted = [];
   reruns = [];
   active.clear();
+  cancelling.clear();
   runs = {
     submit: async (config, opts) => {
       submitted.push({ config, ...opts });
@@ -64,6 +66,7 @@ beforeEach(() => {
     },
     cancel: (runId) => active.delete(runId),
     manages: (runId) => active.has(runId),
+    cancelling: (runId) => cancelling.has(runId),
   };
 });
 afterEach(() => store.close());
@@ -283,6 +286,20 @@ describe("POST /api/runs/:runId/rerun", () => {
 });
 
 describe("POST /api/runs/:runId/cancel", () => {
+  test("止めている途中の実行の詳細にだけ、cancelling を付ける", async () => {
+    addRun("stopping");
+    addRun("going");
+    addRun("done", "completed");
+    cancelling.add("stopping").add("done");
+    const get = async (runId: string) => {
+      const res = await app().request(`/api/runs/${runId}`, { headers: auth });
+      return ((await res.json()) as { run: object }).run;
+    };
+    expect(await get("stopping")).toMatchObject({ status: "running", cancelling: true });
+    expect(await get("going")).not.toHaveProperty("cancelling");
+    expect(await get("done")).not.toHaveProperty("cancelling");
+  });
+
   const cancel = (runId: string) =>
     app().request(`/api/runs/${runId}/cancel`, { method: "POST", headers: auth });
 

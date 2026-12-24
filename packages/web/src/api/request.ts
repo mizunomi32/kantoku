@@ -70,15 +70,16 @@ export async function authorizedFetch(input: string | URL, init: RequestInit = {
   return res;
 }
 
-/** daemon が token を受け付けるか。つながらないときも false */
-export async function isAccepted(token: string): Promise<boolean> {
+/** daemon が token を受け付けるか。つながらないなど、分からないときは undefined */
+export async function isAccepted(token: string): Promise<boolean | undefined> {
   try {
     const res = await send(token, "/api/health", { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) });
     // 本文は要らない
     res.body?.cancel().catch(() => {});
-    return res.ok;
+    if (res.ok) return true;
+    return res.status === 401 ? false : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 

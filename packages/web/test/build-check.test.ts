@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { resolveConfig } from "vite";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { type BuiltFile, findBuildProblems as find } from "../build-check.ts";
 
 const findBuildProblems = (files: BuiltFile[], packagesDir = "/r/packages") => find(files, packagesDir);
@@ -59,5 +59,18 @@ test("画面のビルドで、この確認を使う", async () => {
     { root, configFile: `${root}vite.config.ts`, logLevel: "silent" },
     "build",
   );
-  expect(config.plugins.map((p) => p.name)).toContain("kantoku:build-check");
+  const plugin = config.plugins.find((p) => p.name === "kantoku:build-check");
+  // 本物の設定から決まる packages の場所で、サーバー側のコードを見つける。場所を間違うと、何も見つからなくなる
+  if (typeof plugin?.generateBundle !== "object") throw new Error("ビルドの確認がありません");
+  const { handler } = plugin.generateBundle as { handler: (...args: unknown[]) => void };
+  const check = (id: string) => {
+    const error = vi.fn();
+    const chunk = { type: "chunk", fileName: js.fileName, moduleIds: [id], imports: [], dynamicImports: [] };
+    const page = { type: "asset", ...good };
+    handler.call({ error }, {}, { a: chunk, b: page });
+    return error.mock.calls.flat();
+  };
+  const file = (path: string) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
+  expect(check(file("web/src/main.tsx"))).toEqual([]);
+  expect(check(file("api/src/app.ts"))).toEqual([expect.stringContaining("api/src/app.ts")]);
 });
