@@ -136,6 +136,10 @@ describe("git", () => {
     expect(error.message).toMatch(/コミットがまだありません.*最初のコミットを作って/);
     // ほかの失敗は、git の文のまま伝える
     await expect(resolveCommit(await tempDir("nogit"), "HEAD")).rejects.toThrow("not a git repository");
+    // コミットはあるのに、オブジェクトが失われている。git は、コミットがないときと同じ文で失敗する
+    const head = await git(repo, ["rev-parse", "HEAD"]);
+    await rm(path.join(repo, ".git", "objects", head.slice(0, 2), head.slice(2)));
+    await expect(resolveCommit(repo, "HEAD")).rejects.toThrow("Needed a single revision");
   });
 
   test("ref がオプションに見えても、オプションとして扱わない", async () => {

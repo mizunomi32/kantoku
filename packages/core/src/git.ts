@@ -112,8 +112,14 @@ export async function resolveCommit(repo: string, ref: string): Promise<string> 
   try {
     return await git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
   } catch (e) {
-    // git init をしただけのリポジトリ。git の文 (Needed a single revision) からは分からない
-    if (ref === "HEAD" && e instanceof GitError && e.stderr.includes("Needed a single revision")) {
+    // git init をしただけのリポジトリ。git の文 (Needed a single revision) からは分からない。
+    // コミットのオブジェクトが失われていても同じ文になるので、HEAD の指す先がまだないことを確かめる
+    if (
+      ref === "HEAD" &&
+      e instanceof GitError &&
+      e.stderr.includes("Needed a single revision") &&
+      !(await git(repo, ["rev-parse", "--verify", "--quiet", "HEAD"]).catch(() => ""))
+    ) {
       throw new GitError(
         "リポジトリにコミットがまだありません。worktree の起点にするので、最初のコミットを作ってから、もう一度実行してください",
         { stderr: e.stderr, ...(e.exitCode !== undefined ? { exitCode: e.exitCode } : {}), cause: e },
