@@ -28,6 +28,7 @@
   "overrides": [
     {
       "includes": ["packages/web/src/**"],
+      "plugins": ["./packages/web/browser-only.grit"],
       "linter": {
         "rules": {
           "correctness": {

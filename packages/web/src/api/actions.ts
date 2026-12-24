@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { session } from "../session.ts";
 import { api, call } from "./client.ts";
 import { isObject } from "./records.ts";
 import { ApiFailure, ConnectionFailure } from "./request.ts";
@@ -140,6 +141,12 @@ const isRefusal = (e: unknown): boolean =>
   e instanceof ApiFailure &&
   ((e.status >= 400 && e.status < 500) || e.code === "daemon_stopping" || e.code === "daemon_start_failed");
 
+const SWITCHED = new ApiFailure(
+  401,
+  "unauthorized",
+  "トークンが断られたので、新しいトークンに替えました。再実行は始まっていません",
+);
+
 const toError = (e: unknown): Error => (e instanceof Error ? e : new Error(String(e)));
 
 async function postRerun(runId: string, { key, tasks }: RerunRequest): Promise<string> {
@@ -185,9 +192,11 @@ async function send(
         // この要求は断られたが、前に送ったものがまだ届いていないだけかもしれない
         if (maybeSent) return giveUp(error);
         unremember(runId, request);
-        // トークンが断られたときは、入力欄に戻って理由が出る
-        const unauthorized = e instanceof ApiFailure && e.status === 401;
-        reruns.set(runId, unauthorized ? IDLE : { kind: "refused", error });
+        if (e instanceof ApiFailure && e.status === 401) {
+          // 入力欄に戻って理由が出る。残してあったリンクのトークンに替わったときは、ここで伝える
+          const switched = session.state.token !== undefined;
+          reruns.set(runId, switched ? { kind: "refused", error: SWITCHED } : IDLE);
+        } else reruns.set(runId, { kind: "refused", error });
         return undefined;
       }
       maybeSent = true;
