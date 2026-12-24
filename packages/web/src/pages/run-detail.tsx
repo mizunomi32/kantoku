@@ -31,7 +31,7 @@ export function RunDetailPage({ runId }: { runId: string }) {
         <Link to="/">実行の一覧</Link>
       </p>
       <Announcement>
-        {running ? lostText(live, stalled) : run && wasRunning && `実行が終わりました（${runSummary(run)}）`}
+        {running ? lostText(live) : run && wasRunning && `実行が終わりました（${runSummary(run)}）`}
       </Announcement>
       {!run && error && <RunUnavailable error={error} onRetry={refetch} />}
       {!run && !error && <Loading />}

@@ -11,8 +11,11 @@ const LIVE_TEXT: Partial<Record<Live, string>> = {
   failed: LOST,
 };
 
-export const lostText = (live: Live, stalled: boolean) =>
-  stalled ? STALLED : live === "lost" || live === "failed" ? LOST : undefined;
+/**
+ * 読み上げで伝える、イベントを受け取れなくなったこと。
+ * 応答を待っていること (stalled) は、遅い経路では読み直すたびに出たり消えたりするので、読み上げない
+ */
+export const lostText = (live: Live) => (live === "lost" || live === "failed" ? LOST : undefined);
 
 /**
  * 読み上げだけで伝える、画面の大きな変化 (実行の終わりなど)。文が変わったときに読まれるように、空でも置いておく。

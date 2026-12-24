@@ -651,6 +651,10 @@ describe("ブラウザの接続が足りないとき (同じ daemon の画面を
     expect(text()).toContain(waitingText);
     expect(text()).not.toContain("自動で更新します");
     expect(daemon.streams.map((s) => s.open)).toEqual([false]);
+    // 読めていない間は、動いている実行の経過時間も進めない
+    const shown = text();
+    await advance(3000);
+    expect(text()).toBe(shown);
     // 手放した接続で、待っていた読み直しが進む
     daemon.crowded = false;
     for (const go of daemon.waiting.splice(0)) go();
@@ -689,6 +693,8 @@ describe("ブラウザの接続が足りないとき (同じ daemon の画面を
     expect(daemon.reads - reads).toBe(3);
     expect(daemon.streams).toHaveLength(1);
     await show(true);
+    // 見えない間は、まだ試さない
+    expect(text()).toContain(pollingText);
     await show(false);
     expect(daemon.streams.map((s) => s.open)).toEqual([false, true]);
     expect(text()).toContain("変化があると、自動で更新します");
@@ -709,6 +715,52 @@ describe("ブラウザの接続が足りないとき (同じ daemon の画面を
     connect?.();
     await advance(1000);
     expect(text()).toContain("変化があると、自動で更新します");
+  });
+
+  const slowText = "まだ応答がありません";
+  test.each(["/", "/runs/r1", "/runs/r1/tasks/a/log"])(
+    "最初の内容が届かなければ、考えられる理由を出す。届いたら、イベントで更新する: %s",
+    async (path) => {
+      const daemon = fakeDaemon(running());
+      daemon.crowded = true;
+      await open(path);
+      await advance(4000);
+      expect(text()).not.toContain(slowText);
+      await advance(1500);
+      expect(text()).toContain(slowText);
+      // 下には、まだ何もない
+      expect(text()).not.toContain("下は");
+      daemon.crowded = false;
+      for (const go of daemon.waiting.splice(0)) go();
+      await advance(1000);
+      expect(text()).not.toContain(slowText);
+      // 手放すものがなかったので、イベントの受け取りをあきらめていない
+      expect(daemon.streams.map((s) => s.open)).toEqual([true]);
+      if (!path.endsWith("/log")) expect(text()).toContain("変化があると、自動で更新します");
+    },
+  );
+
+  test("読み直しが毎回遅くても、イベントを受け取れないことは 1 度だけ読み上げる", async () => {
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1");
+    const status = document.querySelector("main > [role=status]");
+    const heard: (string | null | undefined)[] = [];
+    const observer = new MutationObserver(() => heard.push(status?.textContent));
+    observer.observe(status as Element, { childList: true, characterData: true, subtree: true });
+    daemon.crowded = true;
+    daemon.send("task.finished", { type: "task.finished" });
+    for (let i = 0; i < 4; i++) {
+      await advance(6000);
+      expect(text()).toContain(waitingText);
+      for (const go of daemon.waiting.splice(0)) {
+        daemon.crowded = false;
+        go();
+        daemon.crowded = true;
+      }
+      await advance(5500);
+    }
+    observer.disconnect();
+    expect(heard).toEqual([expect.stringContaining(pollingText)]);
   });
 
   test("ログの画面でも、実行の状態を読めていないことを伝える", async () => {

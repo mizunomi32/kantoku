@@ -29,7 +29,7 @@ export function RunsPage() {
   const runs = query.data?.runs;
   return (
     <Page title="実行の一覧">
-      <Announcement>{lostText(live, stalled)}</Announcement>
+      <Announcement>{lostText(live)}</Announcement>
       {!runs && error && (
         <ErrorNotice title="実行の一覧を読めませんでした" error={error} onRetry={query.refetch} />
       )}

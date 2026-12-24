@@ -61,15 +61,20 @@ export function useLive(runId: string | undefined, enabled: boolean): { live: Li
   const fetching = useIsFetching({ queryKey, exact: true }) > 0;
   useEffect(() => {
     if (!fetching) return;
-    const timer = setTimeout(() => {
-      setStalled(true);
-      setReleased(true);
-    }, STALL_MS);
+    const timer = setTimeout(() => setStalled(true), STALL_MS);
     return () => {
       clearTimeout(timer);
       setStalled(false);
     };
   }, [fetching]);
+  // つながっているのに読めない時間だけを数える。まだつながっていなければ、手放すものがない
+  // (手放したことにすると、遅い経路の最初の読み込みのあとも、イベントを受け取れない)
+  const holding = enabled && live === "live" && fetching;
+  useEffect(() => {
+    if (!holding) return;
+    const timer = setTimeout(() => setReleased(true), STALL_MS);
+    return () => clearTimeout(timer);
+  }, [holding]);
   useEffect(() => {
     if (!released) return;
     const onVisibility = () => {

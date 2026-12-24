@@ -5,7 +5,7 @@ import type { StreamState } from "../api/stream.ts";
 import { LogFeed, type LogPhase, type LogSnapshot } from "../log/feed.ts";
 import type { LineFormat } from "../log/window.ts";
 import { ApiText } from "./api-text.tsx";
-import { describeError, Empty, ErrorNotice } from "./feedback.tsx";
+import { describeError, Empty, ErrorNotice, SlowHint } from "./feedback.tsx";
 import { LogLines, type LogLinesHandle } from "./log-lines.tsx";
 import { StatusLabel } from "./status.tsx";
 
@@ -57,7 +57,12 @@ function endStatus({ state, missing }: LogEnd): ReactNode {
 function PhaseStatus({ phase }: { phase: LogPhase }) {
   switch (phase.kind) {
     case "loading":
-      return <StatusLabel tone="neutral">読み込んでいます</StatusLabel>;
+      return (
+        <StatusLabel tone="neutral">
+          読み込んでいます
+          <SlowHint />
+        </StatusLabel>
+      );
     case "following":
       return streamStatus(phase.stream);
     case "held":
