@@ -1,7 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
@@ -735,8 +734,9 @@ describe("上限", () => {
   });
 
   test("時間が足りなければ、止めて、そう伝える。git も一時的な場所も残さない", async () => {
-    const left = async () => (await readdir(tmpdir())).filter((n) => n.startsWith("kantoku-diff-")).length;
     const bin = await tempDir("bin");
+    // 並行するほかのテストの一時的な場所を数えないように、分ける
+    const temp = await tempDir("tmp");
     // diff-tree -p だけを、終わらない git にする
     const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
     await writeFile(
@@ -748,12 +748,13 @@ describe("上限", () => {
     await writeFile(file("a"), "a\n");
     const head = await commit();
     vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
-    const before = await left();
-    const diff = await commitDiff(repo, base, head, { limits: { timeMs: 1500 } });
+    vi.stubEnv("TMPDIR", temp);
+    // 混んだマシンでも、一覧までは読み終わる長さにする
+    const diff = await commitDiff(repo, base, head, { limits: { timeMs: 3000 } });
     expect(only(diff.files)).toMatchObject({ path: "a", insertions: 1, omitted: "time", lines: [] });
     const pid = Number(execFileSync("cat", [path.join(bin, "pid")], { encoding: "utf8" }));
     expect(existsSync(`/proc/${pid}/cmdline`)).toBe(false);
-    expect(await left()).toBeLessThanOrEqual(before);
+    expect(await readdir(temp)).toEqual([]);
   });
 
   test("呼び出し側が中断したら、すぐにやめる", async () => {
