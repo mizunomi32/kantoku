@@ -5,7 +5,8 @@ const GUARD_MS = 500;
 
 /**
  * 操作の確認。初めのフォーカスは「やめる」に置き、Enter を続けて押しても実行しない。
- * 閉じ方によらず、onClose を 1 度呼ぶ
+ * 閉じ方によらず、onClose を 1 度呼ぶ。
+ * 低い画面では children だけがスクロールする。note はボタンのすぐ上に固定して、読まずに押すことがないようにする
  */
 export function ConfirmDialog({
   title,
@@ -13,6 +14,8 @@ export function ConfirmDialog({
   cancel,
   onConfirm,
   onClose,
+  note,
+  describedBy = "",
   children,
 }: {
   title: string;
@@ -21,13 +24,17 @@ export function ConfirmDialog({
   cancel: string;
   onConfirm: () => void;
   onClose: () => void;
-  children: ReactNode;
+  /** 押す前に必ず見せること (費用など) */
+  note: ReactNode;
+  /** note と合わせて、開いたときに読み上げる要素の ID。長い一覧は含めない */
+  describedBy?: string | undefined;
+  children?: ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const opened = useRef(0);
   const titleId = useId();
-  const bodyId = useId();
+  const noteId = useId();
   useEffect(() => {
     // 開発のときは StrictMode で 2 度呼ばれる。片付けで閉じると onClose が呼ばれるので、開いたままにする (消えれば閉じる)
     if (!dialog.current?.open) dialog.current?.showModal();
@@ -39,10 +46,16 @@ export function ConfirmDialog({
     if (confirm === undefined) cancelButton.current?.focus();
   }, [confirm]);
   return (
-    <dialog ref={dialog} aria-labelledby={titleId} aria-describedby={bodyId} onClose={onClose}>
+    <dialog
+      ref={dialog}
+      aria-labelledby={titleId}
+      aria-describedby={`${noteId} ${describedBy}`.trim()}
+      onClose={onClose}
+    >
       <h2 id={titleId}>{title}</h2>
-      <div id={bodyId} className="dialog-body">
-        {children}
+      {children && <div className="dialog-body">{children}</div>}
+      <div id={noteId} className="dialog-note">
+        {note}
       </div>
       <div className="dialog-buttons">
         <button ref={cancelButton} type="button" onClick={() => dialog.current?.close()}>

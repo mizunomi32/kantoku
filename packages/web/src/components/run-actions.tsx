@@ -73,26 +73,30 @@ export function RunActions({ run, live, onChanged }: { run: Run; live: Live; onC
   const close = () => {
     setAsking(undefined);
     // 開いたボタンは、別のボタンに替わっていることがある
-    container.current?.querySelector("button")?.focus();
+    // 確認の間に、止める操作がなくなっていることもある
+    (container.current?.querySelector("button") ?? container.current)?.focus();
   };
 
   const running = run.status === "running";
-  if (health?.scope === "read") {
-    return (
-      <p className="actions hint">
-        見るだけの（参照用の）トークンで開いているので、{running ? "取り消し" : "再実行"}
-        はできません。操作するには、<code>kantoku web</code> の URL を開いてください
-      </p>
-    );
-  }
+  const readOnly = health?.scope === "read";
   return (
-    <div className="actions" ref={container} tabIndex={-1}>
-      {health &&
-        (running ? (
-          <Cancel run={run} live={live} container={container} onAsk={() => setAsking("cancel")} />
-        ) : (
-          <Rerun run={run} container={container} onAsk={() => setAsking("rerun")} follow={follow} />
-        ))}
+    <>
+      <div className="actions" ref={container} tabIndex={-1}>
+        {health &&
+          (running && readOnly ? (
+            <ReadOnly action="取り消し" />
+          ) : running ? (
+            <Cancel run={run} live={live} container={container} onAsk={() => setAsking("cancel")} />
+          ) : (
+            <Rerun
+              run={run}
+              readOnly={readOnly}
+              container={container}
+              onAsk={() => setAsking("rerun")}
+              follow={follow}
+            />
+          ))}
+      </div>
       {asking === "cancel" && (
         <CancelDialog
           run={run}
@@ -107,7 +111,16 @@ export function RunActions({ run, live, onChanged }: { run: Run; live: Live; onC
           onConfirm={(tasks) => void follow(startRerun(run.id, tasks))}
         />
       )}
-    </div>
+    </>
+  );
+}
+
+function ReadOnly({ action }: { action: string }) {
+  return (
+    <p className="hint">
+      見るだけの（参照用の）トークンで開いているので、{action}
+      はできません。操作するには、<code>kantoku web</code> の URL を開いてください
+    </p>
   );
 }
 
@@ -144,8 +157,8 @@ function Cancel({
       </p>
     );
   }
-  // つながるまでは、止められる実行か分からない。daemon が止まったときは、その知らせだけにする
-  if (live === "connecting" || live === "ended") return null;
+  // つながるまでは、止められる実行か分からない。daemon が止まったら、頼む相手がいない
+  const available = live !== "connecting" && live !== "ended";
   return (
     <>
       {state.kind === "failed" && !stopping && (
@@ -157,14 +170,16 @@ function Cancel({
           }
           error={state.error}
         >
-          <p>まだ動いていれば、もう一度止めてください。続けて頼んでも問題はありません。</p>
+          {available && <p>まだ動いていれば、もう一度止めてください。続けて頼んでも問題はありません。</p>}
         </ErrorNotice>
       )}
-      <ActionButton container={container} busy={stopping || state.kind === "sending"} onPress={onAsk}>
-        {stopping || state.kind === "sending" ? "止めています…" : "実行を止める…"}
-      </ActionButton>
+      {available && (
+        <ActionButton container={container} busy={stopping || state.kind === "sending"} onPress={onAsk}>
+          {stopping || state.kind === "sending" ? "止めています…" : "実行を止める…"}
+        </ActionButton>
+      )}
       <span className="beside hint" role="status">
-        {stopping && "エージェントが止まるまで、少しかかることがあります"}
+        {available && stopping && "エージェントが止まるまで、少しかかることがあります"}
       </span>
     </>
   );
@@ -181,25 +196,29 @@ function CancelDialog({ run, onClose, onConfirm }: { run: Run; onClose: () => vo
       cancel={over || stopping ? "閉じる" : "止めない"}
       onClose={onClose}
       onConfirm={onConfirm}
-    >
-      <p role="status">
-        {over
-          ? "この実行は、もう終わりました。"
-          : stopping
-            ? "この実行は、もう止めている途中です。"
-            : `動いているエージェントを止め、終わっていない ${unfinished} 件のタスクを中断にします。それまでの変更は、ブランチに残ります。`}
-      </p>
-    </ConfirmDialog>
+      note={
+        <p role="status">
+          {over
+            ? "この実行は、もう終わりました。"
+            : stopping
+              ? "この実行は、もう止めている途中です。"
+              : `動いているエージェントを止め、終わっていない ${unfinished} 件のタスクを中断にします。それまでの変更は、ブランチに残ります。`}
+        </p>
+      }
+    />
   );
 }
 
 function Rerun({
   run,
+  readOnly,
   container,
   onAsk,
   follow,
 }: {
   run: Run;
+  /** 参照用のトークンか。前に頼んだ再実行の結果は出すが、操作は出さない */
+  readOnly: boolean;
   container: Container;
   onAsk: () => void;
   follow: (started: Promise<string | undefined>) => Promise<void>;
@@ -229,9 +248,9 @@ function Rerun({
           count={state.request.tasks?.length ?? run.tasks.length}
           error={state.error}
           container={container}
-          onResend={() => void follow(resendRerun(run.id))}
+          onResend={readOnly ? undefined : () => void follow(resendRerun(run.id))}
         />
-      ) : run.rerunnable === true ? (
+      ) : readOnly ? null : run.rerunnable === true ? (
         <ActionButton container={container} busy={sending} onPress={onAsk}>
           {sending ? "再実行を始めています…" : "再実行…"}
         </ActionButton>
@@ -241,6 +260,7 @@ function Rerun({
           <code>kantoku run</code> で実行してください
         </p>
       )}
+      {readOnly && <ReadOnly action="再実行" />}
     </>
   );
 }
@@ -256,26 +276,36 @@ function UnknownRerun({
   count: number;
   error: Error;
   container: Container;
-  onResend: () => void;
+  /** なければ、操作のボタンを出さない */
+  onResend: (() => void) | undefined;
 }) {
   return (
     <ErrorNotice title="再実行が始まったか、分かりません" error={error}>
+      {onResend && (
+        <p>
+          同じ要求を送り直すと、もう始まっていればその実行を開き、まだなら {count}{" "}
+          件のタスクをここで始めます（費用がかかります）。二重には始まりません。
+        </p>
+      )}
       <p>
-        同じ要求を送り直すと、もう始まっていればその実行を開き、まだなら {count}{" "}
-        件のタスクをここで始めます（費用がかかります）。二重には始まりません。
+        {onResend && "送り直さずに"}確かめるには、<Link to="/">実行の一覧</Link>
+        で新しい実行がないかを見てください。
+        {onResend && "この知らせを消したあとの再実行は、別の実行として始まります。"}
       </p>
       <p>
-        送り直さずに確かめるには、<Link to="/">実行の一覧</Link>で新しい実行がないかを見てください。
-        この知らせを消したあとの再実行は、別の実行として始まります。
+        daemon を起動し直すと URL が変わることがあり、新しい URL の画面には、この知らせは出ません。
+        <code>kantoku web</code> の新しい URL を開き、もう一度動かす前に、一覧を確かめてください。
       </p>
-      <div className="notice-buttons">
-        <ActionButton container={container} onPress={onResend}>
-          同じ要求を送り直す
-        </ActionButton>
-        <ActionButton container={container} onPress={() => forgetRerun(runId)}>
-          知らせを消す
-        </ActionButton>
-      </div>
+      {onResend && (
+        <div className="notice-buttons">
+          <ActionButton container={container} onPress={onResend}>
+            同じ要求を送り直す
+          </ActionButton>
+          <ActionButton container={container} onPress={() => forgetRerun(runId)}>
+            知らせを消す
+          </ActionButton>
+        </div>
+      )}
     </ErrorNotice>
   );
 }
@@ -295,6 +325,7 @@ function RerunDialog({
   const tasks = onlyFailed ? failed : run.tasks;
   const cost = tasks.reduce((sum, t) => sum + taskCost(t), 0);
   const name = useId();
+  const hintId = useId();
   return (
     <ConfirmDialog
       title="もう一度動かしますか"
@@ -302,11 +333,13 @@ function RerunDialog({
       cancel="やめる"
       onClose={onClose}
       onConfirm={() => onConfirm(onlyFailed ? failed.map((t) => t.id) : null)}
+      note={
+        <p>
+          <strong>エージェントを動かすので、費用がかかります。</strong>
+        </p>
+      }
+      describedBy={hintId}
     >
-      <p>
-        <strong>エージェントを動かすので、費用がかかります。</strong>
-        {cost > 0 && `下のタスクの前回の費用は ${formatCost(cost)} でした（報告された分だけ）。`}
-      </p>
       {choosable && (
         <fieldset>
           <legend>動かすタスク</legend>
@@ -330,7 +363,8 @@ function RerunDialog({
           ))}
         </ul>
       </section>
-      <p className="hint">
+      {cost > 0 && <p>これらのタスクの前回の費用は {formatCost(cost)} でした（報告された分だけ）。</p>}
+      <p id={hintId} className="hint">
         元の実行を始めたときの設定で、新しい実行として動かします。あとで直したタスクファイルは使いません。
         ベースは、<ApiText>{run.baseRef}</ApiText> のいまのコミットです。
       </p>

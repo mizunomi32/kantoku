@@ -2,7 +2,7 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { RERUN_ATTEMPTS, resetActions } from "../src/api/actions.ts";
+import { RERUN_ATTEMPTS, resetActions, startRerun } from "../src/api/actions.ts";
 import type { Run, Task } from "../src/api/records.ts";
 import { App } from "../src/app.tsx";
 import { createAppRouter } from "../src/router.tsx";
@@ -109,6 +109,7 @@ async function open(path = "/runs/r1") {
   await advance(0);
   return router;
 }
+const text = () => document.body.textContent ?? "";
 const button = (name: string) => screen.getByRole("button", { name });
 const press = (name: string) => fireEvent.click(button(name));
 /** 確認を開き、二度押しとみなされない時間だけ待つ */
@@ -237,6 +238,42 @@ describe("再実行", () => {
     expect(daemon.posts).toHaveLength(1);
   });
 
+  test("読み上げる説明は、費用と、使う設定だけにする。タスクの一覧は含めない", async () => {
+    fakeDaemon(record());
+    await open();
+    await ask("再実行…");
+    const ids = screen.getByRole("dialog").getAttribute("aria-describedby")?.split(" ") ?? [];
+    const described = ids.map((id) => document.getElementById(id)?.textContent).join("");
+    expect(described).toContain("費用がかかります");
+    expect(described).toContain("元の実行を始めたときの設定");
+    expect(described).not.toContain("bad");
+  });
+
+  test("応答を待つ間と、結果が分からない間は、画面によらず、別の再実行を始めない", async () => {
+    const daemon = fakeDaemon(record());
+    let fail: ((e: Error) => void) | undefined;
+    daemon.intercept = () =>
+      new Promise((_, reject) => {
+        fail = reject;
+      });
+    await open();
+    await ask("再実行…");
+    press("2 件のタスクを動かす");
+    await advance(100);
+    // 置いた要求を読めなくても (sessionStorage が使えない)、記憶だけで断る
+    window.sessionStorage.clear();
+    expect(await startRerun("r1", null)).toBeUndefined();
+    expect(daemon.posts).toHaveLength(1);
+    daemon.intercept = lost;
+    fail?.(new TypeError("Failed to fetch"));
+    await advance(5000);
+    expect(screen.getByRole("alert").textContent).toContain("再実行が始まったか、分かりません");
+    window.sessionStorage.clear();
+    const sent = daemon.posts.length;
+    expect(await startRerun("r1", null)).toBeUndefined();
+    expect(daemon.posts).toHaveLength(sent);
+  });
+
   test("やめると何も送らず、フォーカスを開いたボタンに戻す", async () => {
     const daemon = fakeDaemon(record());
     await open();
@@ -296,6 +333,112 @@ describe("再実行", () => {
       expect(router.state.location.pathname).toBe("/runs/new1");
     },
   );
+
+  describe("同じタブの別の画面で、結果が分からなくなった要求", () => {
+    const other = { key: "0123456789abcdef-other", tasks: ["bad"] };
+    const store = (request: unknown) =>
+      window.sessionStorage.setItem("kantoku.rerun.r1", JSON.stringify(request));
+    const unknown = "再実行が始まったか、分かりません";
+
+    test("「戻る」で止めてあった画面が戻ったら、読み直して知らせる", async () => {
+      const daemon = fakeDaemon(record());
+      const router = await open();
+      expect(button("再実行…")).toBeDefined();
+      store(other);
+      act(() => void window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+      expect(screen.getByRole("alert").textContent).toContain(unknown);
+      expect(screen.queryByRole("button", { name: "再実行…" })).toBeNull();
+      press("同じ要求を送り直す");
+      await advance(100);
+      expect(daemon.posts.map(({ key, body }) => ({ key, body }))).toEqual([
+        { key: other.key, body: { tasks: other.tasks } },
+      ]);
+      expect(router.state.location.pathname).toBe("/runs/new1");
+    });
+
+    test("画面が気付いていなくても、確認のあと、送る前に読み直す", async () => {
+      const daemon = fakeDaemon(record());
+      await open();
+      await ask("再実行…");
+      store(other);
+      press("2 件のタスクを動かす");
+      await advance(5000);
+      expect(daemon.posts).toEqual([]);
+      expect(screen.getByRole("alert").textContent).toContain(unknown);
+    });
+
+    test.each([
+      ["新しい要求を置いた", other, other.key],
+      ["結果を確かめて消した", undefined, undefined],
+    ])("送り直しを待つ間に、別の画面が%sなら、自動では送り直さない", async (_, stored, key) => {
+      const daemon = fakeDaemon(record());
+      daemon.intercept = lost;
+      await open();
+      await ask("再実行…");
+      press("2 件のタスクを動かす");
+      await act(() => vi.advanceTimersByTimeAsync(100));
+      if (stored) store(stored);
+      else window.sessionStorage.clear();
+      await advance(5000);
+      expect(daemon.posts).toHaveLength(1);
+      daemon.intercept = undefined;
+      press("同じ要求を送り直す");
+      await advance(100);
+      expect(daemon.posts.at(-1)?.key).toBe(key ?? daemon.posts[0]?.key);
+    });
+
+    test("前の要求の結果が分かっても、別の画面が置いた要求は忘れない", async () => {
+      const daemon = fakeDaemon(record());
+      let answer: ((res: Response) => void) | undefined;
+      daemon.intercept = () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        });
+      await open();
+      await ask("再実行…");
+      press("2 件のタスクを動かす");
+      store(other);
+      answer?.(apiFailure(409, "base_not_found"));
+      await advance(100);
+      expect(window.sessionStorage.getItem("kantoku.rerun.r1")).toContain(other.key);
+    });
+  });
+
+  test("止まっていた画面が、ずっとあとに動き出しても、自動では送り直さない", async () => {
+    const daemon = fakeDaemon(record());
+    daemon.intercept = lost;
+    await open();
+    await ask("再実行…");
+    press("2 件のタスクを動かす");
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(daemon.posts).toHaveLength(1);
+    // 時計だけが進み、タイマーは止まっている
+    vi.setSystemTime(Date.now() + 61_000);
+    await advance(5000);
+    expect(daemon.posts).toHaveLength(1);
+    const { textContent } = screen.getByRole("alert");
+    expect(textContent).toContain("再実行が始まったか、分かりません");
+    // daemon を起動し直すと、覚えた要求は新しい URL の画面からは見えない
+    expect(textContent).toMatch(/kantoku web の新しい URL を開き、もう一度動かす前に、一覧を確かめて/);
+    // 自分で送り直すのは、新しい判断なので、またすぐに送る
+    daemon.intercept = undefined;
+    press("同じ要求を送り直す");
+    await advance(100);
+    expect(new Set(daemon.posts.map((p) => p.key)).size).toBe(1);
+    expect(daemon.registered.size).toBe(1);
+  });
+
+  test("参照用のトークンでも、結果の分からない再実行は隠さない。操作は出さない", async () => {
+    window.sessionStorage.setItem("kantoku.rerun.r1", JSON.stringify({ key: "k".repeat(32), tasks: null }));
+    const daemon = fakeDaemon(record());
+    daemon.scope = "read";
+    await open();
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("再実行が始まったか、分かりません");
+    expect(within(alert).queryByRole("button")).toBeNull();
+    expect(alert.textContent).not.toContain("送り直");
+    expect(screen.getByText(/参照用の.*再実行\s*はできません/)).toBeDefined();
+  });
 
   test("知らせを消したあとは、新しいキーで始める", async () => {
     const daemon = fakeDaemon(record());
@@ -414,6 +557,7 @@ describe("取り消し", () => {
     const daemon = fakeDaemon(running());
     await open();
     await ask("実行を止める…");
+    button("実行を止める").focus();
     daemon.runs[0] = running({ tasks: [task("now", "running"), task("wait", "interrupted")] });
     daemon.emit("task.finished");
     await advance(1000);
@@ -436,6 +580,22 @@ describe("取り消し", () => {
     press("閉じる");
     expect(document.activeElement).toBe(button("再実行…"));
     expect(daemon.posts).toEqual([]);
+  });
+
+  test("確認している間に daemon が止まったら、頼んでも届かないことを伝え、フォーカスを近くに残す", async () => {
+    const daemon = fakeDaemon(running());
+    await open();
+    await ask("実行を止める…");
+    daemon.intercept = lost;
+    daemon.emit("end");
+    await advance(100);
+    press("実行を止める");
+    await advance(100);
+    expect(document.activeElement?.className).toBe("actions");
+    expect(text()).toContain("取り消しが届いたか、分かりません");
+    // 頼む相手がいないので、もう一度止めるようには言わない
+    expect(text()).not.toContain("もう一度止めて");
+    expect(screen.queryByRole("button", { name: "実行を止める…" })).toBeNull();
   });
 
   test("届く前に終わっていたら (run_not_running)、失敗とはせずに、そう伝える", async () => {

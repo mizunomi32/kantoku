@@ -61,6 +61,9 @@ class States<S extends { kind: string }> {
     this.#states.set(runId, state);
     for (const listener of [...this.#listeners]) listener();
   }
+  ids(): string[] {
+    return [...this.#states.keys()];
+  }
   clear(): void {
     this.#states.clear();
   }
@@ -69,12 +72,23 @@ class States<S extends { kind: string }> {
 /** 結果の分からない再実行は、画面を読み直しても忘れないよう、このタブの sessionStorage にも置く (トークンは入れない) */
 const storageKey = (runId: string) => `kantoku.rerun.${runId}`;
 
-function remember(runId: string, request: RerunRequest | undefined): void {
+/** 置けたら true。使えなければ、画面を読み直すまでの間だけ覚えておく */
+function remember(runId: string, request: RerunRequest): boolean {
   try {
-    if (request) window.sessionStorage.setItem(storageKey(runId), JSON.stringify(request));
-    else window.sessionStorage.removeItem(storageKey(runId));
+    window.sessionStorage.setItem(storageKey(runId), JSON.stringify(request));
+    return true;
   } catch {
-    // 使えなければ、画面を読み直すまでの間だけ覚えておく
+    return false;
+  }
+}
+
+/** 結果が分かった要求を消す。同じタブの別の画面が置いた、ほかの要求は消さない */
+function unremember(runId: string, { key }: RerunRequest): void {
+  if (remembered(runId)?.key !== key) return;
+  try {
+    window.sessionStorage.removeItem(storageKey(runId));
+  } catch {
+    // 使えなければ、置いてもいない
   }
 }
 
@@ -111,6 +125,12 @@ export const RERUN_RETRY_MS = 1000;
 /** 自動で送る回数。CLI と同じ */
 export const RERUN_ATTEMPTS = 3;
 
+/**
+ * 確認してから、自動で送り直してよい時間。画面が止まっていると (戻る操作で戻れる画面、端末のスリープ)、
+ * 待ち時間がずっとあとに明けることがある。そのときに送ると、利用者の知らないうちに始まる
+ */
+const RESEND_WITHIN_MS = 60_000;
+
 /** crypto.randomUUID は、HTTP で開いた画面 (ループバックのほか) では使えない */
 const newKey = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -140,39 +160,69 @@ async function send(
   /** 前に送ったものが、届いているかもしれない */
   sentBefore: boolean,
 ): Promise<string | undefined> {
+  // スリープの間も進む時計で計る
+  const confirmedAt = Date.now();
   reruns.set(runId, { kind: "sending", request });
   // 応答を待つ間に画面を読み直されても、始まったかもしれないことを忘れない
-  remember(runId, request);
+  const saved = remember(runId, request);
+  const giveUp = (error: Error): undefined => {
+    // 止まっていた間に、同じタブの別の画面が新しい要求を置いていれば、そちらを残す
+    const stored = remembered(runId);
+    const latest = stored && stored.key !== request.key ? stored : request;
+    remember(runId, latest);
+    reruns.set(runId, { kind: "unknown", request: latest, error });
+  };
   let maybeSent = sentBefore;
   for (let attempt = 1; ; attempt++) {
     try {
       const started = await postRerun(runId, request);
-      remember(runId, undefined);
+      unremember(runId, request);
       reruns.set(runId, { kind: "started", runId: started });
       return started;
     } catch (e) {
       const error = toError(e);
       if (isRefusal(e)) {
-        if (maybeSent) {
-          // この要求は断られたが、前に送ったものがまだ届いていないだけかもしれない
-          reruns.set(runId, { kind: "unknown", request, error });
-        } else {
-          remember(runId, undefined);
-          // トークンが断られたときは、入力欄に戻って理由が出る
-          const unauthorized = e instanceof ApiFailure && e.status === 401;
-          reruns.set(runId, unauthorized ? IDLE : { kind: "refused", error });
-        }
+        // この要求は断られたが、前に送ったものがまだ届いていないだけかもしれない
+        if (maybeSent) return giveUp(error);
+        unremember(runId, request);
+        // トークンが断られたときは、入力欄に戻って理由が出る
+        const unauthorized = e instanceof ApiFailure && e.status === 401;
+        reruns.set(runId, unauthorized ? IDLE : { kind: "refused", error });
         return undefined;
       }
       maybeSent = true;
-      if (attempt >= RERUN_ATTEMPTS) {
-        reruns.set(runId, { kind: "unknown", request, error });
-        return undefined;
-      }
+      if (attempt >= RERUN_ATTEMPTS) return giveUp(error);
+      await new Promise((resolve) => setTimeout(resolve, RERUN_RETRY_MS));
+      const late = Math.abs(Date.now() - confirmedAt) > RESEND_WITHIN_MS;
+      // 止まっていた間に、別の画面でこの要求の結果を確かめたか、知らせを消したか
+      const settled = saved && remembered(runId)?.key !== request.key;
+      if (late || settled) return giveUp(error);
     }
-    await new Promise((resolve) => setTimeout(resolve, RERUN_RETRY_MS));
   }
 }
+
+/**
+ * 覚えている状態を、sessionStorage に合わせる。同じタブの別の画面 (読み直す前や後のもの) が、結果の分からない要求を
+ * 置いていれば、それを出して true を返す
+ */
+function recall(runId: string): boolean {
+  const state = reruns.get(runId);
+  const request = remembered(runId);
+  // 送っている途中のものは、送り直す前に自分で確かめる
+  if (!request || state.kind === "sending") return false;
+  if (state.kind === "unknown" && state.request.key === request.key) return false;
+  reruns.set(runId, {
+    kind: "unknown",
+    request,
+    error: new ConnectionFailure("応答を受け取る前に、画面を移ったか、読み直しました"),
+  });
+  return true;
+}
+
+// 「戻る」で、止めてあった画面がそのまま戻ることがある。その間に別の画面で起きたことは、記憶にない
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) for (const runId of reruns.ids()) recall(runId);
+});
 
 /**
  * 終わった実行を、もう一度動かす。確認して押すたびに 1 度だけ呼ぶ。
@@ -180,20 +230,23 @@ async function send(
  */
 export async function startRerun(runId: string, tasks: string[] | null): Promise<string | undefined> {
   const { kind } = reruns.get(runId);
-  if (kind === "sending" || kind === "unknown") return undefined;
+  if (kind === "sending" || kind === "unknown" || recall(runId)) return undefined;
   return send(runId, { key: newKey(), tasks }, false);
 }
 
 /** 結果の分からない再実行を、同じキーで送り直す。もう始まっていれば、その実行の ID が返る */
 export async function resendRerun(runId: string): Promise<string | undefined> {
   const state = reruns.get(runId);
+  // 別の要求に替わったら、見ていた内容と違うので、送らずに出し直す
+  if (recall(runId)) return undefined;
   return state.kind === "unknown" ? send(runId, state.request, true) : undefined;
 }
 
 /** 再実行の結果の表示を消す。結果の分からないものも、次からは別の再実行として扱う */
 export function forgetRerun(runId: string): void {
-  if (reruns.get(runId).kind === "sending") return;
-  remember(runId, undefined);
+  const state = reruns.get(runId);
+  if (state.kind === "sending") return;
+  if (state.kind === "unknown") unremember(runId, state.request);
   reruns.set(runId, IDLE);
 }
 

@@ -492,6 +492,16 @@ dialog {
   color: var(--text);
 }
 
+/* 低い画面では、中身だけをスクロールさせる。それも入らないほど低ければ、全体をスクロールする */
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog > * {
+  flex: none;
+}
+
 dialog::backdrop {
   background: rgb(0 0 0 / 45%);
 }
@@ -500,8 +510,13 @@ dialog h2 {
   margin-top: 0;
 }
 
-.dialog-body {
+dialog > .dialog-body {
   display: grid;
+  flex: 0 1 auto;
+  /* 低い画面でも一覧をつぶさずに、スクロールで全部見えるようにする */
+  grid-auto-rows: max-content;
+  min-height: 3rem;
+  overflow-y: auto;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
 }
@@ -548,10 +563,15 @@ dialog h2 {
   list-style: none;
 }
 
+.dialog-body + .dialog-note {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
 .dialog-buttons {
   gap: 0.75rem;
   justify-content: flex-end;
-  margin-top: 1.25rem;
+  margin-top: 0.75rem;
 }
 
 /* 横に並べる列が入りきらない幅。列の幅の合計より、十分に広いところで切り替える */
