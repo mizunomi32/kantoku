@@ -294,6 +294,43 @@ describe("runTasks", () => {
     expect(record.tasks[0]?.error).toMatch(/起動できません.*ENOENT/);
   });
 
+  test.each(["claude", "codex"] as const)(
+    "%s には、再試行に添える検証の出力も標準入力で渡し、引数には出さない",
+    async (agent) => {
+      const calls = path.join(shared, "calls.jsonl");
+      const bin = path.join(shared, "bin");
+      await mkdir(bin);
+      await writeFile(
+        path.join(bin, agent),
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const stdin = fs.readFileSync(0, "utf8");
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ argv: process.argv.slice(2), stdin }) + "\\n");
+fs.appendFileSync("tries.txt", "x");
+`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+      try {
+        const verify = 'test "$(cat tries.txt)" = xx || { echo "検証の$((40 + 2))番目の失敗"; false; }';
+        const { record } = await run(config([task("a", "unused", { agent, verify, retries: 1 })]));
+        expect(record.tasks[0]).toMatchObject({ status: "passed", attempts: [{}, {}] });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      const [first, second] = (await readFile(calls, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { argv: string[]; stdin: string });
+      expect(first?.stdin).toContain("a をやって");
+      expect(second?.stdin).toContain("a をやって");
+      expect(second?.stdin).toContain("検証の42番目の失敗");
+      for (const call of [first, second]) {
+        expect(call?.argv.join("\n")).not.toMatch(/a をやって|検証の/);
+      }
+    },
+  );
+
   test("検証を起動できなければ、不合格として再試行せずに error にする", async () => {
     const record = await runTasks(config([task("a", "echo a > a.txt", { verify: "true", retries: 1 })]), {
       taskFile: "k.yaml",

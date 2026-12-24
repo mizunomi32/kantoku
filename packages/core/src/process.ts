@@ -158,6 +158,8 @@ export interface SpawnSpec {
   shell: boolean;
   /** process.env に追加する環境変数 */
   env?: Record<string, string>;
+  /** 標準入力に書いて閉じる文字列。省略すると、標準入力は空 (/dev/null) */
+  input?: string;
 }
 
 export interface RunProcessOptions {
@@ -836,7 +838,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
         cwd: opts.cwd,
         shell: spec.shell,
         detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [spec.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         env: { ...process.env, ...spec.env },
       });
     } catch (e) {
@@ -853,6 +855,11 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
     child.on("error", (err) => {
       if (child.pid === undefined) finish({ exitCode: null, signal: null, spawnError: err.message });
     });
+    // 読まずに終わるか、標準入力を閉じたプロセスへの書き込みは失敗する (EPIPE)。結果は、終わり方と出力だけで決める。
+    // onSpawn は DB のロック待ちで長く止まることがあり、入力がしばらく来ないと待つのをやめるエージェントもあるので、先に書く。
+    // 一度に書き切れなかった分は Node が続けて書き、先頭のプロセスが終われば捨てる
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(spec.input);
     active.add(child);
     const stop = () => {
       kill("SIGTERM");
@@ -1099,6 +1106,7 @@ export function runProcess(spec: SpawnSpec, opts: RunProcessOptions): Promise<Pr
       if (streams.some((s) => !s.readableEnded)) cut(UNSTOPPED_CUT_REASON);
       draining = false;
       for (const s of streams) s.destroy();
+      child.stdin?.destroy();
       // 残ったプロセスが終わるまで、kantoku が終われなくなるのを防ぐ
       child.unref();
       finish({ exitCode: null, signal: null });

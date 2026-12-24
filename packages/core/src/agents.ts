@@ -48,6 +48,8 @@ function put<K extends keyof AgentOutcome>(out: AgentOutcome, key: K, value: unk
 /**
  * Claude Code: `claude -p --output-format stream-json`
  * 最後の `result` イベントに費用・セッション ID・最終メッセージが入る。
+ * プロンプトは標準入力で渡す (コマンドラインの引数は、ほかの利用者にも ps などで見える)。
+ * -p では、プロンプトの引数がなければ、標準入力の全体がプロンプトになる
  */
 export const claudeAdapter: AgentAdapter = {
   kind: "claude",
@@ -66,9 +68,7 @@ export const claudeAdapter: AgentAdapter = {
     if (o.allowedTools?.length) args.push("--allowed-tools", ...o.allowedTools);
     if (o.maxBudgetUsd !== undefined) args.push("--max-budget-usd", String(o.maxBudgetUsd));
     if (o.extraArgs) args.push(...o.extraArgs);
-    // --allowed-tools は値をいくつでも取るので、プロンプトは "--" の後ろに置く
-    args.push("--", prompt);
-    return { command: "claude", args, shell: false };
+    return { command: "claude", args, shell: false, input: prompt };
   },
   async outcome(_ctx, result) {
     const out: AgentOutcome = {};
@@ -91,6 +91,7 @@ export const claudeAdapter: AgentAdapter = {
  * Codex: `codex exec --json`
  * 最初の `thread.started` にスレッド ID、`turn.failed` と `error` にエラーが入る。
  * 最終メッセージは --output-last-message で書き出したファイルから読む。
+ * プロンプトは、claude と同じ理由で標準入力で渡す (プロンプトの引数を "-" にすると、標準入力から読む)
  */
 export const codexAdapter: AgentAdapter = {
   kind: "codex",
@@ -107,8 +108,9 @@ export const codexAdapter: AgentAdapter = {
     ];
     if (o.model) args.push("--model", o.model);
     if (o.extraArgs) args.push(...o.extraArgs);
-    args.push("--", prompt);
-    return { command: "codex", args, shell: false };
+    // --image のように値をいくつでも取るオプションが extraArgs にあっても、その値にならないよう "--" の後ろに置く
+    args.push("--", "-");
+    return { command: "codex", args, shell: false, input: prompt };
   },
   async outcome({ taskDir, attempt }, result) {
     const out: AgentOutcome = {};

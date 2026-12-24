@@ -168,10 +168,11 @@ describe("コマンドの出力", () => {
     const repo = await initRepo();
     await writeFile(
       path.join(repo, "k.yaml"),
-      'base: "main\\n並列数: 9"\ntasks:\n  - id: a\n    prompt: x\n    agent: command\nagents:\n  command:\n    run: "true"\n',
+      // git は、この日時の書き方を受け付けて、コミットに解決する
+      'base: "main@{now\\n並列数: 9}"\ntasks:\n  - id: a\n    prompt: x\n    agent: command\nagents:\n  command:\n    run: "true"\n',
     );
     const plan = await cli(repo, "run", "k.yaml", "--dry-run");
-    expect(plan.stdout).toContain("\nベース: main\\n並列数: 9\n並列数: 3\n");
+    expect(plan.stdout).toMatch(/\nベース: main@\{now\\n並列数: 9\} @ [0-9a-f]{8}\n並列数: 3\n/);
 
     const store = openStore(repo);
     const id = "20261220-100000-abcd";

@@ -12,6 +12,8 @@ export default defineConfig({
   retries: 0,
   timeout: 60_000,
   expect: { timeout: 15_000 },
+  // CI のジョブの上限 (15 分) より先に、Playwright が自分で止めて失敗にし、記録を残す
+  ...(process.env.CI ? { globalTimeout: 5 * 60_000 } : {}),
   reporter: "list",
   use: {
     browserName: "chromium",
