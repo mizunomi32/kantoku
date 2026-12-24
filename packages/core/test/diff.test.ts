@@ -4,7 +4,13 @@ import { chmod, mkdir, readdir, rename, rm, symlink, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { commitDiff, type DiffLimits, MissingCommitError, OversizedCommitError } from "../src/diff.ts";
+import {
+  commitDiff,
+  type DiffLimits,
+  MissingCommitError,
+  OddTreeError,
+  OversizedCommitError,
+} from "../src/diff.ts";
 import { git } from "../src/git.ts";
 import { initRepo, tempDir } from "./helpers.ts";
 
@@ -344,6 +350,94 @@ describe("git に大きすぎる仕事をさせない", () => {
     const diff = await commitDiff(repo, base, head);
     expect(diff.incompleteList).toBe(true);
     expect(read(bin, "calls")).not.toContain("diff-tree");
+  });
+
+  /** 1 件ずつ書いたツリー。git の書かない形も作れる */
+  const rawTree = (...entries: [mode: string, name: string, id: string][]) =>
+    writeTree(
+      Buffer.concat(
+        entries.map(([mode, name, id]) =>
+          Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(id, "hex")]),
+        ),
+      ),
+    );
+  const writeTree = (bytes: Buffer) =>
+    execFileSync("git", ["hash-object", "-t", "tree", "-w", "--stdin", "--literally"], {
+      cwd: repo,
+      input: bytes,
+      encoding: "utf8",
+    }).trim();
+  const commitTree = (tree: string) => plumb("", "commit-tree", tree, "-m", "x");
+
+  test("git の書かない形のツリーは、git に渡さずに断る", async () => {
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    const blob = plumb("x\n", "hash-object", "-w", "--stdin");
+    const dir = rawTree(["100644", "f", blob]);
+    const id = Buffer.from(blob, "hex");
+    const odd: Record<string, string> = {
+      "git がディレクトリと読むモード": rawTree(["000000040000", "d", dir]),
+      "0 で始まるモード": rawTree(["040000", "d", dir]),
+      知らないモード: rawTree(["100600", "f", blob]),
+      並びの違い: rawTree(["100644", "b", blob], ["100644", "a", blob]),
+      重なり: rawTree(["100644", "a", blob], ["100644", "a", blob]),
+      "/ の入った名前": rawTree(["100644", "a/", blob]),
+      空の名前: rawTree(["100644", "", blob]),
+      "0 だけのハッシュ": rawTree(["160000", "s", "0".repeat(40)]),
+      ディレクトリと書いたファイル: rawTree(["40000", "d", blob]),
+      ファイルと書いたディレクトリ: rawTree(["100644", "f", dir]),
+      空のディレクトリ名: rawTree(["40000", "", dir]),
+      "NUL がない": writeTree(Buffer.from(`100644 ${"n".repeat(40)}`)),
+      途中で切れたハッシュ: writeTree(Buffer.concat([Buffer.from("100644 f\0"), id.subarray(0, 10)])),
+    };
+    const bin = await wrapGit("");
+    for (const [name, tree] of Object.entries(odd)) {
+      const head = commitTree(tree);
+      await expect(commitDiff(repo, base, head), name).rejects.toThrow(OddTreeError);
+      await expect(commitDiff(repo, head, base), name).rejects.toThrow(OddTreeError);
+    }
+    expect(read(bin, "calls")).not.toContain("diff-tree");
+  });
+
+  test("同じ名前のファイルとディレクトリがあっても、git の一覧と同じになる", async () => {
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    const blob = plumb("x\n", "hash-object", "-w", "--stdin");
+    const dir = rawTree(["100644", "f", blob]);
+    const head = commitTree(rawTree(["100664", "a", blob], ["40000", "a", dir]));
+    const diff = await commitDiff(repo, base, head);
+    const added = diff.files.filter((f) => f.status === "added");
+    expect(added.map((f) => [f.path, f.lines.at(-1)])).toEqual([
+      ["a", "+x"],
+      ["a/f", "+x"],
+    ]);
+  });
+
+  test("同じツリーの組を何度も比べさせられても、読む量を数えて止め、ほかの処理を待たせない", async () => {
+    const blob = plumb("x\n", "hash-object", "-w", "--stdin");
+    const other = plumb("y\n", "hash-object", "-w", "--stdin");
+    const entry = (i: number, id: string) => `100644 blob ${id}\tf${String(i).padStart(5, "0")}\n`;
+    const same = Array.from({ length: 30_000 }, (_, i) => entry(i, blob)).join("");
+    const [old, changed] = [blob, other].map((id) => {
+      const large = plumb(same + entry(30_000, id), "mktree");
+      const root = Array.from({ length: 1000 }, (_, i) => `040000 tree ${large}\td${i}\n`).join("");
+      return commitTree(plumb(root, "mktree"));
+    }) as [string, string];
+    const diff = await commitDiff(repo, old, changed);
+    expect(diff).toMatchObject({ incompleteList: true, files: [] });
+
+    // 量の上限がなくても、期限と中断が効く
+    const limits = { treeBytes: Number.POSITIVE_INFINITY, timeMs: 2000 };
+    let turns = 0;
+    const timer = setInterval(() => turns++, 1);
+    expect((await commitDiff(repo, old, changed, { limits })).incompleteList).toBe(true);
+    clearInterval(timer);
+    expect(turns).toBeGreaterThan(20);
+    const controller = new AbortController();
+    const running = commitDiff(repo, old, changed, {
+      limits: { ...limits, timeMs: 60_000 },
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(new Error("もう要らない")), 1000);
+    await expect(running).rejects.toThrow("もう要らない");
   });
 
   test("コミットそのものが大きすぎれば、専用の例外にして、読まない", async () => {

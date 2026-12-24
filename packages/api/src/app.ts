@@ -4,6 +4,7 @@ import {
   type CommitDiff,
   commitDiff,
   MissingCommitError,
+  OddTreeError,
   OversizedCommitError,
   parseConfig,
   type RunRecord,
@@ -561,6 +562,7 @@ export function createApp(deps: ApiDeps) {
         if (e instanceof OversizedCommitError) {
           return c.json(apiError("commit_too_large", e.message), 422);
         }
+        if (e instanceof OddTreeError) return c.json(apiError("tree_unreadable", e.message), 422);
         if (ac.signal.aborted) return c.json(apiError("cancelled", "接続が切れたので、やめました"), 503);
         throw e;
       } finally {

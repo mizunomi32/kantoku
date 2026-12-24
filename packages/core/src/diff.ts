@@ -1,9 +1,10 @@
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { GitError, gitEnv } from "./git.ts";
 
 /** 差分の大きさと時間の上限 */
@@ -115,6 +116,14 @@ export class OversizedCommitError extends Error {
   override name = "OversizedCommitError";
 }
 
+/** git の書かない形のツリーがある。git と違う読み方をして、上限をすり抜けられないように、比べずに断る */
+export class OddTreeError extends Error {
+  override name = "OddTreeError";
+  constructor() {
+    super("コミットの中に、git の書かない形のツリーがあるので、差分を作れません");
+  }
+}
+
 const FULL_HASH = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const GITLINK = "160000";
 const LF = 10;
@@ -124,7 +133,14 @@ const LIST_ENTRY_BYTES = 100;
 /** 終わらせていない git と、消していない一時的な場所の後始末。daemon が途中で終わるときに呼ぶ */
 const leftovers = new Set<() => void>();
 process.on("exit", () => {
-  for (const clean of leftovers) clean();
+  // あとで足したもの (git) から片付ける。先に置き場を消すと、動いている git が使っている
+  for (const clean of [...leftovers].reverse()) {
+    try {
+      clean();
+    } catch {
+      // ほかの片付けを続ける
+    }
+  }
 });
 
 /**
@@ -192,7 +208,7 @@ type Ending = "done" | "stopped" | "time";
 type Receive = (chunk: Buffer) => boolean;
 /** by は、この時刻 (performance.now()) までに止める。全体の期限のほうが早ければ、そちら */
 type RunGit = (args: string[], receive: Receive, opts?: { input?: string; by?: number }) => Promise<Ending>;
-type ReadGit = RunGit & { readonly deadline: number };
+type ReadGit = RunGit & { readonly deadline: number; readonly signal: AbortSignal | undefined };
 
 /** 空の .git (dir) だけを見て、objects のオブジェクトを読む環境変数 */
 function isolatedEnv(dir: string, objects: string): NodeJS.ProcessEnv {
@@ -232,6 +248,12 @@ function gitReader(cwd: string, env: NodeJS.ProcessEnv, deadline: number, signal
       };
       const kill = () => child.kill("SIGKILL");
       leftovers.add(kill);
+      try {
+        // メモリーが足りなくなったら、daemon より先に git が止められるようにする (Linux だけ)
+        if (child.pid !== undefined) writeFileSync(`/proc/${child.pid}/oom_score_adj`, "1000");
+      } catch {
+        // できなくても、読むのには困らない
+      }
       const timer = setTimeout(() => stop("time"), Math.max(0, Math.min(by, deadline) - performance.now()));
       const onAbort = () => stop("stopped");
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -269,7 +291,7 @@ function gitReader(cwd: string, env: NodeJS.ProcessEnv, deadline: number, signal
         } else resolve(ending);
       });
     });
-  return Object.assign(run, { deadline });
+  return Object.assign(run, { deadline, signal });
 }
 
 /** max バイトまで受け取る。text は latin1 (バイトをそのまま持つ) */
@@ -375,7 +397,8 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
   ]);
   const { objects, ending: sized } =
     quick.ending === "done" ? await objectSizes(run, blobs) : { objects: new Map(), ending: quick.ending };
-  if (sized === "done" && blobs.some((id) => objects.get(id)?.type !== "blob")) {
+  if (blobs.some((id) => (objects.get(id)?.type ?? "blob") !== "blob")) throw new OddTreeError();
+  if (sized === "done" && blobs.some((id) => !objects.has(id))) {
     throw new MissingCommitError("比べるコミットの中のファイルが、リポジトリにもうありません");
   }
 
@@ -492,35 +515,46 @@ interface TreeEntry {
   id: string;
 }
 
-/** ツリーの中身を、書いてある順に読む */
+/** git がツリーに書くモードと、差分で使う形。ディレクトリは undefined。100664 は、昔の git が書いた */
+const TREE_MODES: ReadonlyMap<string, string | undefined> = new Map([
+  ["40000", undefined],
+  ["100644", "100644"],
+  ["100664", "100644"],
+  ["100755", "100755"],
+  ["120000", "120000"],
+  ["160000", GITLINK],
+]);
+
+/** 並べる順。git は、ディレクトリの名前の後ろに / を付けたバイト列の順に並べる */
+const treeKey = (e: TreeEntry) => (e.mode === undefined ? `${e.name}/` : e.name);
+
+/** ツリーの中身を順に読む。git が書かない形 (並びの違い、重なりも) なら OddTreeError */
 function* treeEntries(tree: Buffer, idBytes: number): Generator<TreeEntry, undefined> {
   let at = 0;
+  let last = "";
   while (at < tree.length) {
-    const space = tree.indexOf(0x20, at);
-    const nul = tree.indexOf(0, at);
+    const mode = tree.toString("latin1", at, at + 7).split(" ", 1)[0] as string;
+    const start = at + mode.length + 1;
+    const nul = tree.indexOf(0, start);
     const end = nul + 1 + idBytes;
-    const mode = Number.parseInt(tree.toString("latin1", at, Math.min(space, at + 8)), 8);
-    if (space < 0 || nul < space || end > tree.length || Number.isNaN(mode)) {
-      throw new GitError("ツリーを読めません");
-    }
-    const type = mode & 0o170000;
-    yield {
-      name: tree.toString("latin1", space + 1, nul),
-      mode:
-        type === 0o040000
-          ? undefined
-          : type === 0o100000
-            ? mode & 0o100
-              ? "100755"
-              : "100644"
-            : type === 0o120000
-              ? "120000"
-              : GITLINK,
+    if (!TREE_MODES.has(mode) || nul <= start || end > tree.length) throw new OddTreeError();
+    const entry: TreeEntry = {
+      name: tree.toString("latin1", start, nul),
+      mode: TREE_MODES.get(mode),
       id: tree.toString("hex", nul + 1, end),
     };
+    const key = treeKey(entry);
+    if (entry.name.includes("/") || key <= last || /^0+$/.test(entry.id)) throw new OddTreeError();
+    last = key;
+    yield entry;
     at = end;
   }
 }
+
+/** ツリーの深さの上限。git にも上限があり、超えると失敗する (2048) */
+const MAX_TREE_DEPTH = 1000;
+/** これだけ比べるたびに、ほかの処理に譲り、期限と中断を確かめる */
+const ENTRIES_PER_TURN = 2000;
 
 /**
  * 2 つのコミットのツリーを上から順に比べ、変わったファイルの一覧を作る (名前の変更は探さない)。
@@ -532,6 +566,7 @@ async function walkTrees(run: ReadGit, base: string, commit: string, limits: Dif
   const changes: Change[] = [];
   let listed = 0;
   let read = 0;
+  let steps = 0;
   const finish = (ending: Ending) => ({
     changes: changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
     ending,
@@ -547,16 +582,19 @@ async function walkTrees(run: ReadGit, base: string, commit: string, limits: Dif
   /** 比べるツリーの組。ない側は undefined */
   let level: { dir: string; oldId?: string | undefined; newId?: string | undefined }[] =
     oldRoot === newRoot ? [] : [{ dir: "", oldId: oldRoot, newId: newRoot }];
-  while (level.length) {
+  for (let depth = 0; level.length; depth++) {
+    if (depth >= MAX_TREE_DEPTH) return finish("stopped");
     const ids = [...new Set(level.flatMap((p) => [p.oldId, p.newId]).filter((id) => id !== undefined))];
     const sizes = await objectSizes(run, ids);
     if (sizes.ending !== "done") return finish(sizes.ending);
     for (const id of ids) {
       const object = sizes.objects.get(id);
-      if (object?.type !== "tree") {
-        throw new MissingCommitError("比べるコミットの中のツリーが、リポジトリにもうありません");
-      }
-      read += object.size;
+      if (!object) throw new MissingCommitError("比べるコミットの中のツリーが、リポジトリにもうありません");
+      if (object.type !== "tree") throw new OddTreeError();
+    }
+    // 同じツリーでも、組ごとに読み比べる
+    for (const { oldId, newId } of level) {
+      for (const id of [oldId, newId]) read += (id && sizes.objects.get(id)?.size) || 0;
     }
     if (read > limits.treeBytes) return finish("stopped");
     const trees = await readTrees(run, ids);
@@ -567,12 +605,15 @@ async function walkTrees(run: ReadGit, base: string, commit: string, limits: Dif
         treeEntries((id && trees.get(id)) || Buffer.alloc(0), base.length / 2);
       const olds = entries(oldId);
       const news = entries(newId);
-      // どちらも、ディレクトリの名前の後ろに / を付けたバイト列の順に並んでいる
-      const key = (e: TreeEntry) => (e.mode === undefined ? `${e.name}/` : e.name);
       let a = olds.next().value;
       let b = news.next().value;
       while (a || b) {
-        const order = !a ? 1 : !b ? -1 : key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0;
+        if (++steps % ENTRIES_PER_TURN === 0) {
+          await nextTurn();
+          run.signal?.throwIfAborted();
+          if (performance.now() > run.deadline) return finish("time");
+        }
+        const order = !a ? 1 : !b ? -1 : treeKey(a) < treeKey(b) ? -1 : treeKey(a) > treeKey(b) ? 1 : 0;
         const before = order <= 0 ? a : undefined;
         const after = order >= 0 ? b : undefined;
         if (before) a = olds.next().value;

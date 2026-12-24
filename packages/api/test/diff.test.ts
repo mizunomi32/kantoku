@@ -98,6 +98,13 @@ test("実行・タスク・コミットの記録がないことと、コミッ�
   expect(await get("/api/runs/run-3/tasks/a/diff")).toEqual([410, "commit_gone"]);
   expect(await get("/api/runs/run-4/tasks/a/diff")).toEqual([410, "commit_gone"]);
   expect(await get("/api/runs/run-5/tasks/a/diff")).toEqual([422, "commit_too_large"]);
+  const odd = execFileSync("git", ["hash-object", "-t", "tree", "-w", "--stdin", "--literally"], {
+    cwd: repo,
+    input: "100600 broken",
+    encoding: "utf8",
+  }).trim();
+  record("run-6", base, git("commit-tree", odd, "-m", "x"));
+  expect(await get("/api/runs/run-6/tasks/a/diff")).toEqual([422, "tree_unreadable"]);
   expect(errors).toEqual([]);
 });
 
