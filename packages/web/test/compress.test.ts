@@ -17,7 +17,7 @@ test("画面のビルドで、大きなテキストのファイルの隣に、�
   const text = "const a = 1;\n".repeat(1000);
   const names = ["index.html", "assets/a.js", "assets/a.css", "assets/a.svg"];
   for (const name of [...names, "assets/a.png"]) await writeFile(path.join(dir, name), text);
-  await writeFile(path.join(dir, "assets", "small.js"), "export {};");
+  await writeFile(path.join(dir, "assets", "small.js"), text.slice(0, 1023));
 
   // 本物の設定に入っていることも確かめる
   const root = fileURLToPath(new URL("..", import.meta.url));
