@@ -529,6 +529,84 @@ describe("git に大きすぎる仕事をさせない", () => {
     expect(diff.renames).toBe("none");
   });
 
+  test.each([
+    [2, 2, undefined],
+    [3, 2, "some"],
+  ] as const)(
+    "中身も変わった名前の変更が %i 件で、上限が %i 件なら、renames は %s",
+    async (count, renameFiles, renames) => {
+      const text = (i: number) => Array.from({ length: 20 }, (_, n) => `${i} の ${n} 行目\n`).join("");
+      const names = Array.from({ length: count }, (_, i) => i);
+      const diff = await diffOf(
+        async () => {
+          for (const i of names) await writeFile(file(`old${i}`), text(i));
+          await writeFile(file("empty-old"), "");
+        },
+        async () => {
+          for (const i of names) {
+            await rm(file(`old${i}`));
+            await writeFile(file(`new${i}`), `${text(i)}more\n`);
+          }
+          await rename(file("empty-old"), file("empty-new"));
+        },
+        { renameFiles, files: 1 },
+      );
+      expect(diff.renames).toBe(renames);
+      // 出しているファイルだけでは、削除と追加があることは分からない
+      expect(diff.files).toHaveLength(1);
+      // git が本当に探したかどうかと合っている
+      expect(diff.totalFiles).toBe(2 + (renames ? 2 * count : count));
+    },
+  );
+
+  test("ちょうど上限までなら、似ていない削除と追加が残っていても、探し切れている。空のファイルは数えない", async () => {
+    const diff = await diffOf(
+      async () => {
+        for (const name of ["a", "b"]) await writeFile(file(name), `${name}\n`.repeat(20));
+        await writeFile(file("empty-old"), "");
+      },
+      async () => {
+        for (const name of ["a", "b", "empty-old"]) await rm(file(name));
+        for (const name of ["c", "d"]) await writeFile(file(name), `${name}\n`.repeat(20));
+        await writeFile(file("empty-new"), "");
+      },
+      { renameFiles: 2 },
+    );
+    expect(diff.totalFiles).toBe(6);
+    expect(diff.renames).toBeUndefined();
+  });
+
+  test("大きいファイルがあるときに、削除と追加が残れば、中身が同じものだけを探したと伝える", async () => {
+    const diff = await diffOf(
+      () => writeFile(file("old"), "a\n"),
+      async () => {
+        await rm(file("old"));
+        await writeFile(file("new"), "b\n".repeat(1000));
+      },
+      { blobBytes: 1000 },
+    );
+    expect(diff.renames).toBe("exact");
+  });
+
+  test("ファイルごとの情報と切った行も、応答の大きさに数える", async () => {
+    const totalBytes = 20_000;
+    const small = await diffOf(
+      nothing,
+      async () => {
+        for (let i = 0; i < 300; i++) await writeFile(file(`f${i}`), "");
+      },
+      { totalBytes },
+    );
+    expect(small.files.length).toBeLessThan(300);
+    expect(JSON.stringify(small).length).toBeLessThan(totalBytes);
+    const cut = await diffOf(nothing, () => writeFile(file("cut"), "xxxx\n".repeat(5000)), {
+      totalBytes,
+      lineBytes: 1,
+    });
+    expect(only(cut.files).cutLines?.length).toBeGreaterThan(100);
+    expect(JSON.stringify(cut).length).toBeLessThan(totalBytes);
+  });
+
   test("長い名前は切り、応答の大きさに名前も数える", async () => {
     const blob = plumb("x\n", "hash-object", "-w", "--stdin");
     const base = await git(repo, ["rev-parse", "HEAD"]);
@@ -594,12 +672,12 @@ describe("上限", () => {
 
   test.each<[string, Partial<DiffLimits>]>([
     ["行数", { totalLines: 15 }],
-    ["バイト数", { totalBytes: 160 }],
+    ["バイト数", { totalBytes: 2000 }],
   ])("全体の%sの上限を超えたら、出していないファイルが分かる", async (_, limits) => {
     const diff = await diffOf(
       nothing,
       async () => {
-        for (const name of ["a", "b", "c"]) await writeFile(file(name), lines(10));
+        for (const name of ["a", "b", "c"]) await writeFile(file(name), lines(10, "x".repeat(50)));
         await writeFile(file("d.bin"), "\0");
         await writeFile(file("e"), "");
       },
@@ -638,7 +716,8 @@ describe("上限", () => {
       },
       { listBytes: 5000 },
     );
-    expect(diff.incompleteList).toBe(true);
+    // 追加しか受け取れていなくても、残りに削除があるかもしれない
+    expect(diff).toMatchObject({ incompleteList: true, renames: "none" });
     expect(diff.totalFiles).toBeGreaterThan(0);
     expect(diff.totalFiles).toBeLessThan(2000);
   });
@@ -650,7 +729,9 @@ describe("上限", () => {
       { blobBytes: 1000 },
     );
     expect(only(diff.files)).toMatchObject({ omitted: "too-large", lines: [], newSize: 2390 });
-    expect(diff).toMatchObject({ insertions: 0, uncounted: 1, renames: "exact" });
+    expect(diff).toMatchObject({ insertions: 0, uncounted: 1 });
+    // 追加と削除がなければ、名前の変更も、あるはずがない
+    expect(diff.renames).toBeUndefined();
   });
 
   test("時間が足りなければ、止めて、そう伝える。git も一時的な場所も残さない", async () => {

@@ -101,6 +101,7 @@ test("実行の詳細のタスクから開き、ファイルごとの変更を�
   expect(text()).toContain("2 ファイル +1,234 -5");
   expect(text()).toContain("-x.ts の前");
   expect(text()).not.toContain("一部だけ");
+  expect(text()).not.toContain("名前の変更");
   expect(first.getAttribute("aria-expanded")).toBe("true");
   fireEvent.click(first);
   expect(first.getAttribute("aria-expanded")).toBe("false");
@@ -108,9 +109,22 @@ test("実行の詳細のタスクから開き、ファイルごとの変更を�
   expect(text()).toContain("+y.ts の後");
 });
 
+test("量の集計だけに失敗したタスクでも、コミットがあれば、変更を見られる", async () => {
+  await open("/runs/r1", () => Response.json({ diff: diffOf([file("x.ts")]) }), { diff: undefined as never });
+  fireEvent.click(await screen.findByRole("link", { name: "変更を見る" }));
+  await button("x.ts");
+});
+
+test("ブランチに入っていないコミットは、ブランチではなくコミットと比べるコマンドを出す", async () => {
+  await open("/runs/r1", () => apiFailure(500, "x"), { offBranch: true, commit: "c".repeat(40) });
+  await screen.findByText("ブランチ");
+  expect(text()).toContain(`git diff ${"a".repeat(40).slice(0, 8)}...${"c".repeat(12)}`);
+});
+
 test.each<[string, Partial<Task>]>([
   ["変更のない", { diff: { commits: 0, files: 0, insertions: 0, deletions: 0 } }],
   ["コミットの記録がない", { commit: undefined as never }],
+  ["コミットがベースのままの", { commit: "a".repeat(40), diff: undefined as never }],
 ])("%sタスクには、リンクを出さない", async (_, task) => {
   await open("/runs/r1", () => apiFailure(500, "x"), task);
   await screen.findByText("ブランチ");
@@ -222,8 +236,15 @@ test("数えていないファイルと、名前の変更を探していない�
   const files = [file("a", { status: "added" }), file("d", { status: "deleted" })];
   await open(PAGE, () => Response.json({ diff: diffOf(files, { uncounted: 1, renames: "exact" }) }));
   await button("a");
+  expect(text()).toContain("削除と追加として出ていることがあります");
   expect(text()).toContain("+1,234 -5（大きすぎて比べていない 1 ファイルの行数は、入っていません）");
   expect(text()).toContain("名前の変更は、中身が同じものだけを探しています");
+  cleanup();
+  // 出しているファイルに、追加と削除の両方がなくても伝える
+  const some = diffOf([file("a", { status: "added" })], { totalFiles: 1200, renames: "some" });
+  await open(PAGE, () => Response.json({ diff: some }));
+  await button("a");
+  expect(text()).toContain("中身も変わった名前の変更は、一部しか探していません");
 });
 
 test("見えない文字を、見える形にする。絵文字は崩さない", async () => {

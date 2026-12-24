@@ -18,7 +18,7 @@ export interface DiffLimits {
   lineBytes: number;
   /** 1 つのパスで返すバイト数 */
   pathBytes: number;
-  /** 全体で返す行数と、応答の JSON でのバイト数 (パスも含む) */
+  /** 全体で返す行数と、応答の JSON でのバイト数 (ファイルごとの情報も含む) */
   totalLines: number;
   totalBytes: number;
   /** コミットの大きさ。超えたら比べない */
@@ -29,6 +29,8 @@ export interface DiffLimits {
   listBytes: number;
   /** これより大きいファイルは、中身を比べない */
   blobBytes: number;
+  /** 中身も変わった名前の変更を探す、追加と削除の数 (git の -l)。積がこの 2 乗を超えると、git は探さない */
+  renameFiles: number;
   /** 全体の時間 (ミリ秒) */
   timeMs: number;
 }
@@ -45,6 +47,7 @@ export const DEFAULT_DIFF_LIMITS: DiffLimits = {
   treeBytes: 32 * 1024 * 1024,
   listBytes: 16 * 1024 * 1024,
   blobBytes: 5 * 1024 * 1024,
+  renameFiles: 500,
   timeMs: 15_000,
 };
 
@@ -100,10 +103,12 @@ export interface CommitDiff {
   /** 大きすぎて行を数えていないファイルの数。あれば、本当の行数は insertions と deletions より多いことがある */
   uncounted?: number;
   /**
-   * 名前の変更の探し方を減らしたとき。残りは削除と追加として出る。
-   * exact: 大きいファイルがあるので、中身が同じものだけを探した。none: 時間が足りず、探していない
+   * 名前の変更の探し方を減らしたので、削除と追加として出ているものがあるかもしれないとき。files に出していない分も含む。
+   * - exact: 大きいファイルがあるので、中身が同じものだけを探した
+   * - some: 削除と追加が多すぎるので、中身も変わったものは、一部しか探していない
+   * - none: 変更が多すぎるか、時間が足りず、探していない
    */
-  renames?: "exact" | "none";
+  renames?: "exact" | "some" | "none";
 }
 
 /** コミットか、その中のファイルが、リポジトリにない (kantoku clean や git gc のあとなど) */
@@ -406,7 +411,7 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
 
   // 似ているものを探すには中身を読む。大きいファイルがあれば、同じ中身のものだけを名前の変更とみなす
   const big = blobs.some((id) => (objects.get(id)?.size ?? 0) > limits.blobBytes);
-  const renames = [big ? "-M100%" : "-M50%", "-l500", "--no-rename-empty"];
+  const renames = [big ? "-M100%" : "-M50%", `-l${limits.renameFiles}`, "--no-rename-empty"];
   let compare = [...COMPARE, ...renames];
   const readFull = (by: number) =>
     readCapped(
@@ -430,8 +435,8 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
   const list = full?.ending === "done" ? parseList(full.text) : undefined;
   const changes = list?.changes ?? plain;
   const files: DiffFile[] = [];
-  // 応答の大きさ。パスだけで半分を使ったら、残りのファイルは数だけを返す
-  let pathsCost = 0;
+  // 応答の大きさ。ファイルごとの情報だけで半分を使ったら、残りのファイルは数だけを返す
+  let filesCost = 0;
   for (const [i, change] of changes.slice(0, limits.files).entries()) {
     const { oldPath, status, oldMode, newMode, oldId, newId } = change;
     const oldSize = status === "added" ? undefined : objects.get(oldId)?.size;
@@ -448,12 +453,12 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
       lines: [],
       ...(list && list.counts[i]?.insertions === undefined ? { omitted: "binary" as const } : {}),
     };
-    pathsCost += jsonBytes(file.path) + jsonBytes(file.oldPath ?? "");
-    if (pathsCost > limits.totalBytes / 2) break;
+    filesCost += jsonBytes(file) + OMISSION_BYTES;
+    if (filesCost > limits.totalBytes / 2) break;
     files.push(file);
   }
   if (list) {
-    const patch = new PatchReader(changes, files, limits, pathsCost);
+    const patch = new PatchReader(changes, files, limits, filesCost);
     const ending = await run(
       [
         ...compare,
@@ -478,6 +483,15 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
   const uncounted = changes.filter(
     (c, i) => list?.counts[i]?.insertions === undefined && (isBig(c.oldId) || isBig(c.newId)),
   ).length;
+  // 名前の変更になりえた、残りの削除と追加
+  const left = (status: DiffFile["status"]) =>
+    changes.filter((c) => c.status === status && hasContent(c)).length;
+  const missed = left("deleted") * left("added");
+  // git も同じ数え方で、探すのをやめる
+  if (missed > limits.renameFiles ** 2) limited ??= "some";
+  if (!list) limited = "none";
+  // 一覧が途中までなら、残りにあるかもしれない
+  const mayMiss = missed > 0 || (quick.ending !== "done" && changes.length > 0);
   const sum = (key: "insertions" | "deletions") => list?.counts.reduce((n, c) => n + (c[key] ?? 0), 0);
   return {
     base,
@@ -487,7 +501,7 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
     ...(quick.ending !== "done" ? { incompleteList: true as const } : {}),
     ...(list ? { insertions: sum("insertions") ?? 0, deletions: sum("deletions") ?? 0 } : {}),
     ...(list && uncounted ? { uncounted } : {}),
-    ...(list ? (limited ? { renames: limited } : {}) : { renames: "none" as const }),
+    ...(limited && mayMiss ? { renames: limited } : {}),
   };
 }
 
@@ -674,7 +688,10 @@ async function readTrees(run: ReadGit, ids: string[]): Promise<Map<string, Buffe
 }
 
 /** 応答の JSON の中での大きさ */
-const jsonBytes = (text: string): number => Buffer.byteLength(JSON.stringify(text)) + 1;
+const jsonBytes = (value: string | DiffFile): number => Buffer.byteLength(JSON.stringify(value)) + 1;
+/** あとで足すかもしれない omitted・omittedLines・cutLines の項目名と値、cutLines の 1 件の大きさ (多めに見る) */
+const OMISSION_BYTES = 80;
+const CUT_LINE_BYTES = 24;
 
 /** パスを表示用の文字列にする。\ も \\ にして、\xNN と書かれた名前と、そのバイトの入った名前を区別できるようにする */
 function showPath(latin1: string, max: number): string {
@@ -805,6 +822,7 @@ class PatchReader {
       return true;
     }
     if (length > lineBytes + 1) {
+      this.#totalBytes += CUT_LINE_BYTES;
       file.cutLines ??= [];
       file.cutLines.push([file.lines.length, length - shown.length]);
     }

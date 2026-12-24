@@ -104,7 +104,11 @@ function TaskDetail({
 }) {
   // 名前をそのまま貼り付けてよいときだけ、コピーのボタンを出す
   const plainBranch = shellArg(task.branch) === task.branch;
-  const diff = shellCommand("git diff", `${baseCommit.slice(0, 8)}...${task.branch}`);
+  // ブランチに入っていないコミットは、ブランチと比べても出ない
+  const compared = task.offBranch && task.commit ? task.commit.slice(0, 12) : task.branch;
+  const diff = shellCommand("git diff", `${baseCommit.slice(0, 8)}...${compared}`);
+  // 量を数えるのだけに失敗したタスクでも、コミットがあれば変更を見られる
+  const changed = task.diff ? task.diff.files > 0 : task.commit !== undefined && task.commit !== baseCommit;
   const merge = shellCommand("git merge --no-ff", task.branch);
   return (
     <>
@@ -137,7 +141,7 @@ function TaskDetail({
             </dd>
           </>
         )}
-        {task.diff && task.diff.files > 0 && (diff || task.commit !== undefined) && (
+        {changed && (diff || task.commit !== undefined) && (
           <>
             <dt>変更の確認</dt>
             <dd>
