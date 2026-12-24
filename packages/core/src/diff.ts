@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
+import { readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -249,8 +249,10 @@ function gitReader(cwd: string, env: NodeJS.ProcessEnv, deadline: number, signal
       const kill = () => child.kill("SIGKILL");
       leftovers.add(kill);
       try {
-        // メモリーが足りなくなったら、daemon より先に git が止められるようにする (Linux だけ)
-        if (child.pid !== undefined) writeFileSync(`/proc/${child.pid}/oom_score_adj`, "1000");
+        // メモリーが足りなくなったら、daemon より先に git が止められるようにする (Linux だけ)。
+        // ほかの PID 名前空間の /proc が見えていると、その番号は別のプロセスを指す
+        if (child.pid !== undefined && readlinkSync("/proc/self") === String(process.pid))
+          writeFileSync(`/proc/${child.pid}/oom_score_adj`, "1000");
       } catch {
         // できなくても、読むのには困らない
       }
@@ -515,9 +517,10 @@ interface TreeEntry {
   id: string;
 }
 
-/** git がツリーに書くモードと、差分で使う形。ディレクトリは undefined。100664 は、昔の git が書いた */
+/** git がツリーに書くモードと、差分で使う形。ディレクトリは undefined。100664 は昔の git が、040000 は昔のほかの道具が書いた */
 const TREE_MODES: ReadonlyMap<string, string | undefined> = new Map([
   ["40000", undefined],
+  ["040000", undefined],
   ["100644", "100644"],
   ["100664", "100644"],
   ["100755", "100755"],

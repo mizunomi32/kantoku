@@ -376,7 +376,7 @@ describe("git に大きすぎる仕事をさせない", () => {
     const id = Buffer.from(blob, "hex");
     const odd: Record<string, string> = {
       "git がディレクトリと読むモード": rawTree(["000000040000", "d", dir]),
-      "0 で始まるモード": rawTree(["040000", "d", dir]),
+      "0 の多いモード": rawTree(["0040000", "d", dir]),
       知らないモード: rawTree(["100600", "f", blob]),
       並びの違い: rawTree(["100644", "b", blob], ["100644", "a", blob]),
       重なり: rawTree(["100644", "a", blob], ["100644", "a", blob]),
@@ -396,6 +396,15 @@ describe("git に大きすぎる仕事をさせない", () => {
       await expect(commitDiff(repo, head, base), name).rejects.toThrow(OddTreeError);
     }
     expect(read(bin, "calls")).not.toContain("diff-tree");
+  });
+
+  test("昔の道具が 040000 と書いたディレクトリも、git と同じように読む", async () => {
+    const blob = plumb("x\n", "hash-object", "-w", "--stdin");
+    const [old, head] = [blob, plumb("y\n", "hash-object", "-w", "--stdin")].map((id) =>
+      commitTree(rawTree(["040000", "d", rawTree(["100644", "f", id])])),
+    ) as [string, string];
+    const diff = await commitDiff(repo, old, head);
+    expect(diff.files.map((f) => [f.path, f.status])).toEqual([["d/f", "modified"]]);
   });
 
   test("同じ名前のファイルとディレクトリがあっても、git の一覧と同じになる", async () => {
