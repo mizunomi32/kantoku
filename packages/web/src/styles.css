@@ -615,8 +615,7 @@ dialog > .dialog-body {
     margin-top: 0;
   }
 
-  .task-row h3,
-  .diff-row h2 {
+  .task-row h3 {
     flex-basis: 100%;
   }
 
@@ -687,6 +686,12 @@ dialog > .dialog-body {
   min-width: 0;
   margin: 0;
   font-size: 1rem;
+}
+
+@media (max-width: 30rem) {
+  .diff-row h2 {
+    flex-basis: 100%;
+  }
 }
 
 /* 長いパスを折り返しても、開閉の印の横に置く */
