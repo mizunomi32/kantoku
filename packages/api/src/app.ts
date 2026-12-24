@@ -1,6 +1,15 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
-import { parseConfig, type RunRecord, type RunSummary } from "@kantoku/core";
+import {
+  type CommitDiff,
+  commitDiff,
+  MissingCommitError,
+  OddTreeError,
+  OversizedCommitError,
+  parseConfig,
+  type RunRecord,
+  type RunSummary,
+} from "@kantoku/core";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { bearerAuth } from "hono/bearer-auth";
 import { bodyLimit } from "hono/body-limit";
@@ -72,6 +81,8 @@ export interface ApiDeps {
   keepAliveMs?: number;
   /** SSE の接続の上限 (全体とトークンの種類ごとの数、受け取らない相手を待つ時間)。数を超えた要求は 429 too_many_streams にする */
   streamLimits?: StreamLimits;
+  /** 2 つのコミットの差分を取る。省略すると core の commitDiff (テスト用) */
+  diff?: (repo: string, base: string, commit: string, opts: { signal: AbortSignal }) => Promise<CommitDiff>;
   /**
    * すべてを許すトークンの要求と SSE の応答を始めるときに呼ぶ。env は、サーバーが fetch に渡したもの。
    * 接続の数を制限するサーバーが、これらの接続を切らないようにするためのもの
@@ -83,6 +94,12 @@ export interface ApiDeps {
    */
   webDir?: string;
 }
+
+/**
+ * 同時に作る差分の数。1 つで git と数 MB を使うので、少なくする。
+ * 参照用のトークンだけでは埋まらないので、すべてを許すトークンの分は残る
+ */
+const DIFF_SLOTS = { total: 3, read: 2, full: 3 };
 
 /** トークンで許される範囲。read は参照だけ、full はすべて */
 export type TokenScope = "read" | "full";
@@ -205,6 +222,8 @@ export function createApp(deps: ApiDeps) {
   const logError = deps.logError ?? ((e: unknown) => console.error(e));
   const keepAliveMs = deps.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
   const slots = new StreamSlots(deps.streamLimits);
+  const diffSlots = new StreamSlots(DIFF_SLOTS);
+  const diff = deps.diff ?? commitDiff;
   let web: ReturnType<typeof webFiles>;
   try {
     if (deps.webDir !== undefined) web = webFiles(deps.webDir);
@@ -502,6 +521,53 @@ export function createApp(deps: ApiDeps) {
           unsubscribe();
         }
       });
+    })
+    // タスクの変更。比べるのは、記録にあるコミットだけ。要求から来た値は、記録を探すのにだけ使う
+    .get("/runs/:runId/tasks/:taskId/diff", async (c) => {
+      const { runId, taskId } = c.req.param();
+      const run = deps.store.getRun(runId);
+      if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
+      const task = run.tasks.find((t) => t.id === taskId);
+      if (!task) return c.json(apiError("task_not_found", `タスク ${taskId} は見つかりません`), 404);
+      if (task.commit === undefined) {
+        return c.json(apiError("commit_not_recorded", "このタスクには、コミットの記録がありません"), 404);
+      }
+      const release = diffSlots.acquire(c.get("scope"));
+      if (!release) {
+        return c.json(
+          apiError("too_many_diffs", "ほかの差分を作っています。少し待ってからやり直してください"),
+          429,
+        );
+      }
+      // 応答を渡し終えるまで、1 つ分と数える (受け取らない相手が、応答をいくつも溜めさせられないように)。
+      // 途中で接続が切れたら、git も止める
+      const ac = new AbortController();
+      const held = watchConnection(c.env, diffSlots.stallMs, () => {
+        release();
+        ac.abort();
+      });
+      try {
+        const result = await diff(deps.info.repo, run.baseCommit, task.commit, { signal: ac.signal });
+        return c.json({ diff: result }, 200);
+      } catch (e) {
+        if (e instanceof MissingCommitError) {
+          return c.json(
+            apiError(
+              "commit_gone",
+              "比べるコミットが、リポジトリにもうありません（kantoku clean でブランチを消したあとなど）",
+            ),
+            410,
+          );
+        }
+        if (e instanceof OversizedCommitError) {
+          return c.json(apiError("commit_too_large", e.message), 422);
+        }
+        if (e instanceof OddTreeError) return c.json(apiError("tree_unreadable", e.message), 422);
+        if (ac.signal.aborted) return c.json(apiError("cancelled", "接続が切れたので、やめました"), 503);
+        throw e;
+      } finally {
+        if (!held) release();
+      }
     })
     // 試行の生ログ。follow=1 なら SSE で追記分を流し、試行が終わったら event: end を送って閉じる
     .get("/runs/:runId/tasks/:taskId/attempts/:attempt/log", async (c) => {

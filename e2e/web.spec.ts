@@ -70,6 +70,13 @@ async function walkThrough(page: Page, kantoku: Kantoku, press: (target: Locator
   await checkLooks(page);
   const newId = new URL(page.url()).pathname.split("/").at(-1) ?? "";
   expect(await runStatus(kantoku, newId)).toBe("completed");
+
+  await press(page.getByRole("button", { name: "first", exact: true }));
+  await press(page.getByRole("link", { name: "変更を見る" }));
+  await expect(heading).toHaveText("first の変更");
+  await expect(page.getByRole("button", { name: "first.txt" })).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByText("+ok", { exact: true })).toBeVisible();
+  await checkLooks(page);
 }
 
 const runStatus = async (kantoku: Kantoku, runId: string): Promise<string> =>
