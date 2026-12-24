@@ -1,5 +1,5 @@
 import type { FeedEvent } from "@kantoku/api";
-import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type Query, useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { runQuery, runsQuery } from "./client.ts";
 import { followEvents } from "./events.ts";
@@ -41,15 +41,45 @@ export function nextLive(live: Live, state: StreamState): Live {
 /** 一覧に出す内容が変わるイベント */
 const LIST_EVENTS: ReadonlySet<FeedEvent["type"]> = new Set(["run.started", "task.finished", "run.finished"]);
 
+/** 読み直しがこの時間で終わらなければ、いまの状態を読めていないものとして扱う。イベントの接続も、この時間でつながらなければ待たない */
+export const STALL_MS = 5000;
+
 /**
  * イベントを受け取って、実行の記録 (runId を省略すると一覧) を取り直す。
- * enabled が false なら接続しない (終わった実行の記録は変わらない)
+ * enabled が false なら接続しない (終わった実行の記録は変わらない)。
+ *
+ * ブラウザは 1 つの相手に 6 本ほどしか同時に繋がない。同じ daemon の画面をたくさん並べると、イベントの接続だけで
+ * 使い切り、読み直しは空きを待ち続ける。読み直しが進まなければ (stalled)、この画面はイベントの接続を手放して、
+ * 一定の間隔の読み直しに切り替える (lost)。空いた接続で、ほかの画面の読み直しも進む。画面が隠れて、また見えたら試し直す
  */
-export function useLive(runId: string | undefined, enabled: boolean): Live {
+export function useLive(runId: string | undefined, enabled: boolean): { live: Live; stalled: boolean } {
   const queryClient = useQueryClient();
   const [live, setLive] = useState<Live>("connecting");
+  const [stalled, setStalled] = useState(false);
+  const [released, setReleased] = useState(false);
+  const { queryKey } = runId === undefined ? runsQuery : runQuery(runId);
+  const fetching = useIsFetching({ queryKey, exact: true }) > 0;
   useEffect(() => {
-    if (!enabled) return;
+    if (!fetching) return;
+    const timer = setTimeout(() => {
+      setStalled(true);
+      setReleased(true);
+    }, STALL_MS);
+    return () => {
+      clearTimeout(timer);
+      setStalled(false);
+    };
+  }, [fetching]);
+  useEffect(() => {
+    if (!released) return;
+    const onVisibility = () => {
+      if (!document.hidden) setReleased(false);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [released]);
+  useEffect(() => {
+    if (!enabled || released) return;
     setLive("connecting");
     const { queryKey } = runId === undefined ? runsQuery : runQuery(runId);
     const refresher = createRefresher(() => queryClient.refetchQueries({ queryKey, exact: true }));
@@ -61,12 +91,15 @@ export function useLive(runId: string | undefined, enabled: boolean): Live {
       },
       onState: (state) => setLive((live) => nextLive(live, state)),
     });
+    // 接続の空きを待っていると、失敗にもならない。つながるまでは、一定の間隔で読み直す
+    const timer = setTimeout(() => setLive((live) => (live === "connecting" ? "lost" : live)), STALL_MS);
     return () => {
+      clearTimeout(timer);
       close();
       refresher.stop();
     };
-  }, [queryClient, runId, enabled]);
-  return live;
+  }, [queryClient, runId, enabled, released]);
+  return { live: released && (live === "live" || live === "connecting") ? "lost" : live, stalled };
 }
 
 /** イベントが届かないときに、読み直す間隔 */
@@ -96,7 +129,7 @@ const SAFETY_POLL_MS = 30_000;
 /** 1 つの実行の記録。動いている間は、自動で更新する。runId が変わったら、使う側を key で作り直す */
 export function useRun(runId: string) {
   const [running, setRunning] = useState(false);
-  const live = useLive(runId, running);
+  const { live, stalled } = useLive(runId, running);
   const query = useQuery({
     ...runQuery(runId),
     // 終わった実行の記録は変わらない
@@ -105,5 +138,5 @@ export function useRun(runId: string) {
   });
   const run = query.data?.run;
   if (run && (run.status === "running") !== running) setRunning(run.status === "running");
-  return { run, live, error: useSteadyError(query), refetch: query.refetch };
+  return { run, live, stalled, error: useSteadyError(query), refetch: query.refetch };
 }

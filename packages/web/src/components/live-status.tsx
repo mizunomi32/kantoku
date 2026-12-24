@@ -3,13 +3,16 @@ import type { Live } from "../api/live.ts";
 import { ErrorNotice } from "./feedback.tsx";
 
 const LOST = "イベントを受け取れないので、5 秒ごとに読み直しています";
+const STALLED =
+  "応答を待っています。下は、最新の状態ではないかもしれません（同じ daemon の画面をたくさん開いていると、読めないことがあります）";
 const LIVE_TEXT: Partial<Record<Live, string>> = {
   live: "変化があると、自動で更新します",
   lost: LOST,
   failed: LOST,
 };
 
-export const lostText = (live: Live) => (live === "lost" || live === "failed" ? LOST : undefined);
+export const lostText = (live: Live, stalled: boolean) =>
+  stalled ? STALLED : live === "lost" || live === "failed" ? LOST : undefined;
 
 /**
  * 読み上げだけで伝える、画面の大きな変化 (実行の終わりなど)。文が変わったときに読まれるように、空でも置いておく。
@@ -29,11 +32,14 @@ export function Announcement({ children }: { children: ReactNode }) {
  */
 export function LiveStatus({
   live,
+  stalled,
   error,
   onRetry,
   children,
 }: {
   live: Live;
+  /** 読み直しが進んでいない */
+  stalled: boolean;
   /** 最後の読み直しの失敗 */
   error: Error | null;
   onRetry: () => unknown;
@@ -60,5 +66,5 @@ export function LiveStatus({
     );
   }
   // つなぐ間も高さを空けておき、つながったときに下の内容を動かさない
-  return <div className="live">{live === "unmanaged" ? children : LIVE_TEXT[live]}</div>;
+  return <div className="live">{stalled ? STALLED : live === "unmanaged" ? children : LIVE_TEXT[live]}</div>;
 }
