@@ -124,12 +124,10 @@ function ReadOnly({ action }: { action: string }) {
   );
 }
 
-/** 止めている途中か。終わっていない実行に中断したタスクがあれば、ほかのタブか CLI が止めている */
+/** 止めている途中か。記録の cancelling は、ほかのタブや CLI からの取り消しでも、受け付けたときから付く */
 const useStopping = (run: Run) => {
   const { kind } = useCancelState(run.id);
-  return (
-    run.status === "running" && (kind === "stopping" || run.tasks.some((t) => t.status === "interrupted"))
-  );
+  return run.status === "running" && (kind === "stopping" || run.cancelling === true);
 };
 
 function Cancel({

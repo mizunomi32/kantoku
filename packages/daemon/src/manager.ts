@@ -72,6 +72,8 @@ export interface RunManagerOptions {
 interface UnclosedRun {
   runId: string;
   expect: ExpectedRun;
+  /** 止めるよう求められたか */
+  cancelling: boolean;
 }
 
 interface ActiveRun {
@@ -223,12 +225,17 @@ export class RunManager {
       ...(this.opts.killGraceMs !== undefined ? { killGraceMs: this.opts.killGraceMs } : {}),
     })
       .catch((e: unknown) => {
+        const cancelling = controller.signal.aborted;
         // 残りのタスクを始めないように止め、記録が running のまま残らないように閉じる
         controller.abort();
         this.reportError(runId, e);
         // ほかの呼び出しがすでに動かしている実行は、こちらで閉じない。終わりを記録できていれば、閉じることもない
         if (e instanceof RunAlreadyStartedError || finished) return undefined;
-        const run = { runId, expect: { startedAt: prepared.startedAt, pid: process.pid, claimed } };
+        const run = {
+          runId,
+          expect: { startedAt: prepared.startedAt, pid: process.pid, claimed },
+          cancelling,
+        };
         try {
           this.close(run);
         } catch (closeError) {
@@ -324,12 +331,31 @@ export class RunManager {
   cancel(runId: string): boolean {
     const run = this.runs.get(runId);
     if (!run) {
-      if (!this.manages(runId)) return false;
+      const unclosed = [...this.left].find((r) => r.runId === runId);
+      if (!unclosed) return false;
+      if (!unclosed.cancelling) {
+        unclosed.cancelling = true;
+        this.notify(runId, { type: "run.cancelling", runId, at: now() });
+      }
       this.reclose();
       return true;
     }
-    run.controller.abort();
+    this.stop(runId, run);
     return true;
+  }
+
+  /** 動いている実行を止め始め、そのことを知らせる。何度呼んでも、知らせるのは 1 度だけ */
+  private stop(runId: string, { controller }: ActiveRun): void {
+    if (controller.signal.aborted) return;
+    controller.abort();
+    this.notify(runId, { type: "run.cancelling", runId, at: now() });
+  }
+
+  /** この daemon が、その実行を止めている途中か (取り消しか、停止のため)。終わっていれば false */
+  cancelling(runId: string): boolean {
+    const run = this.runs.get(runId);
+    if (run) return run.controller.signal.aborted;
+    return [...this.left].some((r) => r.runId === runId && r.cancelling);
   }
 
   /** この daemon が、その実行をいま動かしているか。動かし終えて、記録を閉じられずにいるものも含む (run.finished はこれから届く) */
@@ -357,9 +383,9 @@ export class RunManager {
     this.closing = true;
     // 登録の途中だったものは、登録が終わってから止める
     await Promise.allSettled([...this.preparing]);
-    const runs = [...this.runs.values()];
-    for (const run of runs) run.controller.abort();
-    await Promise.all(runs.map((r) => r.done));
+    const runs = [...this.runs];
+    for (const [runId, run] of runs) this.stop(runId, run);
+    await Promise.all(runs.map(([, r]) => r.done));
     clearTimeout(this.recloseTimer);
     this.recloseTimer = undefined;
     // 閉じられずにいた実行を、最後にもう 1 度だけ閉じてみる。ロックを待つのは 1 度だけにする (実行の数だけ停止を遅らせない)

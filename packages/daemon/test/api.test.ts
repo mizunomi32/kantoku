@@ -220,10 +220,18 @@ describe("daemon の API", () => {
       if (message.event === "task.attempt") break;
     }
     const cancel = () => fetch(`${daemon.url}/api/runs/${runId}/cancel`, { method: "POST", headers: auth });
+    const detail = async () => {
+      const res = await fetch(`${daemon.url}/api/runs/${runId}`, { headers: auth });
+      return ((await res.json()) as { run: object }).run;
+    };
+    expect(await detail()).not.toHaveProperty("cancelling");
     const res = await cancel();
     expect(res.status).toBe(202);
     const seen = await untilFinished(sse, runId);
+    // ほかの画面も、タスクが止まる前に知ることができる
+    expect(seen.map((e) => e.event)).toEqual(["run.cancelling", "task.finished", "run.finished"]);
     expect(seen.at(-1)?.data).toMatchObject({ status: "interrupted" });
+    expect(await detail()).not.toHaveProperty("cancelling");
     await sse.cancel();
     await daemon.manager.wait(runId);
 

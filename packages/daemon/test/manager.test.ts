@@ -153,9 +153,17 @@ describe("RunManager", () => {
   test("cancel で実行を止める。動いていない実行は false", async () => {
     const { runId } = await manager.submit(config(repo, [task("long", "sleep 30")]), { taskFile: "k.yaml" });
     await new Promise((r) => setTimeout(r, 300));
+    expect(manager.cancelling(runId)).toBe(false);
+    expect(manager.cancel(runId)).toBe(true);
+    // エージェントが止まるのを待たずに分かる。続けて頼んでも、知らせるのは 1 度だけ
+    expect(manager.cancelling(runId)).toBe(true);
+    expect(events.at(-1)).toMatchObject({ type: "run.cancelling", runId });
     expect(manager.cancel(runId)).toBe(true);
     const record = await manager.wait(runId);
     expect(record?.status).toBe("interrupted");
+    expect(manager.cancelling(runId)).toBe(false);
+    expect(events.filter((e) => e.type === "run.cancelling")).toHaveLength(1);
+    expect(events.at(-1)?.type).toBe("run.finished");
     expect(record?.tasks[0]?.status).toBe("interrupted");
     expect(manager.cancel(runId)).toBe(false);
     expect(manager.cancel("nope")).toBe(false);
@@ -164,7 +172,10 @@ describe("RunManager", () => {
   test("shutdown は動いている実行を止めて待ち、以後の submit を断る", async () => {
     const { runId } = await manager.submit(config(repo, [task("long", "sleep 30")]), { taskFile: "k.yaml" });
     await new Promise((r) => setTimeout(r, 300));
-    await manager.shutdown();
+    const stopped = manager.shutdown();
+    await vi.waitFor(() => expect(manager.cancelling(runId)).toBe(true), { interval: 1 });
+    await stopped;
+    expect(events.filter((e) => e.type === "run.cancelling")).toMatchObject([{ runId }]);
     expect(store.getRun(runId)?.status).toBe("interrupted");
     expect(manager.active()).toEqual([]);
     await expect(manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" })).rejects.toThrow(
@@ -334,8 +345,10 @@ describe("記録を閉じられなかった実行", () => {
     const runId = await leave();
     expect(manager.active()).toEqual([]);
     expect(manager.manages(runId)).toBe(true);
+    expect(manager.cancelling(runId)).toBe(false);
     // まだ書けなくても、「この daemon の実行ではない」とは答えない
     expect(manager.cancel(runId)).toBe(true);
+    expect(manager.cancelling(runId)).toBe(true);
     expect(manager.unclosed()).toEqual([runId]);
     expect(finishedOf(runId)).toEqual([]);
 

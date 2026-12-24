@@ -558,8 +558,9 @@ describe("取り消し", () => {
     await open();
     await ask("実行を止める…");
     button("実行を止める").focus();
-    daemon.runs[0] = running({ tasks: [task("now", "running"), task("wait", "interrupted")] });
-    daemon.emit("task.finished");
+    // まだどのタスクも止まっていない
+    daemon.runs[0] = running({ cancelling: true });
+    daemon.emit("run.cancelling");
     await advance(1000);
     expect(button("止めています…")).toBeDefined();
     const dialog = within(screen.getByRole("dialog"));
