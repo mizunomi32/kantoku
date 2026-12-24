@@ -8,15 +8,18 @@
   },
   "scripts": {
     "build": "tsc -b packages/cli packages/api packages/daemon packages/shared && pnpm --filter @kantoku/web build && node scripts/copy-web.mjs",
-    "typecheck": "tsc -p tsconfig.json && tsc -p packages/web",
+    "typecheck": "tsc -p tsconfig.json && tsc -p packages/web && tsc -p e2e",
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "vitest run",
+    "test:e2e": "playwright test -c e2e",
     "dev": "pnpm --filter @kantoku/web dev",
     "kantoku": "node --conditions=source packages/cli/src/main.ts"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@biomejs/biome": "^2.6.11",
+    "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
