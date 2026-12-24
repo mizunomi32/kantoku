@@ -570,10 +570,14 @@ describe("runTasks", () => {
     expect(verify?.attempts[0]).toMatchObject({ error: verify?.error, verifyLog: { state: "complete" } });
   });
 
-  /** エージェント (verify を渡したら検証) にシグナルを送れない (EPERM) ようにして、時間切れになるまで動かす */
+  /**
+   * シグナルを送れない (EPERM) プロセスを、止めさせる。エージェントは時間切れで、verify を渡したら、検証を中断で止める。
+   * 時間上限はエージェントとそのあとの git にもかかるので、検証まで時間切れで止めると、遅いマシンでは検証が起動しない
+   */
   const runUnstoppable = async (agent: string, verify?: string) => {
     let pid = 0;
     let started = 0;
+    const abort = new AbortController();
     const real = process.kill.bind(process);
     const eperm = () => Object.assign(new Error("kill EPERM"), { code: "EPERM" });
     const group = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
@@ -588,14 +592,18 @@ describe("runTasks", () => {
       override updateAttempt(...args: Parameters<Store["updateAttempt"]>): void {
         if (args[3].pid && args[3].pid > 1 && ++started === (verify ? 2 : 1)) pid = args[3].pid;
         super.updateAttempt(...args);
+        if (pid && verify) abort.abort();
       }
     }
     const store = new PidStore(path.join(await tempDir("db"), "kantoku.db"));
     try {
       const { record } = await run(
-        config([task("a", agent, { timeoutMinutes: 0.01, verify: verify ?? "true", retries: 1 })]),
+        config([
+          task("a", agent, { timeoutMinutes: verify ? 1 : 0.01, verify: verify ?? "true", retries: 1 }),
+        ]),
         {
           store,
+          signal: abort.signal,
         },
       );
       expect(pid).toBeGreaterThan(1);
