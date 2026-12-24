@@ -1,10 +1,10 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { commitDiff, type DiffLimits, MissingCommitError } from "../src/diff.ts";
+import { commitDiff, type DiffLimits, MissingCommitError, OversizedCommitError } from "../src/diff.ts";
 import { git } from "../src/git.ts";
 import { initRepo, tempDir } from "./helpers.ts";
 
@@ -196,7 +196,8 @@ describe("信用できない名前と中身", () => {
         await writeFile(file(name), `${i}\n`);
       }
     });
-    const byPath = new Map(diff.files.map((f) => [f.path, f.lines.at(-1)]));
+    // \ は \\ にする。\xe9 という名前と、0xe9 のバイトの入った名前を区別するため
+    const byPath = new Map(diff.files.map((f) => [f.path.replaceAll("\\\\", "\\"), f.lines.at(-1)]));
     for (const [i, name] of names.entries()) expect(byPath.get(name)).toBe(`+${i}`);
     expect(diff.files).toHaveLength(names.length);
   });
@@ -207,9 +208,10 @@ describe("信用できない名前と中身", () => {
       async () => {
         await writeFile(file("t"), Buffer.from("\x81\n", "latin1"));
         await writeFile(Buffer.concat([Buffer.from(`${repo}/`), Buffer.from([0x7a, 0xff])]), "z\n");
+        await writeFile(file("z\\xff"), "z\n");
       },
     );
-    expect(diff.files.map((f) => f.path)).toEqual(["t", "z\\xff"]);
+    expect(diff.files.map((f) => f.path)).toEqual(["t", "z\\\\xff", "z\\xff"]);
     expect(diff.files[0]?.lines.slice(1)).toEqual(["-\\x80", "+\\x81"]);
   });
 
@@ -310,6 +312,138 @@ describe("信用できない名前と中身", () => {
   });
 });
 
+/** PATH の先頭に、git の代わりを置く。script は、引数を " $* " で見て、合えば exec する */
+async function wrapGit(script: string): Promise<string> {
+  const bin = await tempDir("bin");
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  await writeFile(
+    path.join(bin, "git"),
+    `#!/bin/sh\necho "$*" >> ${bin}/calls\n${script.replaceAll("$BIN", bin)}\nexec ${real} "$@"\n`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+  return bin;
+}
+const read = (...parts: string[]) => readFileSync(path.join(...parts), "utf8");
+const alive = (pid: string) => existsSync(`/proc/${pid.trim()}/cmdline`);
+
+describe("git に大きすぎる仕事をさせない", () => {
+  const plumb = (input: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, input, encoding: "utf8" }).trim();
+
+  test("同じツリーを何重にも入れ子にした小さなコミットは、git に一覧を作らせずに止める", async () => {
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    const blob = plumb("x\n", "hash-object", "-w", "--stdin");
+    let tree = plumb(Array.from({ length: 10 }, (_, i) => `100644 blob ${blob}\tf${i}\n`).join(""), "mktree");
+    // 全部で 100 億ファイル
+    for (let depth = 0; depth < 9; depth++) {
+      tree = plumb(Array.from({ length: 10 }, (_, i) => `040000 tree ${tree}\td${i}\n`).join(""), "mktree");
+    }
+    const head = plumb("", "commit-tree", tree, "-p", base, "-m", "x");
+    const bin = await wrapGit("");
+    const diff = await commitDiff(repo, base, head);
+    expect(diff.incompleteList).toBe(true);
+    expect(read(bin, "calls")).not.toContain("diff-tree");
+  });
+
+  test("コミットそのものが大きすぎれば、専用の例外にして、読まない", async () => {
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    const head = plumb("m".repeat(2 * 1024 * 1024), "commit-tree", `${base}^{tree}`, "-p", base);
+    const bin = await wrapGit("");
+    await expect(commitDiff(repo, base, head)).rejects.toThrow(OversizedCommitError);
+    await expect(commitDiff(repo, head, base)).rejects.toThrow(OversizedCommitError);
+    expect(read(bin, "calls")).not.toContain("tree");
+  });
+
+  test("大きすぎるツリーは読まない", async () => {
+    const diff = await diffOf(nothing, () => writeFile(file("a"), "a\n"), { treeBytes: 10 });
+    expect(diff).toMatchObject({ incompleteList: true, files: [] });
+  });
+
+  test("リポジトリの設定が読み終わらなくても、期限と中断で git を止める", async () => {
+    const head = await git(repo, ["rev-parse", "HEAD"]);
+    execFileSync("mkfifo", [file(".git/fifo")]);
+    await writeFile(file(".git/config"), "[include]\n\tpath = fifo\n", { flag: "a" });
+    const bin = await wrapGit('echo $$ > "$BIN/pid"');
+    expect(await commitDiff(repo, head, head, { limits: { timeMs: 1000 } })).toMatchObject({
+      incompleteList: true,
+      files: [],
+    });
+    expect(alive(read(bin, "pid"))).toBe(false);
+
+    await rm(path.join(bin, "pid"));
+    const controller = new AbortController();
+    const running = commitDiff(repo, head, head, { signal: controller.signal });
+    await vi.waitFor(() => expect(read(bin, "pid")).toMatch(/\d\n/));
+    controller.abort(new Error("もう要らない"));
+    await expect(running).rejects.toThrow("もう要らない");
+    expect(alive(read(bin, "pid"))).toBe(false);
+  });
+
+  test("自分で作る一覧は、git の一覧と同じ", async () => {
+    await wrapGit('case " $* " in *" --numstat "*) exec sleep 60;; esac');
+    const diff = await diffOf(
+      async () => {
+        for (const dir of ["same", "gone", "swap", "deep/er"]) await mkdir(file(dir), { recursive: true });
+        for (const name of ["same/x", "gone/x", "swap/x", "deep/er/x", "a.b", "mode", "type"]) {
+          await writeFile(file(name), `${name}\n`);
+        }
+      },
+      async () => {
+        await rm(file("gone"), { recursive: true });
+        await rm(file("swap"), { recursive: true });
+        await writeFile(file("swap"), "file\n");
+        await writeFile(file("deep/er/x"), "new\n");
+        await rm(file("a.b"));
+        await mkdir(file("a"));
+        await writeFile(file("a/1"), "1\n");
+        await chmod(file("mode"), 0o755);
+        await rm(file("type"));
+        await symlink("x", file("type"));
+      },
+      { timeMs: 3000 },
+    );
+    const letters: Record<string, string> = { added: "A", deleted: "D", modified: "M", "type-changed": "T" };
+    const own = diff.files.map((f) => `${letters[f.status]}\t${f.path}`);
+    const args = ["diff-tree", "-r", "--no-renames", "--name-status", diff.base, diff.commit];
+    const expected = execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trimEnd().split("\n");
+    expect(own.sort()).toEqual(expected.sort());
+    expect(expected).toHaveLength(8);
+    expect(diff.files.find((f) => f.path === "a.b")?.omitted).toBe("time");
+  });
+
+  test("名前の変更を探すのに時間がかかりすぎたら、探さずに中身を返す", async () => {
+    await wrapGit('case " $* " in *" -M50% "*) exec sleep 60;; esac');
+    const diff = await diffOf(
+      () => writeFile(file("old"), "a\nb\nc\n"),
+      () => rename(file("old"), file("new")),
+      { timeMs: 4000 },
+    );
+    expect(diff.files).toMatchObject([
+      { path: "new", status: "added", lines: ["@@ -0,0 +1,3 @@", "+a", "+b", "+c"] },
+      { path: "old", status: "deleted" },
+    ]);
+    expect(diff.renames).toBe("none");
+  });
+
+  test("長い名前は切り、応答の大きさに名前も数える", async () => {
+    const blob = plumb("x\n", "hash-object", "-w", "--stdin");
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    const long = "n".repeat(100_000);
+    const tree = plumb(
+      Array.from({ length: 9 }, (_, i) => `100644 blob ${blob}\t${i}${long}\n`).join(""),
+      "mktree",
+    );
+    const head = plumb("", "commit-tree", tree, "-p", base, "-m", "x");
+    const diff = await commitDiff(repo, base, head, { limits: { totalBytes: 20_000 } });
+    expect(diff.files[0]?.path).toBe(`0${long.slice(0, 4095)}…（全体は 100001 バイト）`);
+    expect(diff.files).toHaveLength(2);
+    // 9 個の追加と、元からあったファイルの削除
+    expect(diff.totalFiles).toBe(10);
+    expect(JSON.stringify(diff).length).toBeLessThan(21_000);
+  });
+});
+
 describe("コミットがないとき", () => {
   test("リポジトリにないコミットと、コミットでないものは、専用の例外にする", async () => {
     const head = await git(repo, ["rev-parse", "HEAD"]);
@@ -357,7 +491,7 @@ describe("上限", () => {
 
   test.each<[string, Partial<DiffLimits>]>([
     ["行数", { totalLines: 15 }],
-    ["バイト数", { totalBytes: 80 }],
+    ["バイト数", { totalBytes: 160 }],
   ])("全体の%sの上限を超えたら、出していないファイルが分かる", async (_, limits) => {
     const diff = await diffOf(
       nothing,
@@ -413,6 +547,7 @@ describe("上限", () => {
       { blobBytes: 1000 },
     );
     expect(only(diff.files)).toMatchObject({ omitted: "too-large", lines: [], newSize: 2390 });
+    expect(diff).toMatchObject({ insertions: 0, uncounted: 1, renames: "exact" });
   });
 
   test("時間が足りなければ、止めて、そう伝える。git も一時的な場所も残さない", async () => {

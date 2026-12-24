@@ -65,7 +65,8 @@ export const isDiff = (v: unknown): v is Diff =>
   isObject(v) &&
   has(v, "string", ["base", "commit"]) &&
   has(v, "number", ["totalFiles"]) &&
-  has(v, "number", ["insertions", "deletions"], true) &&
+  has(v, "number", ["insertions", "deletions", "uncounted"], true) &&
+  has(v, "string", ["renames"], true) &&
   Array.isArray(v.files) &&
   v.files.every(isDiffFile);
 

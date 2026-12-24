@@ -85,12 +85,19 @@ test("実行・タスク・コミットの記録がないことと、コミッ�
   record("run-2", base);
   record("run-3", base, "1".repeat(40));
   record("run-4", "1".repeat(40), head);
+  const large = execFileSync("git", ["commit-tree", `${base}^{tree}`, "-p", base], {
+    cwd: repo,
+    input: "m".repeat(2 * 1024 * 1024),
+    encoding: "utf8",
+  }).trim();
+  record("run-5", base, large);
   const get = async (url: string) => code(await app().request(url, { headers: read }));
   expect(await get("/api/runs/nope/tasks/a/diff")).toEqual([404, "run_not_found"]);
   expect(await get("/api/runs/run-1/tasks/nope/diff")).toEqual([404, "task_not_found"]);
   expect(await get("/api/runs/run-2/tasks/a/diff")).toEqual([404, "commit_not_recorded"]);
   expect(await get("/api/runs/run-3/tasks/a/diff")).toEqual([410, "commit_gone"]);
   expect(await get("/api/runs/run-4/tasks/a/diff")).toEqual([410, "commit_gone"]);
+  expect(await get("/api/runs/run-5/tasks/a/diff")).toEqual([422, "commit_too_large"]);
   expect(errors).toEqual([]);
 });
 

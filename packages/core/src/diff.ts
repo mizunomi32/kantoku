@@ -1,9 +1,10 @@
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
+import { rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { GitError, git } from "./git.ts";
+import { GitError, gitEnv } from "./git.ts";
 
 /** 差分の大きさと時間の上限 */
 export interface DiffLimits {
@@ -14,10 +15,16 @@ export interface DiffLimits {
   fileBytes: number;
   /** 1 行で返すバイト数 */
   lineBytes: number;
-  /** 全体で返す行数とバイト数 */
+  /** 1 つのパスで返すバイト数 */
+  pathBytes: number;
+  /** 全体で返す行数と、応答の JSON でのバイト数 (パスも含む) */
   totalLines: number;
   totalBytes: number;
-  /** ファイルの一覧として git から受け取るバイト数 */
+  /** コミットの大きさ。超えたら比べない */
+  commitBytes: number;
+  /** 比べるために読むツリーの合計 */
+  treeBytes: number;
+  /** 変わったファイルとディレクトリの一覧の大きさ (1 件をパスの長さ + LIST_ENTRY_BYTES とした合計) */
   listBytes: number;
   /** これより大きいファイルは、中身を比べない */
   blobBytes: number;
@@ -30,8 +37,11 @@ export const DEFAULT_DIFF_LIMITS: DiffLimits = {
   fileLines: 5000,
   fileBytes: 512 * 1024,
   lineBytes: 2000,
+  pathBytes: 4096,
   totalLines: 40_000,
   totalBytes: 2 * 1024 * 1024,
+  commitBytes: 1024 * 1024,
+  treeBytes: 32 * 1024 * 1024,
   listBytes: 16 * 1024 * 1024,
   blobBytes: 5 * 1024 * 1024,
   timeMs: 15_000,
@@ -48,7 +58,10 @@ export const DEFAULT_DIFF_LIMITS: DiffLimits = {
 export type DiffOmission = "binary" | "too-large" | "file-limit" | "total-limit" | "time";
 
 export interface DiffFile {
-  /** 表示用のパス。UTF-8 でないバイトは \xNN にする。制御文字は、そのまま入っていることがある */
+  /**
+   * 表示用のパス。UTF-8 でないバイトは \xNN に、\ は \\ にする。制御文字は、そのまま入っていることがある。
+   * 長すぎるものは途中で切り、省いた長さを末尾に書く
+   */
   path: string;
   /** 名前が変わったときの、元のパス */
   oldPath?: string;
@@ -80,9 +93,16 @@ export interface CommitDiff {
   totalFiles: number;
   /** 一覧が大きすぎるか、時間が足りず、最後まで数えていない。totalFiles は、数えたところまでの数 */
   incompleteList?: true;
-  /** 全体の行数。数えられなかったときはない */
+  /** 全体の行数。バイナリと uncounted の分は入らない。数えられなかったときはない */
   insertions?: number;
   deletions?: number;
+  /** 大きすぎて行を数えていないファイルの数。あれば、本当の行数は insertions と deletions より多いことがある */
+  uncounted?: number;
+  /**
+   * 名前の変更の探し方を減らしたとき。残りは削除と追加として出る。
+   * exact: 大きいファイルがあるので、中身が同じものだけを探した。none: 時間が足りず、探していない
+   */
+  renames?: "exact" | "none";
 }
 
 /** コミットか、その中のファイルが、リポジトリにない (kantoku clean や git gc のあとなど) */
@@ -90,9 +110,22 @@ export class MissingCommitError extends Error {
   override name = "MissingCommitError";
 }
 
+/** コミットそのもの (メッセージなど) が大きすぎて、読めない */
+export class OversizedCommitError extends Error {
+  override name = "OversizedCommitError";
+}
+
 const FULL_HASH = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const GITLINK = "160000";
 const LF = 10;
+/** 一覧の 1 件が、パスのほかに使う大きさの見積もり */
+const LIST_ENTRY_BYTES = 100;
+
+/** 終わらせていない git と、消していない一時的な場所の後始末。daemon が途中で終わるときに呼ぶ */
+const leftovers = new Set<() => void>();
+process.on("exit", () => {
+  for (const clean of leftovers) clean();
+});
 
 /**
  * 2 つのコミットの差分を取る。大きさと時間には上限があり、超えた分は、理由を付けて省く。
@@ -113,14 +146,25 @@ export async function commitDiff(
     throw new MissingCommitError("コミットの記録を読めません");
   }
   opts.signal?.throwIfAborted();
-  const common = path.resolve(repo, await git(repo, ["rev-parse", "--git-common-dir"]));
+  const deadline = performance.now() + limits.timeMs;
+  // これだけは、リポジトリの設定を読む。設定が FIFO を include していると終わらないので、同じ時間で止める
+  const where = await readCapped(
+    gitReader(repo, gitEnv(), deadline, opts.signal),
+    ["rev-parse", "--git-common-dir"],
+    64 * 1024,
+  );
+  if (where.ending !== "done") return { base, commit, files: [], totalFiles: 0, incompleteList: true };
+  const common = path.resolve(repo, Buffer.from(where.text, "latin1").toString().replace(/\n$/, ""));
   const dir = await mkdtemp(path.join(tmpdir(), "kantoku-diff-"));
+  const clean = () => rmSync(dir, { recursive: true, force: true });
+  leftovers.add(clean);
   try {
     await writeEmptyGitDir(dir, base.length === 64, limits.blobBytes);
-    const run = gitReader(dir, path.join(common, "objects"), limits.timeMs, opts.signal);
-    return await readDiff(run, base, commit, limits);
+    const env = isolatedEnv(dir, path.join(common, "objects"));
+    return await readDiff(gitReader(dir, env, deadline, opts.signal), base, commit, limits);
   } finally {
     await rm(dir, { recursive: true, force: true });
+    leftovers.delete(clean);
   }
 }
 
@@ -146,17 +190,18 @@ async function writeEmptyGitDir(dir: string, sha256: boolean, blobBytes: number)
 type Ending = "done" | "stopped" | "time";
 /** 届いた分を受け取る。false を返すと、git を止める */
 type Receive = (chunk: Buffer) => boolean;
-type ReadGit = (args: string[], receive: Receive, input?: string) => Promise<Ending>;
+/** by は、この時刻 (performance.now()) までに止める。全体の期限のほうが早ければ、そちら */
+type RunGit = (args: string[], receive: Receive, opts?: { input?: string; by?: number }) => Promise<Ending>;
+type ReadGit = RunGit & { readonly deadline: number };
 
-/** 空の .git (dir) で git を動かす関数を作る。時間の上限は、すべての呼び出しを合わせたもの */
-function gitReader(dir: string, objects: string, timeMs: number, signal?: AbortSignal): ReadGit {
-  const deadline = performance.now() + timeMs;
+/** 空の .git (dir) だけを見て、objects のオブジェクトを読む環境変数 */
+function isolatedEnv(dir: string, objects: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     // GIT_TRACE や GIT_EXTERNAL_DIFF なども引き継がない。GIT_EXEC_PATH は、git 自身の置き場
     if (!key.startsWith("GIT_") || key === "GIT_EXEC_PATH") env[key] = value;
   }
-  Object.assign(env, {
+  return Object.assign(env, {
     LC_ALL: "C",
     LANGUAGE: "C",
     GIT_DIR: dir,
@@ -167,10 +212,14 @@ function gitReader(dir: string, objects: string, timeMs: number, signal?: AbortS
     GIT_NO_LAZY_FETCH: "1",
     GIT_TERMINAL_PROMPT: "0",
   });
-  return (args, receive, input = "") =>
+}
+
+/** 読むだけの git を動かす関数を作る。期限は、すべての呼び出しを合わせたもの */
+function gitReader(cwd: string, env: NodeJS.ProcessEnv, deadline: number, signal?: AbortSignal): ReadGit {
+  const run: RunGit = (args, receive, { input = "", by = deadline } = {}) =>
     new Promise((resolve, reject) => {
       signal?.throwIfAborted();
-      const child = spawn("git", ["--no-pager", ...args], { cwd: dir, env, stdio: "pipe" });
+      const child = spawn("git", ["--no-pager", ...args], { cwd, env, stdio: "pipe" });
       let ending: Ending = "done";
       let failure: Error | undefined;
       let stderr = "";
@@ -181,7 +230,9 @@ function gitReader(dir: string, objects: string, timeMs: number, signal?: AbortS
         child.kill("SIGKILL");
         child.stdout.destroy();
       };
-      const timer = setTimeout(() => stop("time"), Math.max(0, deadline - performance.now()));
+      const kill = () => child.kill("SIGKILL");
+      leftovers.add(kill);
+      const timer = setTimeout(() => stop("time"), Math.max(0, Math.min(by, deadline) - performance.now()));
       const onAbort = () => stop("stopped");
       signal?.addEventListener("abort", onAbort, { once: true });
       child.stdout.on("data", (chunk: Buffer) => {
@@ -204,6 +255,7 @@ function gitReader(dir: string, objects: string, timeMs: number, signal?: AbortS
       });
       child.on("close", (code) => {
         clearTimeout(timer);
+        leftovers.delete(kill);
         signal?.removeEventListener("abort", onAbort);
         if (signal?.aborted) reject(signal.reason);
         else if (failure) reject(failure);
@@ -217,10 +269,11 @@ function gitReader(dir: string, objects: string, timeMs: number, signal?: AbortS
         } else resolve(ending);
       });
     });
+  return Object.assign(run, { deadline });
 }
 
 /** max バイトまで受け取る。text は latin1 (バイトをそのまま持つ) */
-async function readCapped(run: ReadGit, args: string[], max: number, input?: string) {
+async function readCapped(run: ReadGit, args: string[], max: number, opts?: { input?: string; by?: number }) {
   const chunks: Buffer[] = [];
   let size = 0;
   const ending = await run(
@@ -230,7 +283,7 @@ async function readCapped(run: ReadGit, args: string[], max: number, input?: str
       size += chunk.length;
       return size <= max;
     },
-    input,
+    opts,
   );
   return { ending, text: Buffer.concat(chunks).toString("latin1") };
 }
@@ -305,13 +358,17 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
   if (found.ending === "done" && commits.some((id) => found.objects.get(id)?.type !== "commit")) {
     throw new MissingCommitError("比べるコミットが、リポジトリにもうありません");
   }
-  // まず、中身を読まずに一覧だけを取る。下が時間切れになっても、何が変わったかは返せる
-  const quick = await readCapped(
-    run,
-    [...COMPARE, "--raw", "-z", "--no-abbrev", "--no-renames", "--end-of-options", ...commits],
-    limits.listBytes,
-  );
-  const plain = parseList(quick.text).changes;
+  // git はコミットを丸ごと読み込む
+  if (commits.some((id) => (found.objects.get(id)?.size ?? 0) > limits.commitBytes)) {
+    throw new OversizedCommitError("コミットが大きすぎるので、差分を作れません");
+  }
+  // まず、中身を読まずに一覧だけを取る。下が時間切れになっても、何が変わったかは返せる。
+  // 一覧が大きすぎるときは、ここで止めて、git には作らせない
+  const quick =
+    found.ending === "done"
+      ? await walkTrees(run, base, commit, limits)
+      : { changes: [], ending: found.ending };
+  const plain = quick.changes;
   const blobs = plain.flatMap((c) => [
     ...(c.oldMode === GITLINK || c.status === "added" ? [] : [c.oldId]),
     ...(c.newMode === GITLINK || c.status === "deleted" ? [] : [c.newId]),
@@ -324,24 +381,39 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
 
   // 似ているものを探すには中身を読む。大きいファイルがあれば、同じ中身のものだけを名前の変更とみなす
   const big = blobs.some((id) => (objects.get(id)?.size ?? 0) > limits.blobBytes);
-  const compare = [...COMPARE, big ? "-M100%" : "-M50%", "-l500", "--no-rename-empty"];
-  const full =
-    sized === "done"
-      ? await readCapped(
-          run,
-          [...compare, "--raw", "--numstat", "-z", "--no-abbrev", "--end-of-options", ...commits],
-          2 * limits.listBytes,
-        )
-      : undefined;
+  const renames = [big ? "-M100%" : "-M50%", "-l500", "--no-rename-empty"];
+  let compare = [...COMPARE, ...renames];
+  const readFull = (by: number) =>
+    readCapped(
+      run,
+      [...compare, "--raw", "--numstat", "-z", "--no-abbrev", "--end-of-options", ...commits],
+      3 * limits.listBytes,
+      { by },
+    );
+  let limited: CommitDiff["renames"] = big ? "exact" : undefined;
+  let full: Awaited<ReturnType<typeof readFull>> | undefined;
+  if (sized === "done") {
+    // 名前の変更を探すのに時間がかかりすぎたら、探さずにやり直す
+    const now = performance.now();
+    full = await readFull(now + (run.deadline - now) / 2);
+    if (full.ending === "time") {
+      compare = [...COMPARE, "--no-renames"];
+      limited = "none";
+      full = await readFull(run.deadline);
+    }
+  }
   const list = full?.ending === "done" ? parseList(full.text) : undefined;
   const changes = list?.changes ?? plain;
-  const files = changes.slice(0, limits.files).map((change, i): DiffFile => {
+  const files: DiffFile[] = [];
+  // 応答の大きさ。パスだけで半分を使ったら、残りのファイルは数だけを返す
+  let pathsCost = 0;
+  for (const [i, change] of changes.slice(0, limits.files).entries()) {
     const { oldPath, status, oldMode, newMode, oldId, newId } = change;
     const oldSize = status === "added" ? undefined : objects.get(oldId)?.size;
     const newSize = status === "deleted" ? undefined : objects.get(newId)?.size;
-    return {
-      path: show(Buffer.from(change.path, "latin1")),
-      ...(oldPath !== undefined ? { oldPath: show(Buffer.from(oldPath, "latin1")) } : {}),
+    const file: DiffFile = {
+      path: showPath(change.path, limits.pathBytes),
+      ...(oldPath !== undefined ? { oldPath: showPath(oldPath, limits.pathBytes) } : {}),
       status,
       ...(status !== "added" ? { oldMode } : {}),
       ...(status !== "deleted" ? { newMode } : {}),
@@ -351,9 +423,12 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
       lines: [],
       ...(list && list.counts[i]?.insertions === undefined ? { omitted: "binary" as const } : {}),
     };
-  });
+    pathsCost += jsonBytes(file.path) + jsonBytes(file.oldPath ?? "");
+    if (pathsCost > limits.totalBytes / 2) break;
+    files.push(file);
+  }
   if (list) {
-    const patch = new PatchReader(changes, files, limits);
+    const patch = new PatchReader(changes, files, limits, pathsCost);
     const ending = await run(
       [
         ...compare,
@@ -374,6 +449,10 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
       file.omitted = "too-large";
     }
   }
+  const isBig = (id: string) => (objects.get(id)?.size ?? 0) > limits.blobBytes;
+  const uncounted = changes.filter(
+    (c, i) => list?.counts[i]?.insertions === undefined && (isBig(c.oldId) || isBig(c.newId)),
+  ).length;
   const sum = (key: "insertions" | "deletions") => list?.counts.reduce((n, c) => n + (c[key] ?? 0), 0);
   return {
     base,
@@ -382,6 +461,8 @@ async function readDiff(run: ReadGit, base: string, commit: string, limits: Diff
     totalFiles: changes.length,
     ...(quick.ending !== "done" ? { incompleteList: true as const } : {}),
     ...(list ? { insertions: sum("insertions") ?? 0, deletions: sum("deletions") ?? 0 } : {}),
+    ...(list && uncounted ? { uncounted } : {}),
+    ...(list ? (limited ? { renames: limited } : {}) : { renames: "none" as const }),
   };
 }
 
@@ -394,12 +475,168 @@ async function objectSizes(run: ReadGit, ids: string[]) {
     run,
     ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
     Number.POSITIVE_INFINITY,
-    wanted.map((id) => `${id}\n`).join(""),
+    { input: wanted.map((id) => `${id}\n`).join("") },
   );
   for (const [, id = "", type = "", size] of text.matchAll(/^([0-9a-f]+) (\w+) (\d+)$/gm)) {
     objects.set(id, { type, size: Number(size) });
   }
   return { objects, ending };
+}
+
+/** ツリーの 1 件。mode は、git が差分で使う形にそろえてある */
+interface TreeEntry {
+  /** latin1 のまま */
+  name: string;
+  /** ディレクトリなら undefined */
+  mode: string | undefined;
+  id: string;
+}
+
+/** ツリーの中身を、書いてある順に読む */
+function* treeEntries(tree: Buffer, idBytes: number): Generator<TreeEntry, undefined> {
+  let at = 0;
+  while (at < tree.length) {
+    const space = tree.indexOf(0x20, at);
+    const nul = tree.indexOf(0, at);
+    const end = nul + 1 + idBytes;
+    const mode = Number.parseInt(tree.toString("latin1", at, Math.min(space, at + 8)), 8);
+    if (space < 0 || nul < space || end > tree.length || Number.isNaN(mode)) {
+      throw new GitError("ツリーを読めません");
+    }
+    const type = mode & 0o170000;
+    yield {
+      name: tree.toString("latin1", space + 1, nul),
+      mode:
+        type === 0o040000
+          ? undefined
+          : type === 0o100000
+            ? mode & 0o100
+              ? "100755"
+              : "100644"
+            : type === 0o120000
+              ? "120000"
+              : GITLINK,
+      id: tree.toString("hex", nul + 1, end),
+    };
+    at = end;
+  }
+}
+
+/**
+ * 2 つのコミットのツリーを上から順に比べ、変わったファイルの一覧を作る (名前の変更は探さない)。
+ * git diff-tree は、一覧を全部作ってから出すので、同じツリーを何重にも入れ子にした小さなコミットで、何 GB も使う。
+ * ここでは、違うところだけを 1 段ずつ読み、一覧の大きさと、読む量が上限に達したら止める
+ */
+async function walkTrees(run: ReadGit, base: string, commit: string, limits: DiffLimits) {
+  const none = "0".repeat(base.length);
+  const changes: Change[] = [];
+  let listed = 0;
+  let read = 0;
+  const finish = (ending: Ending) => ({
+    changes: changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+    ending,
+  });
+  const roots = await readCapped(run, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], 4096, {
+    input: `${base}^{tree}\n${commit}^{tree}\n`,
+  });
+  if (roots.ending !== "done") return finish(roots.ending);
+  const [oldRoot, newRoot] = [...roots.text.matchAll(/^([0-9a-f]+) tree$/gm)].map((m) => m[1]);
+  if (oldRoot === undefined || newRoot === undefined) {
+    throw new MissingCommitError("比べるコミットの中のツリーが、リポジトリにもうありません");
+  }
+  /** 比べるツリーの組。ない側は undefined */
+  let level: { dir: string; oldId?: string | undefined; newId?: string | undefined }[] =
+    oldRoot === newRoot ? [] : [{ dir: "", oldId: oldRoot, newId: newRoot }];
+  while (level.length) {
+    const ids = [...new Set(level.flatMap((p) => [p.oldId, p.newId]).filter((id) => id !== undefined))];
+    const sizes = await objectSizes(run, ids);
+    if (sizes.ending !== "done") return finish(sizes.ending);
+    for (const id of ids) {
+      const object = sizes.objects.get(id);
+      if (object?.type !== "tree") {
+        throw new MissingCommitError("比べるコミットの中のツリーが、リポジトリにもうありません");
+      }
+      read += object.size;
+    }
+    if (read > limits.treeBytes) return finish("stopped");
+    const trees = await readTrees(run, ids);
+    if (!trees) return finish("time");
+    const next: typeof level = [];
+    for (const { dir, oldId, newId } of level) {
+      const entries = (id: string | undefined) =>
+        treeEntries((id && trees.get(id)) || Buffer.alloc(0), base.length / 2);
+      const olds = entries(oldId);
+      const news = entries(newId);
+      // どちらも、ディレクトリの名前の後ろに / を付けたバイト列の順に並んでいる
+      const key = (e: TreeEntry) => (e.mode === undefined ? `${e.name}/` : e.name);
+      let a = olds.next().value;
+      let b = news.next().value;
+      while (a || b) {
+        const order = !a ? 1 : !b ? -1 : key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0;
+        const before = order <= 0 ? a : undefined;
+        const after = order >= 0 ? b : undefined;
+        if (before) a = olds.next().value;
+        if (after) b = news.next().value;
+        if (before?.id === after?.id && before?.mode === after?.mode) continue;
+        const either = (before ?? after) as TreeEntry;
+        const name = dir + either.name;
+        listed += name.length + LIST_ENTRY_BYTES;
+        if (listed > limits.listBytes) return finish("stopped");
+        if (either.mode === undefined) {
+          next.push({ dir: `${name}/`, oldId: before?.id, newId: after?.id });
+          continue;
+        }
+        const type = (mode: string | undefined) => mode?.slice(0, 3);
+        changes.push({
+          path: name,
+          status: !before
+            ? "added"
+            : !after
+              ? "deleted"
+              : type(before.mode) === type(after.mode)
+                ? "modified"
+                : "type-changed",
+          oldMode: before?.mode ?? "000000",
+          newMode: after?.mode ?? "000000",
+          oldId: before?.id ?? none,
+          newId: after?.id ?? none,
+        });
+      }
+    }
+    level = next;
+  }
+  return finish("done");
+}
+
+/** ツリーの中身。大きさは、呼ぶ前に確かめておく。時間が足りなければ undefined */
+async function readTrees(run: ReadGit, ids: string[]): Promise<Map<string, Buffer> | undefined> {
+  const chunks: Buffer[] = [];
+  const ending = await run(["cat-file", "--batch"], (chunk) => chunks.push(chunk) > 0, {
+    input: ids.map((id) => `${id}\n`).join(""),
+  });
+  if (ending !== "done") return undefined;
+  const all = Buffer.concat(chunks);
+  const trees = new Map<string, Buffer>();
+  let at = 0;
+  for (const id of ids) {
+    const newline = all.indexOf(LF, at);
+    const [, size] = / tree (\d+)$/.exec(all.toString("latin1", at, Math.max(at, newline))) ?? [];
+    if (size === undefined) throw new GitError("ツリーを読めません");
+    const end = newline + 1 + Number(size);
+    trees.set(id, all.subarray(newline + 1, end));
+    at = end + 1;
+  }
+  return trees;
+}
+
+/** 応答の JSON の中での大きさ */
+const jsonBytes = (text: string): number => Buffer.byteLength(JSON.stringify(text)) + 1;
+
+/** パスを表示用の文字列にする。\ も \\ にして、\xNN と書かれた名前と、そのバイトの入った名前を区別できるようにする */
+function showPath(latin1: string, max: number): string {
+  const bytes = Buffer.from(latin1.slice(0, max + 1).replaceAll("\\", "\\\\"), "latin1");
+  if (latin1.length <= max) return show(bytes);
+  return `${show(wholeCharacters(bytes.subarray(0, max)))}…（全体は ${latin1.length} バイト）`;
 }
 
 /** 表示用の文字列にする。UTF-8 でなければ、ASCII でないバイトを \xNN にする (違うバイトが、同じ文字に見えないように) */
@@ -443,10 +680,11 @@ class PatchReader {
   #totalBytes = 0;
   #full = false;
 
-  constructor(changes: Change[], files: DiffFile[], limits: DiffLimits) {
+  constructor(changes: Change[], files: DiffFile[], limits: DiffLimits, usedBytes: number) {
     this.#changes = changes;
     this.#files = files;
     this.#limits = limits;
+    this.#totalBytes = usedBytes;
   }
 
   /** もう受け取るものがなければ false */
@@ -511,7 +749,9 @@ class PatchReader {
     let shown = line.subarray(0, lineBytes + 1);
     // @@ の後ろの、関数の名前などは、Git が決まった長さで切る
     if (shown.length < length || line[0] === 0x40) shown = wholeCharacters(shown);
-    if (this.#totalLines >= totalLines || this.#totalBytes + shown.length > totalBytes) {
+    const text = show(shown);
+    const cost = jsonBytes(text);
+    if (this.#totalLines >= totalLines || this.#totalBytes + cost > totalBytes) {
       this.#full = true;
       return false;
     }
@@ -524,10 +764,10 @@ class PatchReader {
       file.cutLines ??= [];
       file.cutLines.push([file.lines.length, length - shown.length]);
     }
-    file.lines.push(show(shown));
+    file.lines.push(text);
     this.#fileBytes += shown.length;
     this.#totalLines++;
-    this.#totalBytes += shown.length;
+    this.#totalBytes += cost;
     return true;
   }
 

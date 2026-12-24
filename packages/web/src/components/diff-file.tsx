@@ -42,6 +42,16 @@ function omission(file: DiffFile): string | undefined {
   }
 }
 
+/**
+ * 幅のない文字と、ふつうの空白と見分けのつかない文字を、見える形にする (絵文字をつなぐ U+200D は除く)。
+ * コードを読む画面なので、ほかの画面より多くの文字を見せる。制御文字などは ApiText が見せる
+ */
+const showInvisible = (text: string) =>
+  text.replace(
+    /[\u00a0\u00ad\u200b\u200c\u2060\ufeff]|(?<!\p{Extended_Pictographic}[\ufe0f\u{1f3fb}-\u{1f3ff}]?)\u200d/gu,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+
 const LINE_CLASS: Record<string, string> = {
   "+": "diff-line diff-add",
   "-": "diff-line diff-delete",
@@ -52,14 +62,12 @@ const LINE_CLASS: Record<string, string> = {
 /** 1 つのファイルの変更。大きな差分でも軽いように、中身は開いたときだけ描く */
 export const DiffFileItem = memo(function DiffFileItem({
   file,
-  index,
   open,
   onToggle,
 }: {
   file: DiffFile;
-  index: number;
   open: boolean;
-  onToggle: (index: number) => void;
+  onToggle: (path: string) => void;
 }) {
   const detailId = useId();
   const note = omission(file);
@@ -75,9 +83,9 @@ export const DiffFileItem = memo(function DiffFileItem({
             className="disclosure"
             aria-expanded={open}
             aria-controls={open ? detailId : undefined}
-            onClick={() => onToggle(index)}
+            onClick={() => onToggle(file.path)}
           >
-            <ApiText>{file.path}</ApiText>
+            <ApiText>{showInvisible(file.path)}</ApiText>
           </button>
         </h2>
         <span>
@@ -95,7 +103,7 @@ export const DiffFileItem = memo(function DiffFileItem({
         <div className="diff-detail" id={detailId}>
           {file.oldPath !== undefined && (
             <p>
-              元の名前: <ApiText>{file.oldPath}</ApiText>
+              元の名前: <ApiText>{showInvisible(file.oldPath)}</ApiText>
             </p>
           )}
           {oldMode !== undefined && newMode !== undefined && oldMode !== newMode ? (
@@ -115,7 +123,7 @@ export const DiffFileItem = memo(function DiffFileItem({
               {file.lines.map((line, i) => (
                 // biome-ignore lint/suspicious/noArrayIndexKey: 並びは変わらない
                 <div key={i} className={LINE_CLASS[line[0] ?? ""] ?? "diff-line"}>
-                  <ApiText>{line}</ApiText>
+                  <ApiText>{showInvisible(line)}</ApiText>
                   {cut.has(i) && (
                     <span className="diff-note">…（この行の残り {count(cut.get(i) ?? 0)} バイトは省略）</span>
                   )}

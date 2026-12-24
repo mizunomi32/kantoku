@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { diffQuery } from "../api/client.ts";
 import { useRun } from "../api/live.ts";
 import type { Diff } from "../api/records.ts";
@@ -13,6 +13,7 @@ import { LiveStatus } from "../components/live-status.tsx";
 import { Page } from "../components/page.tsx";
 import { TaskStatusLabel } from "../components/record-status.tsx";
 import { RunUnavailable } from "../components/run-unavailable.tsx";
+import { isUnfinished } from "../text/record.ts";
 import { shellCommand } from "../text/shell.ts";
 
 /** 初めから開いておくファイルの行数と、その合計 */
@@ -20,13 +21,13 @@ const OPEN_FILE_LINES = 300;
 const OPEN_TOTAL_LINES = 1500;
 
 /** 初めから開いておくファイル。大きいものと、中身を出せないものは閉じておく */
-function initiallyOpen({ files }: Diff): Set<number> {
-  const open = new Set<number>();
+function initiallyOpen({ files }: Diff): Set<string> {
+  const open = new Set<string>();
   let total = 0;
-  files.forEach(({ lines, omitted }, i) => {
+  files.forEach(({ path, lines, omitted }) => {
     if (omitted || !lines.length || lines.length > OPEN_FILE_LINES) return;
     total += lines.length;
-    if (total <= OPEN_TOTAL_LINES) open.add(i);
+    if (total <= OPEN_TOTAL_LINES) open.add(path);
   });
   return open;
 }
@@ -63,7 +64,7 @@ export function TaskDiffPage({ runId, taskId }: { runId: string; taskId: string 
       {task &&
         (task.commit === undefined ? (
           <Empty title="コミットの記録がありません">
-            {running && <p>タスクが終わると、ここに変更が出ます。</p>}
+            {running && isUnfinished(task.status) && <p>タスクが終わると、ここに変更が出ます。</p>}
           </Empty>
         ) : (
           <TaskDiff key={task.commit} runId={runId} taskId={taskId} commit={task.commit} />
@@ -73,8 +74,8 @@ export function TaskDiffPage({ runId, taskId }: { runId: string; taskId: string 
 }
 
 function TaskDiff({ runId, taskId, commit }: { runId: string; taskId: string; commit: string }) {
-  const { data, error, refetch } = useQuery(diffQuery(runId, taskId, commit));
-  if (data) return <DiffView diff={data.diff} onRetry={refetch} />;
+  const { data, error, isFetching, refetch } = useQuery(diffQuery(runId, taskId, commit));
+  if (data) return <DiffView diff={data.diff} error={error} busy={isFetching} onRetry={refetch} />;
   if (!error) return <Loading>変更を読み込んでいます</Loading>;
   if (error instanceof ApiFailure && error.code === "commit_gone") {
     return (
@@ -86,15 +87,40 @@ function TaskDiff({ runId, taskId, commit }: { runId: string; taskId: string; co
   return <ErrorNotice title="変更を読めませんでした" error={error} onRetry={refetch} />;
 }
 
-function DiffView({ diff, onRetry }: { diff: Diff; onRetry: () => unknown }) {
+function DiffView({
+  diff,
+  error,
+  busy,
+  onRetry,
+}: {
+  diff: Diff;
+  /** 読み直しの失敗 */
+  error: Error | null;
+  busy: boolean;
+  onRetry: () => unknown;
+}) {
   const [open, setOpen] = useState(() => initiallyOpen(diff));
-  const toggle = useCallback((index: number) => {
+  const toggle = useCallback((path: string) => {
     setOpen((open) => {
       const next = new Set(open);
-      if (!next.delete(index)) next.add(index);
+      if (!next.delete(path)) next.add(path);
       return next;
     });
   }, []);
+  // 読み直して全部そろうとボタンが消えるので、フォーカスを、読み直した内容の先頭に移す
+  const total = useRef<HTMLParagraphElement>(null);
+  const pressed = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 応答が早いと busy は変わらず、diff だけが変わる
+  useEffect(() => {
+    if (!pressed.current || busy) return;
+    pressed.current = false;
+    if (document.activeElement === document.body) total.current?.focus();
+  }, [busy, diff]);
+  const retry = () => {
+    if (busy) return;
+    pressed.current = true;
+    void onRetry();
+  };
   const { files, totalFiles, insertions, deletions } = diff;
   const command = shellCommand("git diff", `${diff.base.slice(0, 12)}..${diff.commit.slice(0, 12)}`);
   const count = (n: number) => n.toLocaleString("ja-JP");
@@ -103,9 +129,11 @@ function DiffView({ diff, onRetry }: { diff: Diff; onRetry: () => unknown }) {
   const slow = diff.incompleteList || files.some((f) => f.omitted === "time");
   return (
     <>
-      <p className="diff-total">
-        {count(totalFiles)} ファイル{diff.incompleteList && "以上"}
+      <p className="diff-total" ref={total} tabIndex={-1}>
+        {totalFiles > 0 && `${count(totalFiles)} ファイル${diff.incompleteList ? "以上" : ""}`}
         {insertions !== undefined && deletions !== undefined && ` +${count(insertions)} -${count(deletions)}`}
+        {diff.uncounted !== undefined &&
+          `（大きすぎて比べていない ${count(diff.uncounted)} ファイルの行数は、入っていません）`}
       </p>
       {(partial > 0 || totalFiles > files.length || slow) && (
         <div className="notice notice-warn">
@@ -124,16 +152,29 @@ function DiffView({ diff, onRetry }: { diff: Diff; onRetry: () => unknown }) {
             </>
           )}
           {slow && (
-            <button type="button" onClick={() => void onRetry()}>
-              もう一度読み込む
+            <button type="button" aria-disabled={busy} onClick={retry}>
+              {busy ? "読み込んでいます…" : "もう一度読み込む"}
             </button>
           )}
         </div>
       )}
+      {error && !busy && (
+        <ErrorNotice title="読み直せませんでした（下は、前に読めた内容です）" error={error} />
+      )}
+      {diff.renames &&
+        files.some((f) => f.status === "added") &&
+        files.some((f) => f.status === "deleted") && (
+          <p className="hint">
+            {diff.renames === "exact"
+              ? "大きいファイルがあるので、名前の変更は、中身が同じものだけを探しています。"
+              : "時間が足りないので、名前の変更を探していません。"}
+            ほかの名前の変更は、削除と追加として出ています
+          </p>
+        )}
       <ul className="diff-files">
         {files.map((file, i) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: 並びは変わらない
-          <DiffFileItem key={i} file={file} index={i} open={open.has(i)} onToggle={toggle} />
+          <DiffFileItem key={i} file={file} open={open.has(file.path)} onToggle={toggle} />
         ))}
       </ul>
     </>

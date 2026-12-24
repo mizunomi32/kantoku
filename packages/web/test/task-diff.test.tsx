@@ -34,7 +34,12 @@ const diffOf = (files: DiffFile[], over: Partial<Diff> = {}): Diff => ({
 
 let requested: string[];
 /** diff は、要求のたびに呼ぶ */
-async function open(path: string, diff: () => Response, task: Partial<Task> = {}) {
+async function open(
+  path: string,
+  diff: () => Response | Promise<Response>,
+  task: Partial<Task> = {},
+  status = "completed",
+) {
   requested = [];
   const run = {
     id: "r1",
@@ -43,7 +48,7 @@ async function open(path: string, diff: () => Response, task: Partial<Task> = {}
     baseCommit: "a".repeat(40),
     taskFile: "/repo/kantoku.yaml",
     concurrency: 1,
-    status: "completed",
+    status,
     startedAt: "2026-12-20T10:00:00.000Z",
     endedAt: "2026-12-20T10:01:00.000Z",
     tasks: [
@@ -185,16 +190,57 @@ test("名前だけ・種類だけの変更と、空のファイルが分かる",
   expect(items[2]).toContain("空のファイルです");
 });
 
-test("時間が足りなければ、もう一度読み込める", async () => {
-  let slow = true;
-  await open(PAGE, () =>
-    Response.json({ diff: diffOf([slow ? file("x", { lines: [], omitted: "time" }) : file("x")]) }),
-  );
+test("時間が足りなければ、もう一度読み込める。待っていることと失敗が分かり、開いたファイルとフォーカスを保つ", async () => {
+  let answer = (): Response | Promise<Response> =>
+    Response.json({ diff: diffOf([file("x"), file("y", { lines: [], omitted: "time" })]) });
+  await open(PAGE, () => answer());
   const again = await button("もう一度読み込む");
-  slow = false;
+  // jsdom の click は、フォーカスを移さない
+  again.focus();
+  let fail: (() => void) | undefined;
+  answer = () =>
+    new Promise((resolve) => {
+      fail = () => resolve(apiFailure(400, "x", "壊れた"));
+    });
+  fireEvent.click(again);
+  await waitFor(() => expect(again.textContent).toBe("読み込んでいます…"));
+  await waitFor(() => expect(fail).toBeDefined());
+  fail?.();
+  expect((await screen.findByRole("alert")).textContent).toContain("壊れた");
+  expect(text()).toContain("-x の前");
+  expect(document.activeElement).toBe(again);
+
+  answer = () => Response.json({ diff: diffOf([file("new"), file("x"), file("y")]) });
   fireEvent.click(again);
   await waitFor(() => expect(text()).not.toContain("一部だけ"));
-  expect(requested).toHaveLength(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getAllByRole("button", { expanded: true }).map((b) => b.textContent)).toEqual(["x"]);
+  expect(document.activeElement?.className).toBe("diff-total");
+});
+
+test("数えていないファイルと、名前の変更を探していないことを伝える", async () => {
+  const files = [file("a", { status: "added" }), file("d", { status: "deleted" })];
+  await open(PAGE, () => Response.json({ diff: diffOf(files, { uncounted: 1, renames: "exact" }) }));
+  await button("a");
+  expect(text()).toContain("+1,234 -5（大きすぎて比べていない 1 ファイルの行数は、入っていません）");
+  expect(text()).toContain("名前の変更は、中身が同じものだけを探しています");
+});
+
+test("見えない文字を、見える形にする。絵文字は崩さない", async () => {
+  const lines = ["+a\u200bb\u00a0c\ufeffd\u200de 👩\u200d💻 👩🏽\u200d💻"];
+  await open(PAGE, () => Response.json({ diff: diffOf([file("x", { lines })]) }));
+  await button("x");
+  expect(text()).toContain("+a\\u200bb\\u00a0c\\ufeffd\\u200de 👩\u200d💻 👩🏽\u200d💻");
+});
+
+test.each([
+  ["running", true],
+  ["failed", false],
+])("ほかのタスクが動いていても、終わった (%s) タスクに変更が出るとは言わない", async (status, promised) => {
+  const task = { commit: undefined as never, status: status as Task["status"] };
+  await open(PAGE, () => apiFailure(500, "x"), task, "running");
+  await screen.findByText("コミットの記録がありません");
+  expect(text()?.includes("ここに変更が出ます")).toBe(promised);
 });
 
 test("コミットがもうないことと、ほかの失敗と、記録がないことを、区別して伝える", async () => {
