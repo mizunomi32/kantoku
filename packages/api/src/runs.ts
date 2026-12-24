@@ -37,6 +37,8 @@ export interface RunControl {
   cancel(runId: string): boolean;
   /** この daemon が、その実行をいま動かしているか。動かしている実行のイベントだけが EventFeed に流れる */
   manages(runId: string): boolean;
+  /** この daemon が、その実行を止めている途中か */
+  cancelling(runId: string): boolean;
 }
 
 /** 連番を振ったイベント。seq は SSE の id に使う */

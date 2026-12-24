@@ -490,6 +490,21 @@ describe("再実行", () => {
     expect(daemon.registered.size).toBe(1);
   });
 
+  test("トークンが断られても、残してあったリンクのトークンに替わったら、始まっていないことを伝える", async () => {
+    const daemon = fakeDaemon(record());
+    await open();
+    session.stopChecking("unchecked", "spare");
+    daemon.intercept = () => apiFailure(401, "unauthorized");
+    await ask("再実行…");
+    press("2 件のタスクを動かす");
+    await advance(100);
+    expect(session.state.token).toBe("spare");
+    expect(screen.getByRole("alert").textContent).toContain(
+      "再実行を始められませんでしたトークンが断られたので",
+    );
+    expect(daemon.posts).toHaveLength(1);
+  });
+
   test("待つ間に別の画面に移ったら、勝手には移らず、戻ったときに始まった実行を示す", async () => {
     const daemon = fakeDaemon(record());
     let answer: ((res: Response) => void) | undefined;
@@ -558,8 +573,9 @@ describe("取り消し", () => {
     await open();
     await ask("実行を止める…");
     button("実行を止める").focus();
-    daemon.runs[0] = running({ tasks: [task("now", "running"), task("wait", "interrupted")] });
-    daemon.emit("task.finished");
+    // まだどのタスクも止まっていない
+    daemon.runs[0] = running({ cancelling: true });
+    daemon.emit("run.cancelling");
     await advance(1000);
     expect(button("止めています…")).toBeDefined();
     const dialog = within(screen.getByRole("dialog"));
@@ -638,6 +654,18 @@ describe("取り消し", () => {
     expect(screen.queryByRole("button", { name: "実行を止める…" })).toBeNull();
     expect(screen.getByText(/ここからは止められません.*pid 77/).textContent).toContain("Ctrl-C");
   });
+});
+
+test("参照用のトークンでも、止めている途中なら、そう出す", async () => {
+  const daemon = fakeDaemon(running());
+  daemon.scope = "read";
+  await open();
+  expect(text()).not.toContain("止めている途中");
+  daemon.runs[0] = running({ cancelling: true });
+  daemon.emit("run.cancelling");
+  await advance(1000);
+  expect(screen.getByText("この実行は、止めている途中です")).toBeDefined();
+  expect(screen.queryByRole("button", { name: /止め/ })).toBeNull();
 });
 
 test.each([
