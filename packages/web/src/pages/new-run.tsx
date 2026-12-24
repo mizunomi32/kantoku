@@ -1,9 +1,10 @@
-import { sanitize } from "@kantoku/shared";
+import { sanitize, sanitizeLine } from "@kantoku/shared";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { type FormEvent, useId, useMemo, useRef, useState } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { type SubmitContent, submitBody, submits } from "../api/actions.ts";
-import { healthQuery } from "../api/client.ts";
+import { healthQuery, runConfigQuery } from "../api/client.ts";
+import { ApiFailure } from "../api/request.ts";
 import { useStart } from "../api/start-once.ts";
 import { ApiText } from "../components/api-text.tsx";
 import { ConfirmDialog } from "../components/confirm-dialog.tsx";
@@ -31,8 +32,16 @@ tasks:
     prompt: README.md の誤字を直してください。
 `;
 
+export interface NewRunSearch {
+  /** この実行の内容を元に書き始める。URL に入れるのは ID だけ (内容は入れない) */
+  from?: string;
+}
+
+export const parseNewRunSearch = ({ from }: Record<string, unknown>): NewRunSearch =>
+  typeof from === "string" && from !== "" ? { from } : {};
+
 /** タスクファイルを書くか貼り付けて、実行を始める画面 */
-export function NewRunPage() {
+export function NewRunPage({ from }: { from?: string | undefined }) {
   const { data: health, error, refetch } = useQuery(healthQuery);
   return (
     <Page title="新しい実行">
@@ -45,7 +54,9 @@ export function NewRunPage() {
         ) : (
           <Loading />
         ))}
-      {health && <NewRun key={health.repo} repo={health.repo} readOnly={health.scope === "read"} />}
+      {health && (
+        <NewRun key={health.repo} repo={health.repo} readOnly={health.scope === "read"} from={from} />
+      )}
     </Page>
   );
 }
@@ -56,7 +67,7 @@ interface Asking {
   plan: Plan;
 }
 
-function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
+function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; from: string | undefined }) {
   const state = useStart(submits, repo);
   const container = useRef<HTMLDivElement>(null);
   const follow = useFollow(() => submits.forget(repo));
@@ -70,6 +81,16 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
   const configInput = useRef<HTMLTextAreaElement>(null);
   const concurrencyInput = useRef<HTMLInputElement>(null);
   const id = useId();
+
+  /** 内容を入れた、元の実行 */
+  const [filledFrom, setFilledFrom] = useState<string>();
+  const navigate = useNavigate();
+  /** 元の実行の内容を扱い終えた。読み直したときに、もう一度入れようとしないよう、URL からも消す */
+  const settle = (runId?: string) => {
+    setFilledFrom(runId);
+    if (runId !== undefined) setProblem(undefined);
+    void navigate({ to: "/new", search: {}, replace: true });
+  };
 
   const edit = (change: Partial<Draft>) => editDraft(repo, change);
   const reject = (field: "config" | "concurrency", message: string) => {
@@ -115,6 +136,19 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
             ask();
           }}
         >
+          {from !== undefined && (
+            <FromRun
+              key={from}
+              runId={from}
+              draft={draft}
+              onFill={(config) => {
+                edit({ config, concurrency: "" });
+                settle(from);
+              }}
+              onKeep={() => settle()}
+              onChosen={() => configInput.current?.focus()}
+            />
+          )}
           <label htmlFor={`${id}-config`}>タスクファイル（YAML）</label>
           {/* name は付けない。スクリプトが動かずに送信されても、内容が URL に入らないようにするため */}
           <textarea
@@ -199,7 +233,12 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
           )}
         </form>
       )}
-      <Announcement>{sending && "実行を始めています"}</Announcement>
+      <Announcement>
+        {sending
+          ? "実行を始めています"
+          : filledFrom !== undefined &&
+            `実行 ${filledFrom} の内容を入れました。元のファイルとの違いは、先頭のコメントにあります`}
+      </Announcement>
       <div className="actions" ref={container} tabIndex={-1}>
         {state.kind === "started" && (
           <p role="status">
@@ -280,6 +319,79 @@ function NewRun({ repo, readOnly }: { repo: string; readOnly: boolean }) {
         />
       )}
     </>
+  );
+}
+
+/** 前の実行の内容を読んで、書く欄に入れる。書きかけの内容があれば、替える前に選んでもらう */
+function FromRun({
+  runId,
+  draft,
+  onFill,
+  onKeep,
+  onChosen,
+}: {
+  runId: string;
+  draft: Draft;
+  onFill: (config: string) => void;
+  onKeep: () => void;
+  /** 選ぶボタンを押した。ボタンは消えるので、フォーカスを移す */
+  onChosen: () => void;
+}) {
+  const { data, error, refetch } = useQuery(runConfigQuery(runId));
+  const config = data?.config;
+  const nothingToLose = (draft.config === "" || draft.config === config) && draft.concurrency === "";
+  // 応答が届いたときに 1 度だけ入れる。onFill が URL を替えて、この部品を消す
+  const fill = useRef(onFill);
+  fill.current = onFill;
+  useEffect(() => {
+    if (config !== undefined && nothingToLose) fill.current(config);
+  }, [config, nothingToLose]);
+
+  if (config === undefined) {
+    return error ? (
+      <ErrorNotice
+        title={`実行 ${sanitizeLine(runId)} の内容を読めませんでした`}
+        error={error}
+        {...(error instanceof ApiFailure && error.status < 500 ? {} : { onRetry: refetch })}
+      />
+    ) : (
+      <Loading>前の実行の内容を読み込んでいます</Loading>
+    );
+  }
+  if (nothingToLose) return null;
+  return (
+    <div className="notice notice-bad" role="alert">
+      <p className="notice-title">書きかけの内容があります</p>
+      <p>
+        実行 <ApiText>{runId}</ApiText> の内容に替えると、下の欄に書いてある内容は消え、元には戻せません。
+      </p>
+      <details>
+        <summary>前の実行の内容</summary>
+        <pre>
+          <ApiText multiline>{config}</ApiText>
+        </pre>
+      </details>
+      <div className="notice-buttons">
+        <button
+          type="button"
+          onClick={() => {
+            onKeep();
+            onChosen();
+          }}
+        >
+          書きかけの内容を残す
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            onFill(config);
+            onChosen();
+          }}
+        >
+          前の実行の内容に替える（書きかけの内容は消える）
+        </button>
+      </div>
+    </div>
   );
 }
 

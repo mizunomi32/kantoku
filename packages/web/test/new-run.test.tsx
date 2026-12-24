@@ -25,6 +25,7 @@ tasks:
     prompt: b
     agent: codex
 `;
+const FROM_RUN = `# 実行 r1 の記録から書き出したもの\n${YAML}`;
 const DRAFT = "kantoku.draft./repo";
 const SUBMIT = "kantoku.submit./repo";
 
@@ -33,6 +34,9 @@ function fakeDaemon() {
   const daemon = {
     scope: "full",
     repo: "/repo",
+    /** GET /api/runs/r1/config の応答と、呼ばれた数 */
+    config: () => Response.json({ config: FROM_RUN }) as Response | Promise<Response>,
+    configReads: 0,
     posts: [] as { path: string; key: string | null; token: string | null; body: unknown }[],
     registered: new Map<string, string>(),
     intercept: undefined as ((register: () => void) => Response | Promise<Response>) | undefined,
@@ -56,6 +60,10 @@ function fakeDaemon() {
     }
     if (pathname === "/api/health") {
       return Response.json({ ok: true, scope: daemon.scope, version: "1", repo: daemon.repo, pid: 1 });
+    }
+    if (pathname === "/api/runs/r1/config") {
+      daemon.configReads++;
+      return daemon.config();
     }
     if (pathname === "/api/runs") return Response.json({ runs: [] });
     return apiFailure(404, "run_not_found");
@@ -423,6 +431,97 @@ describe("下書き", () => {
     write(YAML);
     expect(screen.getByRole("alert").textContent).toContain("残せません");
     expect(editor().value).toBe(YAML);
+  });
+});
+
+describe("前の実行の内容を元に書く", () => {
+  const REPLACE = "前の実行の内容に替える（書きかけの内容は消える）";
+  const KEEP = "書きかけの内容を残す";
+
+  test("書きかけがなければ入れる。URL には残さず、読み直しても入れ直さない。始めるには、いつもの確認が要る", async () => {
+    const daemon = fakeDaemon();
+    const router = await open("/new?from=r1");
+    expect(editor().value).toBe(FROM_RUN);
+    expect(router.state.location.href).toBe("/new");
+    expect(window.localStorage.getItem(DRAFT)).toContain("実行 r1 の記録");
+    expect(screen.getAllByRole("status").map((e) => e.textContent)).toContainEqual(
+      expect.stringContaining("実行 r1 の内容を入れました"),
+    );
+    write(YAML);
+    await advance(100);
+    expect(editor().value).toBe(YAML);
+    expect(daemon.configReads).toBe(1);
+    expect(daemon.posts).toEqual([]);
+    const dialog = await ask();
+    expect(dialog.getByText(/費用がかかります/)).toBeDefined();
+    expect(daemon.posts).toEqual([]);
+  });
+
+  test("書きかけがあれば、替える前に選んでもらう", async () => {
+    window.localStorage.setItem(DRAFT, JSON.stringify({ config: "mine", concurrency: "5" }));
+    fakeDaemon();
+    const router = await open("/new?from=r1");
+    expect(editor().value).toBe("mine");
+    expect(screen.getByRole("alert").textContent).toContain("id: one");
+    press(KEEP);
+    await advance(0);
+    expect(editor().value).toBe("mine");
+    expect(concurrency().value).toBe("5");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.activeElement).toBe(editor());
+
+    await act(() => router.navigate({ to: "/new", search: { from: "r1" } }));
+    await advance(0);
+    press(REPLACE);
+    await advance(0);
+    expect(editor().value).toBe(FROM_RUN);
+    // 並列数は、書き出した内容に入っている
+    expect(concurrency().value).toBe("");
+    expect(router.state.location.href).toBe("/new");
+    expect(window.localStorage.getItem(DRAFT)).toBe(JSON.stringify({ config: FROM_RUN, concurrency: "" }));
+  });
+
+  test("読み込みを待つ間に書いたものも、ほかのタブが置いたものも、黙って上書きしない", async () => {
+    const daemon = fakeDaemon();
+    let answer: ((res: Response) => void) | undefined;
+    daemon.config = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const router = await open("/new?from=r1");
+    write("typed");
+    answer?.(Response.json({ config: FROM_RUN }));
+    await advance(100);
+    expect(editor().value).toBe("typed");
+    expect(screen.getByRole("button", { name: REPLACE })).toBeDefined();
+    // イベントの届いていない、ほかのタブの内容
+    const theirs = JSON.stringify({ config: "theirs", concurrency: "" });
+    window.localStorage.setItem(DRAFT, theirs);
+    press(REPLACE);
+    await advance(0);
+    expect(window.localStorage.getItem(DRAFT)).toBe(theirs);
+    expect(screen.getByRole("alert").textContent).toContain("theirs");
+    expect(router.state.location.href).toBe("/new");
+  });
+
+  test("書き出せない実行では、理由を出し、書いた内容には触れない", async () => {
+    window.localStorage.setItem(DRAFT, JSON.stringify({ config: "mine", concurrency: "" }));
+    const daemon = fakeDaemon();
+    daemon.config = () => apiFailure(409, "config_unavailable", "前の版の<b>実行</b>です");
+    await open("/new?from=r1");
+    const alert = screen.getByRole("alert").textContent;
+    expect(alert).toContain("実行 r1 の内容を読めませんでした");
+    expect(alert).toContain("前の版の<b>実行</b>です");
+    expect(screen.queryByRole("button", { name: "もう一度読み込む" })).toBeNull();
+    expect(editor().value).toBe("mine");
+  });
+
+  test("参照用のトークンでは、読みに行かない", async () => {
+    const daemon = fakeDaemon();
+    daemon.scope = "read";
+    await open("/new?from=r1");
+    expect(screen.getByText(/実行の開始\s*はできません/)).toBeDefined();
+    expect(daemon.configReads).toBe(0);
   });
 });
 

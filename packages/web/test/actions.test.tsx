@@ -539,6 +539,19 @@ describe("再実行", () => {
     expect(screen.getByRole("link", { name: "new1" }).getAttribute("href")).toBe("/runs/new1");
   });
 
+  test.each([
+    ["終わった実行", record(), "full", true],
+    ["動いている実行", running(), "full", true],
+    ["設定が残っていない実行", record({ rerunnable: false }), "full", false],
+    ["参照用のトークン", record(), "read", false],
+  ])("この内容を元に書くリンク (%s)", async (_, run, scope, shown) => {
+    const daemon = fakeDaemon(run);
+    daemon.scope = scope;
+    await open();
+    const link = screen.queryByRole("link", { name: "この内容を元に書く" });
+    expect(link?.getAttribute("href")).toBe(shown ? "/new?from=r1" : undefined);
+  });
+
   test("再実行できない実行では、ボタンを出さずに理由を出す", async () => {
     fakeDaemon(record({ rerunnable: false }));
     await open();

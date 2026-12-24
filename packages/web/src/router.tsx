@@ -13,7 +13,7 @@ import { moveFocusOnNavigation } from "./focus.ts";
 import { parseTaskLogSearch, TASK_LOG_PATH } from "./log/link.ts";
 import { HealthPage } from "./pages/health.tsx";
 
-import { NewRunPage } from "./pages/new-run.tsx";
+import { NewRunPage, parseNewRunSearch } from "./pages/new-run.tsx";
 import { RunDetailPage } from "./pages/run-detail.tsx";
 import { RunsPage } from "./pages/runs.tsx";
 
@@ -39,7 +39,12 @@ const rootRoute = createRootRoute({
 
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: RunsPage });
 const daemonRoute = createRoute({ getParentRoute: () => rootRoute, path: "/daemon", component: HealthPage });
-const newRunRoute = createRoute({ getParentRoute: () => rootRoute, path: "/new", component: NewRunPage });
+const newRunRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/new",
+  validateSearch: parseNewRunSearch,
+  component: () => <NewRunPage from={parseNewRunSearch({ ...newRunRoute.useSearch() }).from} />,
+});
 const runRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs/$runId",

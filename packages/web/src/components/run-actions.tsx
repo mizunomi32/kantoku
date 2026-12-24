@@ -53,6 +53,14 @@ export function RunActions({ run, live, onChanged }: { run: Run; live: Live; onC
               follow={follow}
             />
           ))}
+        {/* 動いている実行に設定が残っているかは、記録からは分からない。なければ、開いた先で理由を出す */}
+        {health?.scope === "full" && (running || run.rerunnable === true) && (
+          <p>
+            <Link to="/new" search={{ from: run.id }}>
+              この内容を元に書く
+            </Link>
+          </p>
+        )}
       </div>
       {asking === "cancel" && (
         <CancelDialog

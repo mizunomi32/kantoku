@@ -61,6 +61,18 @@ export const runsQuery = queryOptions({
     ),
 });
 
+/** 実行の記録から書き出したタスクファイル。登録したあとは変わらない */
+export const runConfigQuery = (runId: string) =>
+  queryOptions({
+    queryKey: ["runs", runId, "config"],
+    staleTime: Number.POSITIVE_INFINITY,
+    queryFn: ({ signal }) =>
+      call(
+        api.runs[":runId"].config.$get({ param: { runId: encodeURIComponent(runId) } }, { init: { signal } }),
+        (b) => typeof b.config === "string",
+      ),
+  });
+
 /** 1 つの実行の記録 */
 export const runQuery = (runId: string) =>
   queryOptions({
