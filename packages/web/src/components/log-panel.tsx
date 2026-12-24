@@ -54,15 +54,19 @@ function endStatus({ state, missing }: LogEnd): ReactNode {
   return <StatusLabel tone="warn">試行は終わっています。ログはそろっていません</StatusLabel>;
 }
 
-function PhaseStatus({ phase }: { phase: LogPhase }) {
+function PhaseStatus({ phase, first }: { phase: LogPhase; first: boolean }) {
+  // つながる前に切り替えると、待った時間を SlowHint が数え直す
+  if (first && (phase.kind === "loading" || (phase.kind === "following" && isFirstTry(phase.stream)))) {
+    return (
+      <StatusLabel tone="neutral">
+        読み込んでいます
+        <SlowHint />
+      </StatusLabel>
+    );
+  }
   switch (phase.kind) {
     case "loading":
-      return (
-        <StatusLabel tone="neutral">
-          読み込んでいます
-          <SlowHint />
-        </StatusLabel>
-      );
+      return <StatusLabel tone="neutral">読み込んでいます</StatusLabel>;
     case "following":
       return streamStatus(phase.stream);
     case "held":
@@ -73,6 +77,8 @@ function PhaseStatus({ phase }: { phase: LogPhase }) {
       return <StatusLabel tone="bad">読み込みを止めました</StatusLabel>;
   }
 }
+
+const isFirstTry = (stream: StreamState) => stream.kind === "connecting" && stream.failures === 0;
 
 /** ログが欠けているときの説明。欠けていなければ何も出さない */
 function LossNotice({ state, reason }: LogRecord) {
@@ -99,8 +105,8 @@ function NoRows({
   kind: LogSource["kind"];
   verified: boolean;
 }) {
-  const { phase, earlierBytes, formatted, hasLater } = snapshot;
-  if (phase.kind === "loading" || phase.kind === "failed") return null;
+  const { phase, waiting, earlierBytes, formatted, hasLater } = snapshot;
+  if (waiting || phase.kind === "failed") return null;
   if (phase.kind === "ended" && phase.end.missing) {
     return kind === "verify" ? (
       <Empty title="検証のログはありません">
@@ -230,7 +236,7 @@ export function LogPanel({
       </div>
       <div className="log-bar log-foot">
         <p role="status">
-          <PhaseStatus phase={phase} />
+          <PhaseStatus phase={phase} first={snapshot.waiting && rows.length === 0} />
           {ended && hasLater && "（この先に、表示していない部分があります）"}
         </p>
         {hasLater && (

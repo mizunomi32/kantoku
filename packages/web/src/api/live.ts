@@ -1,6 +1,6 @@
 import type { FeedEvent } from "@kantoku/api";
 import { type Query, useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { runQuery, runsQuery } from "./client.ts";
 import { followEvents } from "./events.ts";
 import { createRefresher } from "./refresher.ts";
@@ -13,7 +13,7 @@ import type { StreamState } from "./stream.ts";
  * - connecting: つないでいる
  * - live: イベントで更新している
  * - ended: daemon が、止まることを伝えて閉じた
- * - lost: つながらない (繋ぎ直しは続けている)
+ * - lost: つながらない (繋ぎ直しは続けている) か、接続を手放している
  * - unmanaged: この daemon が動かしている実行ではないので、イベントが届かない
  * - failed: イベントを受け取れない
  */
@@ -45,18 +45,29 @@ const LIST_EVENTS: ReadonlySet<FeedEvent["type"]> = new Set(["run.started", "tas
 export const STALL_MS = 5000;
 
 /**
+ * 手放した接続を、試し直すまでの時間。1 度だけ遅かったのなら、これで戻る。画面が多すぎるときに、取っては手放すことを
+ * くり返さないよう、手放すたびに倍にする。並んだ画面がそろって試さないように、最大で半分だけ延ばす
+ */
+export const RECLAIM_MS = 60_000;
+const MAX_RECLAIM_MS = 10 * 60_000;
+const reclaimDelay = (releases: number) =>
+  Math.min(RECLAIM_MS * 2 ** (releases - 1), MAX_RECLAIM_MS) * (1 + Math.random() / 2);
+
+/**
  * イベントを受け取って、実行の記録 (runId を省略すると一覧) を取り直す。
  * enabled が false なら接続しない (終わった実行の記録は変わらない)。
  *
  * ブラウザは 1 つの相手に 6 本ほどしか同時に繋がない。同じ daemon の画面をたくさん並べると、イベントの接続だけで
  * 使い切り、読み直しは空きを待ち続ける。読み直しが進まなければ (stalled)、この画面はイベントの接続を手放して、
- * 一定の間隔の読み直しに切り替える (lost)。空いた接続で、ほかの画面の読み直しも進む。画面が隠れて、また見えたら試し直す
+ * 一定の間隔の読み直しに切り替える (lost)。空いた接続で、ほかの画面の読み直しも進む。しばらくたつか、
+ * 画面が隠れてまた見えたら、試し直す
  */
 export function useLive(runId: string | undefined, enabled: boolean): { live: Live; stalled: boolean } {
   const queryClient = useQueryClient();
   const [live, setLive] = useState<Live>("connecting");
   const [stalled, setStalled] = useState(false);
   const [released, setReleased] = useState(false);
+  const releases = useRef(0);
   const { queryKey } = runId === undefined ? runsQuery : runQuery(runId);
   const fetching = useIsFetching({ queryKey, exact: true }) > 0;
   useEffect(() => {
@@ -72,7 +83,11 @@ export function useLive(runId: string | undefined, enabled: boolean): { live: Li
   const holding = enabled && live === "live" && fetching;
   useEffect(() => {
     if (!holding) return;
-    const timer = setTimeout(() => setReleased(true), STALL_MS);
+    const timer = setTimeout(() => {
+      releases.current += 1;
+      setReleased(true);
+      setLive("lost");
+    }, STALL_MS);
     return () => clearTimeout(timer);
   }, [holding]);
   useEffect(() => {
@@ -81,11 +96,16 @@ export function useLive(runId: string | undefined, enabled: boolean): { live: Li
       if (!document.hidden) setReleased(false);
     };
     document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
+    const timer = setTimeout(() => setReleased(false), reclaimDelay(releases.current));
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [released]);
   useEffect(() => {
     if (!enabled || released) return;
-    setLive("connecting");
+    // 手放したあとの試し直しでは、つながるまで表示も読み直しも変えない
+    setLive((live) => (live === "lost" ? live : "connecting"));
     const { queryKey } = runId === undefined ? runsQuery : runQuery(runId);
     const refresher = createRefresher(() => queryClient.refetchQueries({ queryKey, exact: true }));
     const close = followEvents({
@@ -104,7 +124,7 @@ export function useLive(runId: string | undefined, enabled: boolean): { live: Li
       refresher.stop();
     };
   }, [queryClient, runId, enabled, released]);
-  return { live: released && (live === "live" || live === "connecting") ? "lost" : live, stalled };
+  return { live, stalled };
 }
 
 /** イベントが届かないときに、読み直す間隔 */
