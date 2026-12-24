@@ -13,12 +13,15 @@ export function ErrorNotice({
   title,
   error,
   onRetry,
+  children,
 }: {
   /** 何ができなかったか。例: 実行の一覧を読めませんでした */
   title: string;
   error: unknown;
   /** 読み直す。Promise を返すと、終わるまでボタンが読み込み中になる */
   onRetry?: () => unknown;
+  /** 次にできること */
+  children?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
   const retry = async () => {
@@ -36,6 +39,7 @@ export function ErrorNotice({
       <p>
         <ApiText multiline>{describeError(error)}</ApiText>
       </p>
+      {children}
       {onRetry && (
         // disabled にするとフォーカスが外れるので、aria-disabled にする
         <button type="button" aria-disabled={busy} onClick={() => void retry()}>

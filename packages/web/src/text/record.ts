@@ -7,3 +7,7 @@ export const isUnfinished = (status: string): boolean =>
 export const taskCost = (task: Task): number => task.attempts.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
 
 export const formatCost = (usd: number): string => `$${usd.toFixed(2)}`;
+
+/** 成功しなかったタスク。kantoku rerun --failed と同じく、変更なしは含めない (やり直しても同じことが多い) */
+export const failedTasks = (tasks: readonly Task[]): Task[] =>
+  tasks.filter((t) => t.status !== "passed" && t.status !== "no-changes");
