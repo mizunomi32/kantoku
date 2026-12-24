@@ -16,6 +16,8 @@ export interface SessionState {
   readonly typed: boolean;
   /** リンクで受け取った別のトークンを、使えるか確かめている */
   readonly checking: boolean;
+  /** リンクで受け取ったトークンを使わなかった理由。refused は断られたか、形が違う。unchecked は確かめられなかった */
+  readonly unusedLink?: "refused" | "unchecked" | undefined;
   /** トークンが変わるたびに増える番号。取ったデータを、前のトークンのものと混ぜないために使う */
   readonly version: number;
 }
@@ -37,6 +39,8 @@ function storage(action: (s: Storage) => string | null | undefined): string | un
 
 class Session {
   #state: SessionState;
+  /** リンクで受け取り、確かめられなかったトークン。今のものが断られたら使う。画面を読み直すまでの間だけ、ここに置く */
+  #spare: string | undefined;
   readonly #listeners = new Set<() => void>();
 
   constructor() {
@@ -57,6 +61,7 @@ class Session {
 
   /** トークンを使い始める */
   accept(token: string, typed = false): void {
+    this.#spare = undefined;
     storage((s) => {
       s.setItem(STORAGE_KEY, token);
       return undefined;
@@ -64,9 +69,16 @@ class Session {
     this.#set({ token, rejected: false, typed, checking: false, version: this.#state.version + 1 });
   }
 
-  /** daemon に断られたトークンを捨てる。そのあとで別のトークンに替わっていれば (遅れて届いた 401)、何もしない */
+  /**
+   * daemon に断られたトークンを捨て、確かめられずに残したリンクのトークンがあれば、それに替える。
+   * そのあとで別のトークンに替わっていれば (遅れて届いた 401)、何もしない
+   */
   reject(token: string): void {
     if (this.#state.token !== token) return;
+    if (this.#spare !== undefined) {
+      this.accept(this.#spare);
+      return;
+    }
     storage((s) => {
       s.removeItem(STORAGE_KEY);
       return undefined;
@@ -75,8 +87,21 @@ class Session {
     this.#set({ rejected: true, typed: false, checking, version: version + 1 });
   }
 
-  setChecking(checking: boolean): void {
-    if (this.#state.checking !== checking) this.#set({ ...this.#state, checking });
+  /** リンクで別のトークンを受け取ったので、確かめ始める。前のリンクのことは忘れる */
+  startChecking(): void {
+    this.#spare = undefined;
+    this.#set({ ...this.#state, checking: true, unusedLink: undefined });
+  }
+
+  /** リンクのトークンに替えずに、確かめ終える。spare は、今のトークンが断られたら使うもの */
+  stopChecking(unusedLink?: SessionState["unusedLink"], spare?: string): void {
+    this.#spare = spare;
+    this.#set({ ...this.#state, checking: false, unusedLink });
+  }
+
+  /** リンクのトークンを使わなかった知らせを消す */
+  dismissUnusedLink(): void {
+    this.#set({ ...this.#state, unusedLink: undefined });
   }
 
   #set(state: SessionState): void {

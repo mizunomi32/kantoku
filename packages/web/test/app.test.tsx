@@ -2,9 +2,11 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { authorizedFetch } from "../src/api/request.ts";
+import { ApiFailure, authorizedFetch } from "../src/api/request.ts";
 import { App } from "../src/app.tsx";
 import { ApiText } from "../src/components/api-text.tsx";
+import { ErrorNotice } from "../src/components/feedback.tsx";
+import { Page } from "../src/components/page.tsx";
 import { TokenForm } from "../src/components/token-form.tsx";
 import { createAppRouter } from "../src/router.tsx";
 import { session } from "../src/session.ts";
@@ -136,11 +138,42 @@ test("トークンが替わったら、前のトークンで取った内容を�
 
 test("リンクのトークンを確かめている間に今のトークンが断られても、入力欄は結果が出るまで出さない", async () => {
   stubFetch(() => apiFailure(401, "unauthorized"));
-  session.setChecking(true);
+  session.startChecking();
   open();
   expect(await screen.findByText("トークンを確かめています")).toBeDefined();
   expect(session.state.rejected).toBe(true);
-  act(() => session.setChecking(false));
+  act(() => session.stopChecking("refused"));
+  expect(screen.getByRole("alert").textContent).toContain("トークンが受け付けられませんでした");
+});
+
+test("リンクのトークンを使わなかったことを出す。閉じると、フォーカスを本文に移す。トークンは出さない", async () => {
+  stubFetch(() => Response.json(health));
+  open();
+  await screen.findByText("/home/me/project");
+  expect(screen.queryByRole("alert")).toBeNull();
+  act(() => session.stopChecking("unchecked", "spare-token"));
+  expect(screen.getByRole("alert").textContent).toContain("リンクのトークンを確かめられませんでした");
+  act(() => session.stopChecking("refused"));
+  expect(screen.getByRole("alert").textContent).toContain("リンクのトークンは使えませんでした");
+  expect(document.documentElement.outerHTML).not.toMatch(/spare-token|good-token/);
+  fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("main"));
+});
+
+test("今のトークンが断られたら、確かめられなかったリンクのトークンで続ける。それも断られたら、入力欄に戻る", async () => {
+  let accepted = "Bearer spare-token";
+  stubFetch(({ headers }) =>
+    headers.get("Authorization") === accepted ? Response.json(health) : apiFailure(401, "unauthorized"),
+  );
+  session.stopChecking("unchecked", "spare-token");
+  open();
+  expect(await screen.findByText("/home/me/project")).toBeDefined();
+  expect(session.state).toMatchObject({ token: "spare-token", rejected: false });
+  expect(screen.queryByRole("alert")).toBeNull();
+  accepted = "";
+  await authorizedFetch("/api/health");
+  expect(await screen.findByLabelText("トークン")).toBeDefined();
   expect(screen.getByRole("alert").textContent).toContain("トークンが受け付けられませんでした");
 });
 
@@ -223,6 +256,17 @@ test("API から来た文字列の制御文字と、向きを変える文字は�
   expect(await screen.findByText("/a/\\u202egnp.exe")).toBeDefined();
   expect(screen.getByText("1\\x1b[31m\\n2")).toBeDefined();
   expect(document.documentElement.outerHTML).not.toContain("\u202e");
+});
+
+test("見出しとタブの題でも、制御文字と、向きを変える文字は、見える形にする", () => {
+  render(<Page title={"a\u202eb\n\u001b[31m"}>{null}</Page>);
+  expect(screen.getByRole("heading").textContent).toBe("a\\u202eb\\n\\x1b[31m");
+  expect(document.title).toBe("a\\u202eb\\n\\x1b[31m - kantoku");
+});
+
+test("失敗の説明は、改行を残して、ほかの制御文字を見える形にする", () => {
+  render(<ErrorNotice title="t" error={new ApiFailure(400, "x", "1 行目\n2 行目\u202e")} />);
+  expect(document.querySelector("bdi")?.textContent).toBe("1 行目\n2 行目\\u202e");
 });
 
 test("複数行の ApiText は、改行を残す", () => {
