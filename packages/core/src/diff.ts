@@ -135,8 +135,6 @@ async function writeEmptyGitDir(dir: string, sha256: boolean, blobBytes: number)
     "attributesFile = /dev/null",
     "hooksPath = /dev/null",
     "commitGraph = false",
-    // パスを引用符で囲ませ、差分の見出しの中に改行を入れさせない
-    "quotePath = true",
     // これより大きいファイルは、読み込まずに、バイナリとして扱わせる
     `bigFileThreshold = ${blobBytes}`,
     ...(sha256 ? ["[extensions]", "objectFormat = sha256"] : []),
@@ -425,7 +423,7 @@ function wholeCharacters(bytes: Buffer): Buffer {
 
 /**
  * diff-tree -p の出力を、届いた順に読んで files に入れる。行も全体も、上限より多くは持たない。
- * 中身の行は必ず + - 空白 \ のどれかで始まり、見出しのパスは引用符で囲まれて改行を含まないので、
+ * 中身の行は必ず + - 空白 \ のどれかで始まり、改行の入ったパスは、git が見出しで引用符に入れて \n と書くので、
  * 「diff --git 」で始まる行は、必ず次のファイルの始まり
  */
 class PatchReader {

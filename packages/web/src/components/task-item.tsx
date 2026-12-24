@@ -1,4 +1,5 @@
 import { LOG_KIND_LABEL, LOG_STATE_LABEL } from "@kantoku/shared";
+import { Link } from "@tanstack/react-router";
 import { memo, useId } from "react";
 import type { Attempt, Task } from "../api/records.ts";
 import { formatCost, isUnfinished, taskCost } from "../text/record.ts";
@@ -136,11 +137,18 @@ function TaskDetail({
             </dd>
           </>
         )}
-        {task.diff && task.diff.files > 0 && diff && (
+        {task.diff && task.diff.files > 0 && (diff || task.commit !== undefined) && (
           <>
             <dt>変更の確認</dt>
             <dd>
-              <CopyText text={diff} label="変更を確認するコマンド" />
+              {task.commit !== undefined && (
+                <p>
+                  <Link to="/runs/$runId/tasks/$taskId/diff" params={{ runId, taskId: task.id }}>
+                    変更を見る
+                  </Link>
+                </p>
+              )}
+              {diff && <CopyText text={diff} label="変更を確認するコマンド" />}
             </dd>
           </>
         )}

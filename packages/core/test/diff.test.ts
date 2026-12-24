@@ -279,6 +279,16 @@ describe("信用できない名前と中身", () => {
     expect(diff.files.find((f) => f.path === "a.txt")?.lines).toEqual(["@@ -0,0 +1 @@", "+bad"]);
   });
 
+  test("環境変数で渡された git の設定で、結果が変わらない", async () => {
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    await writeFile(file("a.txt"), "a\n");
+    const head = await commit();
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    vi.stubEnv("GIT_CONFIG_KEY_0", "core.bigFileThreshold");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", "1");
+    expect(only((await commitDiff(repo, base, head)).files).lines).toEqual(["@@ -0,0 +1 @@", "+a"]);
+  });
+
   test("オブジェクトが足りなくても、取り寄せない", async () => {
     const diff = async () => commitDiff(repo, base, head);
     const base = await git(repo, ["rev-parse", "HEAD"]);

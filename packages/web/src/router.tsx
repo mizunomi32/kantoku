@@ -16,6 +16,7 @@ import { HealthPage } from "./pages/health.tsx";
 import { RunDetailPage } from "./pages/run-detail.tsx";
 import { RunsPage } from "./pages/runs.tsx";
 
+import { TaskDiffPage } from "./pages/task-diff.tsx";
 import { TaskLogPage } from "./pages/task-log.tsx";
 
 const rootRoute = createRootRoute({
@@ -58,7 +59,16 @@ const taskLogRoute = createRoute({
   },
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, daemonRoute, runRoute, taskLogRoute]);
+const taskDiffRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs/$runId/tasks/$taskId/diff",
+  component: () => {
+    const { runId, taskId } = taskDiffRoute.useParams();
+    return <TaskDiffPage key={`${runId}/${taskId}`} runId={runId} taskId={taskId} />;
+  },
+});
+
+const routeTree = rootRoute.addChildren([indexRoute, daemonRoute, runRoute, taskLogRoute, taskDiffRoute]);
 
 /** URL からトークンを取り除いたあとで呼ぶ (作るときに URL を読むため) */
 export function createAppRouter(history?: RouterHistory) {
