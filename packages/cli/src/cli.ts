@@ -16,6 +16,7 @@ import {
   type RunSummary,
   readTaskFile,
   repoRoot,
+  resolveCommit,
   runTasks,
   Store,
   VERSION,
@@ -121,6 +122,8 @@ tasks:
 `;
 
 class UsageError extends Error {}
+/** 実行の記録があるかを確かめられない */
+class RecordsError extends Error {}
 
 const exists = (p: string) =>
   access(p).then(
@@ -159,7 +162,15 @@ function timestamp(): string {
 /** 履歴がまだないリポジトリでは、データベースを作らずに undefined を返す */
 async function openStore(repo: string): Promise<Store | undefined> {
   const file = path.join(repo, ".kantoku", "kantoku.db");
-  return (await exists(file)) ? new Store(file) : undefined;
+  try {
+    await access(file);
+  } catch (e) {
+    const { code } = e as NodeJS.ErrnoException;
+    if (code === "ENOENT") return undefined;
+    // .kantoku/ は作った人だけが入れる。ほかの利用者に「履歴がない」と答えない
+    throw new RecordsError(`実行の記録 (${file}) を確かめられません: ${code}`);
+  }
+  return new Store(file);
 }
 
 export async function main(argv: string[], given: Io): Promise<number> {
@@ -172,7 +183,12 @@ export async function main(argv: string[], given: Io): Promise<number> {
       io.stderr(`${sanitize(e.message)}\n\n${HELP}`);
       return 1;
     }
-    if (e instanceof ConfigError || e instanceof GitError || e instanceof RerunError) {
+    if (
+      e instanceof ConfigError ||
+      e instanceof GitError ||
+      e instanceof RerunError ||
+      e instanceof RecordsError
+    ) {
       io.stderr(`エラー: ${sanitizeBlock(e.message)}\n`);
       return 1;
     }
@@ -240,13 +256,13 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     allowRoot ? undefined : rootRefusal(places, argv, io.user);
 
   /** --dry-run の表示 */
-  const showPlan = (config: RunConfig, base = config.base) => {
+  const showPlan = (config: RunConfig, baseCommit: string) => {
     const rows = [["タスク", "エージェント", "検証", "再試行", "時間上限"]];
     for (const t of config.tasks) {
       rows.push([t.id, t.agent, t.verify ?? "-", String(t.retries), `${t.timeoutMinutes} 分`]);
     }
     out(
-      `リポジトリ: ${sanitizeLine(config.repo)}\nベース: ${sanitizeLine(base)}\n並列数: ${config.concurrency}\n\n`,
+      `リポジトリ: ${sanitizeLine(config.repo)}\nベース: ${sanitizeLine(config.base)} @ ${baseCommit.slice(0, 8)}\n並列数: ${config.concurrency}\n\n`,
     );
     out(`${formatTable(rows)}\n`);
     return 0;
@@ -340,7 +356,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       const config = parseConfig(text, path.dirname(file));
       if (concurrency) config.concurrency = concurrency;
 
-      if (values["dry-run"]) return showPlan(config);
+      if (values["dry-run"]) {
+        // 動かすときに断られるものを、計画だけ見て「動く」と思わせない
+        const baseCommit = await resolveCommit(await repoRoot(config.repo), config.base);
+        return showPlan(config, baseCommit);
+      }
       return launch(
         config,
         { taskFile: file },
@@ -373,7 +393,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           return 0;
         }
         const { config, ...plan } = await planRerun(store, repo, record.id, tasks);
-        if (values["dry-run"]) return showPlan(config, `${config.base} @ ${plan.baseCommit.slice(0, 8)}`);
+        if (values["dry-run"]) return showPlan(config, plan.baseCommit);
         // daemon に送り直しても別の実行を選ばないよう、実行 ID もタスクも、ここで決めたものを送る
         return await launch(config, plan, {
           kind: "rerun",

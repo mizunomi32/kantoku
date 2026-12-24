@@ -5,7 +5,6 @@ import {
   fchmodSync,
   fchownSync,
   fstatSync,
-  mkdirSync,
   openSync,
   type Stats,
   statSync,
@@ -18,6 +17,7 @@ import {
   impossiblePid,
   isZombieStat,
   kantokuDir,
+  makeRecordDirSync,
   ownIdentity,
   processAlive,
   readProcStat,
@@ -231,7 +231,7 @@ export function tryDaemonLock(repo: string): DaemonLock | undefined {
   let db: DatabaseSync | undefined;
   let before: string | undefined;
   try {
-    mkdirSync(path.dirname(file), { recursive: true });
+    makeRecordDirSync(path.dirname(file));
     createLockFile(file);
     before = fileId(file);
     db = new DatabaseSync(file, { timeout: 0 });

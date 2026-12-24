@@ -1142,6 +1142,76 @@ console.log(JSON.stringify({ full, spawned, failed, next, timers }));
   });
 });
 
+describe("標準入力", () => {
+  /** パイプに溜められる量より大きい入力 */
+  const BIG = "x".repeat(5_000_000);
+
+  test("入力を書いて閉じる。先に大きな出力を書くプロセスとも、互いに待ち続けない", async () => {
+    const script = `const fs = require("node:fs");
+for (let left = 3_000_000; left > 0; left -= 1000) fs.writeSync(1, "o".repeat(999) + "\\n");
+let got = "";
+process.stdin.on("data", (d) => { got += d; }).on("end", () => console.log("受け取った量", got.length));`;
+    const res = await runProcess(
+      { command: process.execPath, args: ["-e", script], shell: false, input: BIG },
+      opts(),
+    );
+    expect(res).toMatchObject({ exitCode: 0, timedOut: false });
+    expect(res.tail).toContain(`受け取った量 ${BIG.length}`);
+  });
+
+  test("入力がなければ、標準入力は空のまま", async () => {
+    expect((await runProcess(sh("cat; echo end"), opts())).tail).toBe("end\n");
+  });
+
+  test.each([
+    ["読まずに終わっても", "echo done; exit 3", 3],
+    ["読まずに閉じて動き続けても", "exec <&-; sleep 0.3; echo done", 0],
+    ["途中まで読んで終わっても", "head -c 100000 >/dev/null; echo done", 0],
+  ])("%s、結果は終わり方と出力だけで決まる", async (_name, script, exitCode) => {
+    const res = await runProcess({ ...sh(script), input: BIG }, opts());
+    expect(res).toMatchObject({ exitCode, tail: "done\n", timedOut: false, aborted: false });
+    expect(res).not.toHaveProperty("spawnError");
+    expect(res).not.toHaveProperty("outputCut");
+  });
+
+  test.each(["時間切れ", "中断"])("書き終える前でも、%sで止める", async (how) => {
+    const res = await runProcess(
+      { ...sh("exec sleep 30"), input: BIG },
+      opts(how === "時間切れ" ? { timeoutMs: 300 } : { signal: AbortSignal.timeout(300) }),
+    );
+    expect(res).toMatchObject({ signal: "SIGTERM", timedOut: how === "時間切れ", aborted: how === "中断" });
+  });
+
+  test("起動できなければ、入力があっても、起動の失敗だけを返す", async () => {
+    const res = await runProcess(
+      { command: path.join(dir, "missing"), args: [], shell: false, input: BIG },
+      opts(),
+    );
+    expect(res.spawnError).toContain("ENOENT");
+  });
+
+  test("起動の記録が長くかかっても、入力は先に届いている", async () => {
+    const got = path.join(dir, "got");
+    let arrived = false;
+    const res = await runProcess(
+      { ...sh(`head -c 5 > '${got}.tmp' && mv '${got}.tmp' '${got}'`), input: "hello" },
+      opts({
+        onSpawn: () => {
+          const wait = new Int32Array(new SharedArrayBuffer(4));
+          const end = Date.now() + 8_000;
+          while (!arrived && Date.now() < end) {
+            Atomics.wait(wait, 0, 0, 10);
+            arrived = existsSync(got);
+          }
+        },
+      }),
+    );
+    expect(arrived).toBe(true);
+    expect(readFileSync(got, "utf8")).toBe("hello");
+    expect(res.exitCode).toBe(0);
+  });
+});
+
 describe("シグナルを送れないプロセス", () => {
   /** denied が true を返す相手へのシグナルを、権限のないとき (EPERM) と同じように失敗させる */
   const denyKill = (denied: (pid: number, signal: string | number | undefined) => boolean) => {
@@ -1217,6 +1287,39 @@ describe("シグナルを送れないプロセス", () => {
       expect(issues).toHaveLength(1);
     },
   );
+
+  test("止められずに結果を返すときは、書き残した入力も手放す", async () => {
+    let pid = 0;
+    const deny = denyKill((target) => Math.abs(target) === pid);
+    const input = "x".repeat(5_000_000);
+    const [go, got] = [path.join(dir, "go"), path.join(dir, "got")];
+    try {
+      const res = await runProcess(
+        {
+          ...sh(
+            `while [ ! -e '${go}' ]; do sleep 0.05; done; wc -c > '${got}.tmp'; mv '${got}.tmp' '${got}'; sleep 30`,
+          ),
+          input,
+        },
+        opts({
+          timeoutMs: 300,
+          killGraceMs: 100,
+          closeGraceMs: 200,
+          onSpawn: (p) => {
+            pid = p;
+          },
+        }),
+      );
+      expect(res.unstopped).toContain("SIGKILL を送れず");
+      // 残ったプロセスがあとから読んでも、続きは届かずに終わる
+      writeFileSync(go, "");
+      await vi.waitFor(() => expect(existsSync(got)).toBe(true), { timeout: 8_000 });
+      expect(Number(readFileSync(got, "utf8"))).toBeLessThan(input.length);
+    } finally {
+      deny.restore();
+      cleanUp(deny.real, pid);
+    }
+  });
 
   test("止められなくても、待っている間に自分で終われば、その結果を返す", async () => {
     let pid = 0;

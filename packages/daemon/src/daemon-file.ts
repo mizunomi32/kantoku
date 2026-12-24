@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { link, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { kantokuDir } from "@kantoku/core";
+import { kantokuDir, makeRecordDir } from "@kantoku/core";
 
 export { ownIdentity, ownStartTime, type ProcessIdentity, parseStartTime } from "@kantoku/core";
 
@@ -125,7 +125,7 @@ export const sameInstance = (a: DaemonInfo, b: DaemonInfo): boolean => a.token =
  */
 export async function writeDaemonFile(repo: string, info: DaemonInfo): Promise<void> {
   const file = daemonFilePath(repo);
-  await mkdir(path.dirname(file), { recursive: true });
+  await makeRecordDir(path.dirname(file));
   // 中身を書き終えた一時ファイルを link で置く。link は同名のファイルがあれば必ず失敗し、書きかけのファイルが見えることもない。
   // ロックを知らない前の版の daemon が同時に起動しても、ロックが効かないファイルシステムでも、置けるのは片方だけ
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
