@@ -111,6 +111,11 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
 
   /** 利用者が内容に触ったか。触ったあとは、空でも、前の実行の内容を勝手には入れない */
   const [touched, setTouched] = useState(false);
+  const send = (started: Parameters<typeof follow>[0]) => {
+    // 始まると下書きは空になる。そこへ、選んでいない前の実行の内容を入れない
+    setTouched(true);
+    void follow(started);
+  };
   /** この画面で最後に入力した内容 */
   const typed = useRef(draft);
   const type = (change: Partial<Draft>) => {
@@ -296,7 +301,7 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
             count={pendingCount || undefined}
             error={state.error}
             container={container}
-            onResend={readOnly ? undefined : () => void follow(submits.resend(repo))}
+            onResend={readOnly ? undefined : () => send(submits.resend(repo))}
             onForget={() => submits.forget(repo)}
           >
             <p>
@@ -331,11 +336,7 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
             setAsking(undefined);
             focusBack();
           }}
-          onConfirm={() => {
-            // 始まると下書きは空になる。そこへ、選んでいない前の実行の内容を入れない
-            setTouched(true);
-            void follow(submits.start(repo, asking.content));
-          }}
+          onConfirm={() => send(submits.start(repo, asking.content))}
         />
       )}
       {erasing && (
