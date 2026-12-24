@@ -7,7 +7,8 @@ let candidate: string | undefined;
 /**
  * リンクで受け取ったトークンを使う。使っているトークンがあれば、daemon が受け付けることを確かめてから替える。
  * 他人の作ったリンクや古いリンクを開いただけで、使えるトークンを失わないようにするため。
- * 受け付けられないか、確かめられなければ、今のトークンを使い続ける
+ * 受け付けられないか、確かめられなければ、そのことを画面に出して、今のトークンを使い続ける。
+ * 確かめられなかったものは、今のトークンが断られたら使う
  */
 async function receive(token: string): Promise<void> {
   const current = session.state.token;
@@ -18,16 +19,18 @@ async function receive(token: string): Promise<void> {
   }
   if (current === token) {
     candidate = undefined;
-    return session.setChecking(false);
+    return session.stopChecking();
   }
   candidate = token;
-  session.setChecking(true);
+  session.startChecking();
   const accepted = await isAccepted(token);
   // 確かめている間に、別のリンクを開いた
   if (candidate !== token) return;
   candidate = undefined;
-  if (accepted) session.accept(token);
-  else session.setChecking(false);
+  // 確かめている間に今のトークンが断られていれば、初めから持っていなかったときと同じ
+  if (accepted || (accepted === undefined && session.state.token === undefined)) session.accept(token);
+  else if (accepted === undefined) session.stopChecking("unchecked", token);
+  else session.stopChecking("refused");
 }
 
 /**
@@ -49,6 +52,7 @@ function takeTokenFromUrl(): void {
   }
   const token = parseToken(raw);
   if (token) void receive(token);
+  else if (session.state.token !== undefined && candidate === undefined) session.refuseLink();
 }
 
 /**

@@ -490,6 +490,21 @@ describe("再実行", () => {
     expect(daemon.registered.size).toBe(1);
   });
 
+  test("トークンが断られても、残してあったリンクのトークンに替わったら、始まっていないことを伝える", async () => {
+    const daemon = fakeDaemon(record());
+    await open();
+    session.stopChecking("unchecked", "spare");
+    daemon.intercept = () => apiFailure(401, "unauthorized");
+    await ask("再実行…");
+    press("2 件のタスクを動かす");
+    await advance(100);
+    expect(session.state.token).toBe("spare");
+    expect(screen.getByRole("alert").textContent).toContain(
+      "再実行を始められませんでしたトークンが断られたので",
+    );
+    expect(daemon.posts).toHaveLength(1);
+  });
+
   test("待つ間に別の画面に移ったら、勝手には移らず、戻ったときに始まった実行を示す", async () => {
     const daemon = fakeDaemon(record());
     let answer: ((res: Response) => void) | undefined;
