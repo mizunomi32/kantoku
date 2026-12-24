@@ -137,6 +137,19 @@ test("確かめられなかったトークンは、そのあと別のトーク�
   expect(session.state.token).toBeUndefined();
 });
 
+test("確かめられなかったトークンは、トークンの形でないリンクを開いても忘れない", async () => {
+  const { answers } = stubCheck();
+  const session = await open("/#token=old");
+  window.location.hash = "#token=good";
+  await vi.waitFor(() => expect(answers).toHaveLength(1));
+  answers[0]?.(new Response("", { status: 502 }));
+  await vi.waitFor(() => expect(session.state.unusedLink).toBe("unchecked"));
+  window.location.hash = "#token=%";
+  await vi.waitFor(() => expect(session.state.unusedLink).toBe("refused"));
+  session.reject("old");
+  expect(session.state).toMatchObject({ token: "good", rejected: false });
+});
+
 test("続けて別のリンクを開いたら、あとのものだけを使う", async () => {
   const { answers } = stubCheck();
   const session = await open("/#token=old");

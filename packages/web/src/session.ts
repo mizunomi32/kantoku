@@ -99,6 +99,11 @@ class Session {
     this.#set({ ...this.#state, checking: false, unusedLink });
   }
 
+  /** トークンの形でないリンクを開いた。前のリンクで受け取ったものは残す */
+  refuseLink(): void {
+    this.#set({ ...this.#state, unusedLink: "refused" });
+  }
+
   /** リンクのトークンを使わなかった知らせを消す */
   dismissUnusedLink(): void {
     this.#set({ ...this.#state, unusedLink: undefined });

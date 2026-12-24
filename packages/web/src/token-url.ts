@@ -52,7 +52,7 @@ function takeTokenFromUrl(): void {
   }
   const token = parseToken(raw);
   if (token) void receive(token);
-  else if (session.state.token !== undefined && candidate === undefined) session.stopChecking("refused");
+  else if (session.state.token !== undefined && candidate === undefined) session.refuseLink();
 }
 
 /**
