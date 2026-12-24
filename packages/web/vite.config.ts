@@ -22,6 +22,8 @@ export default defineConfig(({ command }) => ({
   build: {
     // data: の URL にすると、CSP で許さない限り読み込めない
     assetsInlineLimit: 0,
+    // 1 つにまとめる。分けると、daemon の版が上がったあとに、開いたままの画面が残りを読めなくなる
+    chunkSizeWarningLimit: 700,
   },
   ...(command === "serve"
     ? {

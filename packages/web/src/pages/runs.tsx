@@ -30,6 +30,11 @@ export function RunsPage() {
   return (
     <Page title="実行の一覧">
       <Announcement>{lostText(live)}</Announcement>
+      {health?.scope === "full" && (
+        <p className="back">
+          <Link to="/new">新しい実行を始める</Link>
+        </p>
+      )}
       {!runs && error && (
         <ErrorNotice title="実行の一覧を読めませんでした" error={error} onRetry={query.refetch} />
       )}
