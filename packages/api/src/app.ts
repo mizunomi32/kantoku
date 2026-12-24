@@ -322,6 +322,8 @@ export function createApp(deps: ApiDeps) {
       const runId = c.req.param("runId");
       const run = deps.store.getRun(runId, { details: true });
       if (!run) return c.json(apiError("run_not_found", `実行 ${runId} は見つかりません`), 404);
+      // 止め始めたことは記録に残らないので、動かしている daemon が答える
+      if (run.status === "running" && deps.runs.cancelling(runId)) run.cancelling = true;
       return c.json({ run }, 200);
     })
     // 実行を投入する。記録を作った時点で実行 ID を返し、実行は裏で進む。

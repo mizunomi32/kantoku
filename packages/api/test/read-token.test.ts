@@ -56,6 +56,7 @@ beforeEach(async () => {
       return true;
     },
     manages: () => true,
+    cancelling: () => false,
   };
 });
 afterEach(async () => {

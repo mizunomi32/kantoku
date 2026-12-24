@@ -128,6 +128,7 @@ export function formatRun(run: RunRecord, opts: FormatRunOptions = {}): string {
   const lines = [
     `実行 ${sanitizeLine(run.id)}（${RUN_STATUS_LABEL[run.status]}）  ベース: ${sanitizeLine(run.baseRef)} @ ${sanitizeLine(run.baseCommit.slice(0, 8))}`,
     ...(run.rerunOf !== undefined ? [`実行 ${sanitizeLine(run.rerunOf)} の再実行`] : []),
+    ...(run.cancelling === true ? ["止めています（取り消しか、daemon の停止のため）"] : []),
     "",
     formatTable(rows),
   ];
@@ -220,6 +221,8 @@ function eventText(e: OrchestratorEvent): string | undefined {
       const error = e.error ? `: ${e.error}` : "";
       return `[${e.taskId}] ${STATUS_LABEL[e.status]}${diff}${error}`;
     }
+    case "run.cancelling":
+      return `実行 ${e.runId} を止めています`;
     case "run.finished":
       return undefined;
   }
