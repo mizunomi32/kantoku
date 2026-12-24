@@ -118,7 +118,10 @@ test("低い画面でも、再実行の確認を開いてすぐ、費用の注�
   await kantoku.finish();
   const runId = await kantoku.cli("run", "kantoku.yaml", "--detach");
   await expect.poll(() => runStatus(kantoku, runId)).toBe("completed");
+  const script = page.waitForResponse((r) => /\/assets\/.*\.js$/.test(new URL(r.url()).pathname));
   await page.goto(await kantoku.cli("web"));
+  // ビルドで作った圧縮済みのファイルが、本物の daemon から届いている
+  expect(await (await script).headerValue("content-encoding")).toBe("br");
   await page.getByRole("listitem").getByRole("link").click();
   // 不合格のタスクの表示がある画面は、ここだけ
   await expect(
