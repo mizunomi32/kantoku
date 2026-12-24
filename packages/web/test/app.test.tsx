@@ -152,9 +152,13 @@ test("リンクのトークンを使わなかったことを出す。閉じる�
   await screen.findByText("/home/me/project");
   expect(screen.queryByRole("alert")).toBeNull();
   act(() => session.stopChecking("unchecked", "spare-token"));
-  expect(screen.getByRole("alert").textContent).toContain("リンクのトークンを確かめられませんでした");
+  expect(screen.getByRole("alert").textContent).toMatch(
+    /^リンクのトークンを確かめられませんでしたdaemon から正しい応答がなかったので/,
+  );
   act(() => session.stopChecking("refused"));
-  expect(screen.getByRole("alert").textContent).toContain("リンクのトークンは使えませんでした");
+  expect(screen.getByRole("alert").textContent).toMatch(
+    /^リンクのトークンは使えませんでしたリンクが古いか、途中で切れています/,
+  );
   expect(document.documentElement.outerHTML).not.toMatch(/spare-token|good-token/);
   fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
   expect(screen.queryByRole("alert")).toBeNull();
@@ -163,9 +167,13 @@ test("リンクのトークンを使わなかったことを出す。閉じる�
 
 test("今のトークンが断られたら、確かめられなかったリンクのトークンで続ける。それも断られたら、入力欄に戻る", async () => {
   let accepted = "Bearer spare-token";
-  stubFetch(({ headers }) =>
-    headers.get("Authorization") === accepted ? Response.json(health) : apiFailure(401, "unauthorized"),
-  );
+  let refusals = 0;
+  stubFetch(({ headers }) => {
+    if (headers.get("Authorization") === accepted) return Response.json(health);
+    // 断られたトークンを使い続ける間違いがあると、時計が進まず、テストが時間切れにもならない
+    if (++refusals > 10) throw new Error("断られたトークンを、何度も使っている");
+    return apiFailure(401, "unauthorized");
+  });
   session.stopChecking("unchecked", "spare-token");
   open();
   expect(await screen.findByText("/home/me/project")).toBeDefined();

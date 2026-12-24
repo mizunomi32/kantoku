@@ -20,7 +20,8 @@ function UnusedLink({ onDismiss }: { onDismiss: () => void }) {
       <p>
         {unusedLink === "refused" ? (
           <>
-            前からのトークンで接続しています。トークンは daemon を起動するたびに変わります。新しいリンクは{" "}
+            リンクが古いか、途中で切れています（トークンは daemon
+            を起動するたびに変わります）。前からのトークンを使い続けます。新しいリンクは{" "}
             <code>kantoku web</code> で表示できます。
           </>
         ) : (

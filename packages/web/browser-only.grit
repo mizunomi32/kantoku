@@ -1,8 +1,9 @@
 language js
 
 // 画面のコードで使えない、Node だけのもののうち、noRestrictedGlobals と型チェックでは見つからない書き方。
+// よくある書き方だけを見つける (globalThis["process"] や window.process などは見つからない)
 // Node の型は、API の型をたどるために要るので、外せない
 or {
-  `globalThis.$name` where { $name <: r"process|Buffer|global|require|setImmediate|clearImmediate" },
+  `globalThis.$name` where { $name <: r"^(?:process|Buffer|global|require|setImmediate|clearImmediate)$" },
   `$timer.unref()`
 } as $found where { register_diagnostic(span=$found, message="ブラウザにはありません") }
