@@ -21,7 +21,7 @@ import { shellCommand } from "../text/shell.ts";
 
 /** 1 つの実行。runId が変わったら、key で作り直す */
 export function RunDetailPage({ runId }: { runId: string }) {
-  const { run, live, error, refetch } = useRun(runId);
+  const { run, live, stalled, error, refetch } = useRun(runId);
   const [wasRunning, setWasRunning] = useState(false);
   const running = run?.status === "running";
   if (running && !wasRunning) setWasRunning(true);
@@ -36,9 +36,9 @@ export function RunDetailPage({ runId }: { runId: string }) {
       {!run && error && <RunUnavailable error={error} onRetry={refetch} />}
       {!run && !error && <Loading />}
       {run && (
-        <FreshContext value={!error && live !== "ended"}>
+        <FreshContext value={!error && !stalled && live !== "ended"}>
           {run.status === "running" ? (
-            <LiveStatus live={live} error={error} onRetry={refetch}>
+            <LiveStatus live={live} stalled={stalled} error={error} onRetry={refetch}>
               この画面の daemon が動かしている実行ではないので、5
               秒ごとに読み直しています。もう動いていなければ、
               <code>kantoku close</code> で閉じられます
