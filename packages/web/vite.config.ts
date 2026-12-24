@@ -2,6 +2,7 @@ import http from "node:http";
 import react from "@vitejs/plugin-react";
 import { defaultClientConditions, defineConfig } from "vite";
 import { buildCheck } from "./build-check.ts";
+import { compress } from "./compress.ts";
 
 /** 開発サーバーが /api を中継する daemon。トークンが暗号化されずに通るので、このマシンの中にしか送らない */
 function daemonUrl(): string {
@@ -15,7 +16,7 @@ function daemonUrl(): string {
 }
 
 export default defineConfig(({ command }) => ({
-  plugins: [react(), buildCheck()],
+  plugins: [react(), buildCheck(), compress()],
   // ワークスペースのパッケージは、ビルドせずに src を直接読む
   resolve: { conditions: ["source", ...defaultClientConditions] },
   build: {
