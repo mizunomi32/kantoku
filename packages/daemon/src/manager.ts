@@ -201,7 +201,8 @@ export class RunManager {
     let finished = false;
     const controller = new AbortController();
     // 登録している間に停止が始まっていたら、動かさずに閉じる (タスクは interrupted になる)
-    if (this.closing) controller.abort();
+    const late = this.closing;
+    if (late) controller.abort();
     // executeRun は run.started を同期的に通知する。その通知から cancel や active() が効くよう、先に登録する
     // wait() も同じ通知から使えるよう、終わりを待つ Promise も先に作る
     let settle: (record: RunRecord | undefined) => void = () => {};
@@ -215,9 +216,12 @@ export class RunManager {
       signal: controller.signal,
       slots: this.slots,
       onEvent: (e) => {
-        if (e.type === "run.started") claimed = true;
-        else if (e.type === "run.finished") finished = true;
-        return this.opts.onEvent?.(e);
+        if (e.type === "run.finished") finished = true;
+        if (e.type !== "run.started") return this.opts.onEvent?.(e);
+        claimed = true;
+        this.notify(runId, e);
+        // 始まる前から止めていたことは、始まりのあとに知らせる
+        if (late) this.notify(runId, { type: "run.cancelling", runId, at: now() });
       },
       // イベントの通知が失敗しても実行は続く。失敗はその実行のエラーとして伝える
       onEventError: (e: unknown) => this.reportError(runId, e),

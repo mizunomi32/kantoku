@@ -641,6 +641,18 @@ describe("取り消し", () => {
   });
 });
 
+test("参照用のトークンでも、止めている途中なら、そう出す", async () => {
+  const daemon = fakeDaemon(running());
+  daemon.scope = "read";
+  await open();
+  expect(text()).not.toContain("止めている途中");
+  daemon.runs[0] = running({ cancelling: true });
+  daemon.emit("run.cancelling");
+  await advance(1000);
+  expect(screen.getByText("この実行は、止めている途中です")).toBeDefined();
+  expect(screen.queryByRole("button", { name: /止め/ })).toBeNull();
+});
+
 test.each([
   ["再実行", record()],
   ["取り消し", running()],

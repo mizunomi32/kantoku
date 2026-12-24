@@ -78,13 +78,19 @@ export function RunActions({ run, live, onChanged }: { run: Run; live: Live; onC
   };
 
   const running = run.status === "running";
+  const stopping = useStopping(run);
   const readOnly = health?.scope === "read";
   return (
     <>
       <div className="actions" ref={container} tabIndex={-1}>
         {health &&
           (running && readOnly ? (
-            <ReadOnly action="取り消し" />
+            <>
+              <span className="hint" role="status">
+                {stopping && "この実行は、止めている途中です"}
+              </span>
+              <ReadOnly action="取り消し" />
+            </>
           ) : running ? (
             <Cancel run={run} live={live} container={container} onAsk={() => setAsking("cancel")} />
           ) : (

@@ -518,8 +518,8 @@ dialog > .dialog-body {
   min-height: 3rem;
   overflow-y: auto;
   /* スクロールする要素は、はみ出したフォーカスの枠 (4px) を切り取る。中身の位置は変えずに、枠の分だけ広げる */
-  padding-inline: 4px;
-  margin-inline: -4px;
+  padding: 4px;
+  margin: -4px;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
 }

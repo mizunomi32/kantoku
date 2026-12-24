@@ -11,8 +11,15 @@ let store: Store;
 let events: OrchestratorEvent[];
 let manager: RunManager;
 
+/** run.cancelling が届いたときに、詳細でも止めている途中と分かるか */
+let cancellingSeen: boolean[];
+function record(e: OrchestratorEvent) {
+  events.push(e);
+  if (e.type === "run.cancelling") cancellingSeen.push(manager.cancelling(e.runId));
+}
+
 function newManager(maxAgents = 3) {
-  return new RunManager({ repo, store, maxAgents, killGraceMs: 200, onEvent: (e) => events.push(e) });
+  return new RunManager({ repo, store, maxAgents, killGraceMs: 200, onEvent: record });
 }
 
 beforeEach(async () => {
@@ -20,6 +27,7 @@ beforeEach(async () => {
   shared = await tempDir("shared");
   store = Store.forRepo(repo);
   events = [];
+  cancellingSeen = [];
   manager = newManager();
 });
 afterEach(async () => {
@@ -163,6 +171,7 @@ describe("RunManager", () => {
     expect(record?.status).toBe("interrupted");
     expect(manager.cancelling(runId)).toBe(false);
     expect(events.filter((e) => e.type === "run.cancelling")).toHaveLength(1);
+    expect(cancellingSeen).toEqual([true]);
     expect(events.at(-1)?.type).toBe("run.finished");
     expect(record?.tasks[0]?.status).toBe("interrupted");
     expect(manager.cancel(runId)).toBe(false);
@@ -176,11 +185,31 @@ describe("RunManager", () => {
     await vi.waitFor(() => expect(manager.cancelling(runId)).toBe(true), { interval: 1 });
     await stopped;
     expect(events.filter((e) => e.type === "run.cancelling")).toMatchObject([{ runId }]);
+    expect(cancellingSeen).toEqual([true]);
     expect(store.getRun(runId)?.status).toBe("interrupted");
     expect(manager.active()).toEqual([]);
     await expect(manager.submit(config(repo, [task("a", "true")]), { taskFile: "k.yaml" })).rejects.toThrow(
       DaemonClosedError,
     );
+  });
+
+  test("登録している間に停止が始まった実行も、始まりのあとに、止めていることを 1 度だけ知らせる", async () => {
+    const createRun = store.createRun.bind(store);
+    let stopped: Promise<void> | undefined;
+    vi.spyOn(store, "createRun").mockImplementation((...args) => {
+      createRun(...args);
+      stopped = manager.shutdown();
+    });
+    const { runId } = await manager.submit(config(repo, [task("a", "sleep 30")]), { taskFile: "k.yaml" });
+    await stopped;
+    expect(events.map((e) => e.type)).toEqual([
+      "run.started",
+      "run.cancelling",
+      "task.finished",
+      "run.finished",
+    ]);
+    expect(cancellingSeen).toEqual([true]);
+    expect(store.getRun(runId)?.status).toBe("interrupted");
   });
 
   test("登録の途中で shutdown しても、running のまま残る実行はない", async () => {
@@ -328,10 +357,12 @@ describe("記録を閉じられなかった実行", () => {
     store.db.exec(`CREATE TRIGGER no_close BEFORE UPDATE OF status ON runs
                    BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
   const repair = () => store.db.exec("DROP TRIGGER no_close");
+  const cancellingOf = (runId: string) =>
+    events.filter((e) => e.type === "run.cancelling" && e.runId === runId);
   const finishedOf = (runId: string) => events.filter((e) => e.type === "run.finished" && e.runId === runId);
 
   async function leave(recloseMs = 3_600_000) {
-    manager = new RunManager({ repo, store, killGraceMs: 200, onEvent: (e) => events.push(e), recloseMs });
+    manager = new RunManager({ repo, store, killGraceMs: 200, onEvent: record, recloseMs });
     breakRuns();
     const { runId } = await manager.submit(config(repo, [task("a", "echo a > a.txt")]), {
       taskFile: "k.yaml",
@@ -351,11 +382,16 @@ describe("記録を閉じられなかった実行", () => {
     expect(manager.cancelling(runId)).toBe(true);
     expect(manager.unclosed()).toEqual([runId]);
     expect(finishedOf(runId)).toEqual([]);
+    expect(cancellingOf(runId)).toHaveLength(1);
+    expect(cancellingSeen).toEqual([true]);
 
     repair();
     expect(manager.cancel(runId)).toBe(true);
     expect(store.getRun(runId)).toMatchObject({ status: "interrupted", recoveredAt: expect.any(String) });
     expect(finishedOf(runId)).toMatchObject([{ status: "interrupted" }]);
+    // 続けて頼んでも、知らせるのは 1 度だけ
+    expect(cancellingOf(runId)).toHaveLength(1);
+    expect(events.at(-1)?.type).toBe("run.finished");
     expect(manager.manages(runId)).toBe(false);
     expect(manager.cancel(runId)).toBe(false);
   });
