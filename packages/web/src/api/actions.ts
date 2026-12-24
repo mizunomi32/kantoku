@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { dropDraft } from "../draft.ts";
 import { api, call } from "./client.ts";
 import { ApiFailure } from "./request.ts";
 import { OnceStarter, States, TIMEOUT_MS, toError } from "./start-once.ts";
@@ -7,6 +8,14 @@ import { OnceStarter, States, TIMEOUT_MS, toError } from "./start-once.ts";
 export interface RerunContent {
   /** 動かすタスクの ID。null なら全部 */
   tasks: string[] | null;
+}
+
+/** 投入の内容。送り直しで変えられないよう、書きかけの内容とは別に持つ */
+export interface SubmitContent {
+  /** タスクファイル (YAML) */
+  config: string;
+  /** タスクファイルの値の代わりに使う並列数。null なら、そのまま */
+  concurrency: number | null;
 }
 
 export type CancelState =
@@ -40,6 +49,34 @@ export const reruns = new OnceStarter<RerunContent>({
   },
 });
 
+/** 送る本文 */
+export const submitBody = ({ config, concurrency }: SubmitContent) => ({
+  config,
+  ...(concurrency !== null ? { concurrency } : {}),
+});
+
+/** タスクファイルの投入。リポジトリごと (同じ URL で別のリポジトリの daemon を動かしたときに、そちらへ送り直さない) */
+export const submits = new OnceStarter<SubmitContent>({
+  name: "kantoku.submit",
+  what: "実行",
+  parse: ({ config, concurrency }) =>
+    typeof config === "string" && (concurrency === null || typeof concurrency === "number")
+      ? { config, concurrency }
+      : undefined,
+  post: async (repo, { key, ...content }, signal) => {
+    const res = await call(
+      api.runs.$post(
+        { json: submitBody(content) },
+        { headers: { "Idempotency-Key": key }, init: { signal } },
+      ),
+      isRunId,
+    );
+    // 始まった内容の下書きは要らない。待つ間にほかの画面に移っていても消す
+    dropDraft(repo, content.config);
+    return res.runId;
+  },
+});
+
 const cancels = new States<CancelState>();
 
 /** 動いている実行を止めるよう頼む。何度頼んでも同じなので、キーは要らない */
@@ -68,5 +105,6 @@ export const useCancelState = (runId: string): CancelState =>
 /** テスト用 */
 export function resetActions(): void {
   reruns.clear();
+  submits.clear();
   cancels.clear();
 }
