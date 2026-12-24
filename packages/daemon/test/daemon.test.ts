@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { existsSync, readFileSync, readlinkSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { type AddressInfo, createServer } from "node:net";
 import path from "node:path";
 
@@ -96,6 +96,56 @@ describe("startDaemon", () => {
       pid: process.pid,
     });
     expect((await fetch(`${d.url}/api/health`)).status).toBe(401);
+  });
+
+  test("接続情報が最初に作る .kantoku/ は、本人だけが入れる", async () => {
+    const before = process.umask(0o022);
+    try {
+      await writeDaemonFile(repo, { pid: 1, host: "h", port: 1, token: "t", startedAt: "s", version: "v" });
+    } finally {
+      process.umask(before);
+    }
+    expect((await stat(path.dirname(daemonFilePath(repo)))).mode & 0o777).toBe(0o700);
+  });
+
+  test("ほかの利用者が入れる .kantoku/ なら、直すコマンドを知らせ、権限は変えない", async () => {
+    const dir = path.dirname(daemonFilePath(repo));
+    await (await start()).stop();
+    // 自分で作った .kantoku/ と、グループだけで共有しているものは、知らせない
+    await chmod(dir, 0o2770);
+    await (await start()).stop();
+    expect(logs.join("\n")).not.toContain("chmod");
+    await chmod(dir, 0o755);
+    await start();
+    expect(logs.join("\n")).toContain(`chmod 700 '${dir}'`);
+    expect((await stat(dir)).mode & 0o777).toBe(0o755);
+  });
+
+  test("ほかの利用者が入れることは、.kantoku がリンクなら、その先を見て知らせる", async () => {
+    const dir = path.dirname(daemonFilePath(repo));
+    const target = path.join(repo, "elsewhere");
+    await mkdir(target, { mode: 0o700 });
+    await symlink(target, dir);
+    await (await start()).stop();
+    expect(logs.join("\n")).not.toContain("chmod");
+    await chmod(target, 0o755);
+    await start();
+    expect(logs.join("\n")).toContain("chmod 700");
+  });
+
+  test.each([
+    ["it's $(x)", (dir: string) => `chmod 700 '${dir.replace("'", "'\\''")}'`],
+    ["a\u001b[2Jb", () => "リポジトリの最上位で chmod 700 .kantoku"],
+  ])("直すコマンドは、リポジトリのパス (%j) をそのまま貼り付けても安全な形で出す", async (name, expected) => {
+    const moved = path.join(path.dirname(repo), `${path.basename(repo)} ${name}`);
+    await rename(repo, moved);
+    repo = moved;
+    const dir = path.dirname(daemonFilePath(repo));
+    await mkdir(dir);
+    await chmod(dir, 0o755);
+    await start();
+    const said = logs.find((m) => m.includes("chmod"));
+    expect(said?.endsWith(`: ${expected(dir)}`)).toBe(true);
   });
 
   test("接続情報には、別々に作った 2 つのトークンが入る", async () => {

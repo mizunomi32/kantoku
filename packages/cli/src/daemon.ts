@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
-import { type FileHandle, lstat, mkdir, open } from "node:fs/promises";
+import { type FileHandle, lstat, open } from "node:fs/promises";
 import { connect as connectTcp, isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
@@ -11,6 +11,7 @@ import {
   descriptorUse,
   ensureExcluded,
   kantokuDir,
+  makeRecordDir,
   type RunSummary,
   Store,
 } from "@kantoku/core";
@@ -1261,7 +1262,7 @@ async function startBackground(repo: string, opts: DaemonStartOptions, io: Daemo
   const [file, ...args] = command;
   if (!file) throw new Error("daemon を起動するコマンドが空です");
 
-  await mkdir(kantokuDir(repo), { recursive: true });
+  await makeRecordDir(kantokuDir(repo));
   await ensureExcluded(repo, ".kantoku/");
   const logFile = daemonLogPath(repo);
   // --repo を使ったときやサブディレクトリからでも見つかるよう、絶対パスで見せる

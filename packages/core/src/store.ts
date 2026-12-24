@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -20,6 +20,7 @@ import {
   processAlive,
   sightExecutor,
 } from "./identity.ts";
+import { makeRecordDirSync } from "./record-dir.ts";
 
 export type RunStatus = "running" | "completed" | "interrupted";
 
@@ -420,7 +421,7 @@ export class Store {
 
   constructor(file: string) {
     this.file = file;
-    if (file !== ":memory:") mkdirSync(path.dirname(file), { recursive: true });
+    if (file !== ":memory:") makeRecordDirSync(path.dirname(file));
     this.db = new DatabaseSync(file);
     try {
       this.db.exec("PRAGMA foreign_keys = ON");

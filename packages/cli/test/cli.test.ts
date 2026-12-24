@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { access, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { loadConfig, Store, VERSION } from "@kantoku/core";
 import { beforeEach, describe, expect, test } from "vitest";
@@ -99,6 +99,32 @@ describe("init", () => {
 });
 
 describe("run", () => {
+  test.each([
+    ["022", []],
+    ["002", []],
+    ["022", ["--local"]],
+    ["002", ["--local"]],
+  ])("umask %s の run %j が最初に作る .kantoku/ は、本人だけが入れる", async (mask, extra) => {
+    await writeTasks(TWO_TASKS);
+    const before = process.umask(Number.parseInt(mask, 8));
+    try {
+      expect((await cli(repo, "run", "kantoku.yaml", ...extra)).code).toBe(0);
+    } finally {
+      process.umask(before);
+    }
+    expect((await stat(path.join(repo, ".kantoku"))).mode & 0o777).toBe(0o700);
+  });
+
+  test("入れない .kantoku/ を、履歴がないことにはしない", async () => {
+    // root はどこにでも入れるので、シンボリックリンクの輪で、確かめられない状態を作る
+    await symlink(".kantoku", path.join(repo, ".kantoku"));
+    for (const argv of [["list"], ["status"], ["logs", "a"]]) {
+      const res = await cli(repo, ...argv);
+      expect(res).toMatchObject({ code: 1, stdout: "" });
+      expect(res.stderr).toMatch(/^エラー: 実行の記録 \(.*kantoku\.db\) を確かめられません: ELOOP/);
+    }
+  });
+
   test("--dry-run は計画だけ表示し、何も作らない", async () => {
     await writeTasks(TWO_TASKS);
     const res = await cli(repo, "run", "kantoku.yaml", "--dry-run", "-j", "5");

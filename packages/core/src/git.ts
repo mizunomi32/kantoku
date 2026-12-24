@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
+import { makeRecordDir } from "./record-dir.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -250,7 +251,7 @@ export async function addWorktree(
   commit: string,
   mark?: string,
 ): Promise<void> {
-  await mkdir(path.dirname(dir), { recursive: true });
+  await makeRecordDir(path.dirname(dir));
   const existed = await branchExists(repo, branch);
   // もうあれば、下の git worktree add が、そのことを理由に失敗する
   if (mark !== undefined && !existed) await createBranch(repo, branch, commit, mark);
