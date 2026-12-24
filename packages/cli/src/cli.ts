@@ -121,6 +121,8 @@ tasks:
 `;
 
 class UsageError extends Error {}
+/** 実行の記録があるかを確かめられない */
+class RecordsError extends Error {}
 
 const exists = (p: string) =>
   access(p).then(
@@ -159,7 +161,15 @@ function timestamp(): string {
 /** 履歴がまだないリポジトリでは、データベースを作らずに undefined を返す */
 async function openStore(repo: string): Promise<Store | undefined> {
   const file = path.join(repo, ".kantoku", "kantoku.db");
-  return (await exists(file)) ? new Store(file) : undefined;
+  try {
+    await access(file);
+  } catch (e) {
+    const { code } = e as NodeJS.ErrnoException;
+    if (code === "ENOENT") return undefined;
+    // .kantoku/ は作った人だけが入れる。ほかの利用者に「履歴がない」と答えない
+    throw new RecordsError(`実行の記録 (${file}) を確かめられません: ${code}`);
+  }
+  return new Store(file);
 }
 
 export async function main(argv: string[], given: Io): Promise<number> {
@@ -172,7 +182,12 @@ export async function main(argv: string[], given: Io): Promise<number> {
       io.stderr(`${sanitize(e.message)}\n\n${HELP}`);
       return 1;
     }
-    if (e instanceof ConfigError || e instanceof GitError || e instanceof RerunError) {
+    if (
+      e instanceof ConfigError ||
+      e instanceof GitError ||
+      e instanceof RerunError ||
+      e instanceof RecordsError
+    ) {
       io.stderr(`エラー: ${sanitizeBlock(e.message)}\n`);
       return 1;
     }

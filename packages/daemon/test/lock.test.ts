@@ -291,3 +291,14 @@ test("daemon.lock だけの問題なら、daemon.json を消せないとは言�
     message: expect.stringContaining(".kantoku/daemon.lock を消してかまいません"),
   });
 });
+
+test.each(["022", "002"])("umask %s でも、ロックが最初に作る .kantoku/ は本人だけが入れる", async (mask) => {
+  const before = process.umask(Number.parseInt(mask, 8));
+  try {
+    expect(lock()).toBeDefined();
+  } finally {
+    process.umask(before);
+  }
+  expect(statSync(path.dirname(daemonLockPath(repo))).mode & 0o777).toBe(0o700);
+  expect(statSync(daemonLockPath(repo)).mode & 0o777).toBe(0o600);
+});

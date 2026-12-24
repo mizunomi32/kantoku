@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { stat } from "node:fs/promises";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
@@ -9,6 +10,7 @@ import {
   type AgentKind,
   descriptorUse,
   ensureExcluded,
+  kantokuDir,
   killAllProcesses,
   ownExecutorMark,
   ownView,
@@ -167,6 +169,22 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   }
 }
 
+/**
+ * .kantoku/ にほかの利用者が入れるときの知らせ。前の版が作ったものはそうなっている。
+ * わざと共有しているかもしれないので、権限は変えない。コマンドのたびに繰り返さないよう、daemon の起動のときだけ知らせる
+ */
+async function exposedRecords(repo: string): Promise<string | undefined> {
+  const dir = kantokuDir(repo);
+  const mode = await stat(dir).then(
+    (st) => st.mode,
+    () => 0,
+  );
+  if ((mode & 0o001) === 0) return undefined;
+  // 画面に出せない文字を含むなら、パスは写さない
+  const target = /\p{C}/u.test(dir) ? ".kantoku" : `'${dir.replaceAll("'", "'\\''")}'`;
+  return `注意: このマシンのほかの利用者が、実行の記録とログを読めるおそれがあります。自分だけにするなら: chmod 700 ${target}`;
+}
+
 /** ロックを取った daemon の起動。起動に成功したら、止め終わったときにロックを外す (失敗したときは呼び出し側が外す) */
 async function startOwned(
   opts: DaemonOptions & Required<Pick<DaemonOptions, "host" | "maxAgents" | "log">>,
@@ -180,6 +198,9 @@ async function startOwned(
         "通信は暗号化しないので、トークンと応答は経路上で読まれ得ます。SSH のトンネルなど、保護された経路を使ってください",
     );
   }
+
+  const exposed = await exposedRecords(repo);
+  if (exposed) log(exposed);
 
   const lowLimit = descriptorWarning(maxAgents);
   if (lowLimit) log(lowLimit);
