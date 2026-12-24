@@ -15,6 +15,8 @@ import {
 import path from "node:path";
 import { finished, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
+import { promisify } from "node:util";
+import { makeRecordDir } from "./record-dir.ts";
 
 /**
  * ログの書き出し先。fs.WriteStream のうち runProcess が使う部分。
@@ -48,10 +50,10 @@ export const openLogFileInNewDir: OpenLog = (file) =>
         mode: number,
         callback: (err: Error | null, fd?: number) => void,
       ) =>
-        mkdir(path.dirname(file), { recursive: true }, (err) => {
-          if (err) callback(new Error(`ログの置き場を作れません: ${reasonOf(err, "理由は不明")}`));
-          else open(target, flags, mode, callback);
-        }),
+        makeRecordDir(path.dirname(file), promisify(mkdir)).then(
+          () => open(target, flags, mode, callback),
+          (err) => callback(new Error(`ログの置き場を作れません: ${reasonOf(err, "理由は不明")}`)),
+        ),
       write,
       writev,
       close,

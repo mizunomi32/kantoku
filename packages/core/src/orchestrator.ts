@@ -1,5 +1,4 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { type AgentAdapter, adapters as defaultAdapters } from "./agents.ts";
 import { type SavedWork, TaskBranch } from "./branch.ts";
@@ -18,6 +17,7 @@ import {
   type ProcessResult,
   runProcess,
 } from "./process.ts";
+import { makeRecordDir } from "./record-dir.ts";
 import {
   type LogStatus,
   PID_SPAWNING,
@@ -49,6 +49,8 @@ export type OrchestratorEventData =
       recordError?: string;
     }
   | { type: "task.finished"; taskId: string; status: TaskStatus; diff?: DiffStat; error?: string }
+  /** 実行を止め始めた (取り消しか、daemon の停止)。daemon だけが送る。終わりは、このあとの run.finished で分かる */
+  | { type: "run.cancelling" }
   | { type: "run.finished"; status: RunRecord["status"] };
 
 export type OrchestratorEvent = OrchestratorEventData & {
@@ -378,7 +380,7 @@ class LogPlace {
   async prepare(dir: string, ms: number, signal: AbortSignal | undefined): Promise<void> {
     const step = this.queue.then(async () => {
       if (this.stuck || signal?.aborted) return;
-      const making = mkdir(dir, { recursive: true }).catch(() => {});
+      const making = makeRecordDir(dir).catch(() => {});
       // 中断されても、ここでは待つ。終わらないまま次へ進めると、もう 1 つスレッドを塞ぐ
       if (await settledWithin(making, { ms })) return;
       this.pending.set(making, "ログの置き場を作る処理");

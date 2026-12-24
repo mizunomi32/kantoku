@@ -144,7 +144,7 @@ const isEnded = (pid: number) => !processAlive(pid) || isZombie(pid);
 
 /** daemon.json を、中身を確かめずにそのまま置く */
 async function putFile(info: unknown): Promise<void> {
-  await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+  await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
   await writeFile(daemonFilePath(repo), JSON.stringify(info));
 }
 
@@ -258,7 +258,7 @@ async function fakeDaemon(
     });
   `);
   const info = fakeInfo(claimPid ?? child.pid, Number(child.firstLine));
-  await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+  await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
   await writeFile(daemonFilePath(repo), JSON.stringify(info));
   return { child, info };
 }
@@ -297,6 +297,16 @@ function guardKill(): KillCall[] {
 }
 
 describe("daemon start / status / stop", () => {
+  test.each(["022", "002"])("umask %s でも、最初に作る .kantoku/ は本人だけが入れる", async (mask) => {
+    const before = process.umask(Number.parseInt(mask, 8));
+    try {
+      expect(await daemonCli(["start"])).toMatchObject({ code: 0, stderr: "" });
+    } finally {
+      process.umask(before);
+    }
+    expect((await stat(path.dirname(daemonLogPath(repo)))).mode & 0o777).toBe(0o700);
+  });
+
   test("バックグラウンドで起動し、状態を表示し、止める", async () => {
     expect(await daemonCli(["status"])).toMatchObject({ code: 1, stdout: "daemon は動いていません\n" });
 
@@ -1561,7 +1571,7 @@ describe("daemon.json の pid が daemon のものでないとき", () => {
     const note = `.kantoku/daemon.json の pid (${pid}) は daemon のものではあり得ないので、ファイルを片付けました`;
 
     beforeEach(async () => {
-      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
       await writeFile(daemonFilePath(repo), JSON.stringify(fakeInfo(pid, await closedPort())));
       expect((await readDaemonFile(repo))?.pid).toBe(pid);
     });
@@ -1858,7 +1868,7 @@ describe("アドレスの書き方", () => {
   async function attempted(host: string) {
     const child = await spawnReady("console.log('ready'); setInterval(() => {}, 1000)");
     const info = { ...fakeInfo(child.pid, 4321), host };
-    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
     await writeFile(daemonFilePath(repo), JSON.stringify(info));
     // 本当にはつながない
     fakeGet = () => Promise.reject(new Error("つながない"));
@@ -1904,7 +1914,7 @@ describe("アドレスの書き方", () => {
     async (host) => {
       const child = await spawnReady("console.log('ready'); setInterval(() => {}, 1000)");
       const info = { ...fakeInfo(child.pid, 4321), host };
-      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
       await writeFile(daemonFilePath(repo), JSON.stringify(info));
       fakeGet = () => Promise.reject(new Error("つながない"));
       const { kill, calls } = recordingKill();
@@ -1949,7 +1959,7 @@ describe("トークンを送る先", () => {
   async function tokenSentTo(host: string, hooks: DaemonHooks, respond: (url: string) => Promise<unknown>) {
     const child = await spawnReady("console.log('ready'); setInterval(() => {}, 1000)");
     const info = { ...fakeInfo(child.pid, 4321), host };
-    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
     await writeFile(daemonFilePath(repo), JSON.stringify(info));
     gets = [];
     fakeGet = respond;
@@ -2036,7 +2046,7 @@ describe("トークンを送る先", () => {
       async (_name, flags) => {
         const blocked = guardKill();
         const info = { ...fakeInfo(1, 4321), host: "::" };
-        await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+        await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
         await writeFile(daemonFilePath(repo), JSON.stringify(info));
         fakeGet = refused;
         const res = await daemonCli(["start", ...flags]);
@@ -2124,7 +2134,7 @@ describe("PID 1 の daemon (コンテナの最初のプロセス)", () => {
     let info: DaemonInfo;
     beforeEach(async () => {
       info = fakeInfo(1, await closedPort());
-      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
       await writeFile(daemonFilePath(repo), JSON.stringify(info));
     });
 
@@ -2182,7 +2192,7 @@ describe("PID 1 の daemon (コンテナの最初のプロセス)", () => {
 
   test("ほかのマシンを指していれば、PID 1 でも接続しない", async () => {
     const info = { ...fakeInfo(1, 4321), host: "203.0.113.9" };
-    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
     await writeFile(daemonFilePath(repo), JSON.stringify(info));
     const { kill, untouched } = guard();
     const hooks = { kill, interfaces: () => [], onSpawn };
@@ -2243,7 +2253,7 @@ describe("ほかのマシンを指す daemon.json", () => {
     const child =
       pid === undefined ? await spawnReady("console.log('ready'); setInterval(() => {}, 1000)") : undefined;
     const info = { ...fakeInfo(pid ?? (child as Child).pid, 4321), host };
-    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
     await writeFile(daemonFilePath(repo), JSON.stringify(info));
     const { kill, calls } = recordingKill();
     /** 接続も、プロセスの確認も、シグナルの送信もしていないこと。ファイルも残っていること */
@@ -2508,7 +2518,7 @@ describe("再起動したコンテナの daemon (daemon.json の pid が自分�
   test("ほかのマシンのアドレスを指すファイルは、pid が同じでも片付けず、起動もしない", async () => {
     // リポジトリを共有する別のコンテナの daemon が、同じ pid (たとえば PID 1) で動いていることがある
     const other = { ...fakeInfo(process.pid, 4321), host: "203.0.113.9" };
-    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
     await writeFile(daemonFilePath(repo), JSON.stringify(other));
     const controller = new AbortController();
     let done = false;
@@ -3060,7 +3070,7 @@ describe("読めない・壊れた daemon.json", () => {
   test.each([0, 65536, -1])(
     "port が %d の daemon.json は壊れたものとして扱い、どこにもつながない",
     async (port) => {
-      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+      await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
       await writeFile(daemonFilePath(repo), JSON.stringify({ ...fakeInfo(process.pid, 1), port }));
       const { kill, calls } = recordingKill();
       const shown = await daemonCli(["status", "--json"], { kill });
@@ -3079,7 +3089,7 @@ describe("メッセージに出す文字", () => {
   test("daemon.json の host に制御文字があっても、そのまま端末には出さない (--json はそのまま)", async () => {
     const host = `evil${ESC}[2J${RLO}.example`;
     const info = { ...fakeInfo(process.pid, 4321), host, startedAt: `x${ESC}[1m`, version: `v${ESC}` };
-    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true });
+    await mkdir(path.dirname(daemonFilePath(repo)), { recursive: true, mode: 0o700 });
     await putFile(info);
     const { kill, calls } = recordingKill();
     for (const args of [["status"], ["stop"], ["start"], ["start", "--foreground"]]) {
