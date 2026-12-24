@@ -1,6 +1,7 @@
 import { constants, isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -106,7 +107,11 @@ async function gitOutput(
 
 /** リポジトリの最上位ディレクトリ。git リポジトリでなければ GitError */
 export async function repoRoot(dir: string): Promise<string> {
-  return git(dir, ["rev-parse", "--show-toplevel"]);
+  return git(dir, ["rev-parse", "--show-toplevel"]).catch((e) => {
+    // ディレクトリがないと、git のコマンドがないときと同じ ENOENT になる
+    if (existsSync(dir)) throw e;
+    throw new GitError(`リポジトリのディレクトリがありません: ${dir}`, { cause: e });
+  });
 }
 
 export async function resolveCommit(repo: string, ref: string): Promise<string> {

@@ -126,6 +126,7 @@ describe("git", () => {
     await expect(resolveCommit(repo, "no-such-branch")).rejects.toBeInstanceOf(GitError);
     const notRepo = await tempDir("nogit");
     await expect(repoRoot(notRepo)).rejects.toBeInstanceOf(GitError);
+    await expect(repoRoot(path.join(notRepo, "gone"))).rejects.toThrow("ディレクトリがありません");
   });
 
   test("コミットがまだないリポジトリでは、何をすればよいかを伝える", async () => {
@@ -154,6 +155,11 @@ describe("git", () => {
       );
     }
     expect(await messageOf("HEAD~1")).toMatch(/もう一度実行してください$/);
+    // ほかの ref が壊れていれば、コミットがあったかもしれない
+    const broken = path.join(empty, ".git", "refs", "heads", "broken");
+    await writeFile(broken, "x\n");
+    expect(await messageOf("main")).toContain("Needed a single revision");
+    await rm(broken);
     // 最初のコミットを作っても、base の名前が違うままなら、また失敗する
     expect(await messageOf("develop")).toMatch(
       /^リポジトリにコミットがまだありません.*いまのブランチは main で、base の develop とは違います/,
