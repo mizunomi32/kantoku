@@ -2,7 +2,7 @@
 
 この文書は、実装を始める前に決めた方針と、実装してわかったことをまとめたものです。実装を進める中で変わった点は、この文書も合わせて更新します。
 
-**現在の状況**: フェーズ 0（MVP）と、フェーズ 1 の daemon・API・CLI からの利用（`daemon`、`run` の投入、`cancel`、`status --watch`、`logs -f`）を実装済み。フェーズ 2 は Web UI の、実行の一覧・詳細・ログの画面まで。`packages/core`・`packages/api`・`packages/daemon`・`packages/cli`・`packages/shared`・`packages/web` があります。
+**現在の状況**: フェーズ 0（MVP）と、フェーズ 1 の daemon・API・CLI からの利用（`daemon`、`run` の投入、`cancel`、`status --watch`、`logs -f`）を実装済み。フェーズ 2 の Web UI（実行の一覧・詳細・ログの画面、取り消しと再実行）も実装済み。次はフェーズ 3。`packages/core`・`packages/api`・`packages/daemon`・`packages/cli`・`packages/shared`・`packages/web` があります。
 
 ## 1. 目的
 
@@ -17,16 +17,16 @@ Claude Code や Codex などのコーディングエージェントを Linux サ
 
 ## 2. 技術スタック
 
-| 層             | 採用技術                                     | 理由                                                                                                                                   |
-| -------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| 実行環境       | Node.js 26 + TypeScript                      | Claude Agent SDK が TypeScript に対応している。Claude Code も Codex CLI も npm で配布されている。API と UI で型を共有できる            |
-| リポジトリ構成 | pnpm workspaces                              | core / daemon / api / web / cli を分け、型を共有する                                                                                   |
-| API サーバー   | Hono                                         | SSE（`streamSSE`）と WebSocket が Node で使える。`hono/client` の RPC で UI に型を渡せる。ビルドした SPA も `serveStatic` で配信できる |
-| Web UI         | TanStack Router + Query（+ Table / Virtual） | 内部向けの管理画面なので SSR は不要。Vite でビルドした SPA を Hono から配信する                                                        |
-| 状態の保存     | SQLite                                       | サーバー 1 台なら十分。Node 組み込みの `node:sqlite` を採用（ネイティブの依存が不要）                                                  |
-| 設定の検証     | YAML + zod                                   | タスク定義を YAML で書き、zod で検証する                                                                                               |
-| テスト         | Vitest                                       | 本物のエージェントの代わりに、シェルコマンドを実行する偽エージェントで並列化と再試行を検証する                                         |
-| lint / format  | Biome                                        | ESLint + Prettier より設定が少なく済む                                                                                                 |
+| 層             | 採用技術                                     | 理由                                                                                                                        |
+| -------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 実行環境       | Node.js 26 + TypeScript                      | Claude Agent SDK が TypeScript に対応している。Claude Code も Codex CLI も npm で配布されている。API と UI で型を共有できる |
+| リポジトリ構成 | pnpm workspaces                              | core / daemon / api / web / cli を分け、型を共有する                                                                        |
+| API サーバー   | Hono                                         | SSE（`streamSSE`）が Node で使える。`hono/client` の RPC で UI に型を渡せる。ビルドした SPA も `serveStatic` で配信できる   |
+| Web UI         | TanStack Router + Query（+ Table / Virtual） | 内部向けの管理画面なので SSR は不要。Vite でビルドした SPA を Hono から配信する                                             |
+| 状態の保存     | SQLite                                       | サーバー 1 台なら十分。Node 組み込みの `node:sqlite` を採用（ネイティブの依存が不要）                                       |
+| 設定の検証     | YAML + zod                                   | タスク定義を YAML で書き、zod で検証する                                                                                    |
+| テスト         | Vitest                                       | 本物のエージェントの代わりに、シェルコマンドを実行する偽エージェントで並列化と再試行を検証する                              |
+| lint / format  | Biome                                        | ESLint + Prettier より設定が少なく済む                                                                                      |
 
 ### 検討して採用しなかったもの
 
@@ -39,7 +39,7 @@ Claude Code や Codex などのコーディングエージェントを Linux サ
 packages/
   core     … オーケストレーター本体。フレームワークに依存しない
   daemon   … core を常駐させるプロセス。ワーカーを管理し、SQLite に記録する
-  api      … Hono。daemon の状態を返し、SSE / WebSocket で配信する。ビルドした web も配信する
+  api      … Hono。daemon の状態を返し、SSE で配信する。ビルドした web も配信する
   web      … TanStack Router + Query の SPA
   cli      … コマンドラインから実行・確認する
   shared   … cli と web の両方で使う処理（SSE の読み取り、制御文字の置き換え、状態の名前、エージェントのログの整形）。Node にもブラウザにも依存しない
@@ -121,7 +121,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 
 ## 7. セキュリティ
 
-- kantoku はエージェントにコードを書き換えさせ、コマンドを実行させる。API と Web UI はインターネットに直接公開せず、Tailscale や Cloudflare Access などの認証付きの経路の内側で使う
+- kantoku はエージェントにコードを書き換えさせ、コマンドを実行させる。API と Web UI は `127.0.0.1` で待ち受け、直接公開しない。離れたところからは、SSH のトンネルなどを通して使う（[README の手順](../README.md#別のマシンのブラウザで見る)）
 - 実行データ（`.kantoku/`：worktree、ログ、状態 DB）は git の管理対象から外す
 - kantoku が動かす git は、親から引き継いだ `GIT_DIR` や `GIT_WORK_TREE` などのリポジトリの場所を決める環境変数を外し、作業ディレクトリからリポジトリを決める（git フックから起動されても、別のツリーを見て worktree を消したりしない）。タスクの worktree を作ったあと、そこで動かす git には、逆に場所を決めて渡す（`worktreeEnv`。下の `TaskBranch`）
 - API キーなどの秘密情報はリポジトリやタスクファイルに書かず、環境変数か各 CLI のログイン情報を使う
@@ -697,6 +697,16 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 - 状態: `end` の `state` が `complete` のときだけ、そろっていると出す。`incomplete` と `cut` は理由と一緒に出し、試行の記録にあれば、終わる前でも出す。`unknown` と知らない値は、分からないと出す
 - 実行が動いている間は `/api/events` も受け取り、詳細の画面と同じ `useRun` で記録を取り直す（この画面の SSE は、最大で 2 本）
 - まだないログの大きさを調べると 404 が返り、ブラウザのコンソールに 1 行残る（失敗ではない）
+
+### ブラウザのテスト（フェーズ 2）
+
+`e2e/`（Playwright、Chromium だけ）。ビルドした CLI と本物の daemon を使い、`kantoku web` の URL から、一覧 → 詳細 → 動いているログ → 取り消し → 再実行 → 完了までを通す。jsdom では分からないこと（CSP、配置、色、本当のフォーカスの動き）を確かめるためのもので、細かい場合分けは Vitest に置く。
+
+- 同じ流れを、広い画面のマウスと、幅 360 px のキーボードだけの 2 通りで通す。どの画面でも、明るい表示と暗い表示の両方で文字と背景の明るさの差（axe の `color-contrast`）を調べ、横にはみ出さないことを確かめる。コンソールのエラーと警告、CSP で止められたものがあれば失敗にする
+- テストごとに、リポジトリ・`HOME`・daemon・ポートを分ける。環境変数は引き継がず、PATH の先頭に失敗する `claude` と `codex` を置く。daemon は `--foreground` の子として動かし、失敗しても中断されても、自分の子だけを止める
+- 決まった時間だけ待つことはしない。タスクは、テストが合図のファイルを置くまで動き続ける。やり直し（`retries`）もしない
+- CI では `check` と別のジョブにし、そこだけで Chromium を入れる。Playwright の文書の勧めに従い、ブラウザはキャッシュしない（OS のパッケージは毎回入れる必要があり、復元もダウンロードと同じくらいかかる）
+- SSH のトンネル越しに、一覧・動いているログ・取り消しを使えることは、手で 1 度確かめた（OpenSSH 9.6。ブラウザの側を、トンネルのほかに道のないネットワークの名前空間に置いた）。Tailscale は試していない
 
 ### 開発環境の決めごと
 
