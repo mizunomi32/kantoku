@@ -17,16 +17,16 @@ Claude Code や Codex などのコーディングエージェントを Linux サ
 
 ## 2. 技術スタック
 
-| 層             | 採用技術                                     | 理由                                                                                                                                   |
-| -------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| 実行環境       | Node.js 26 + TypeScript                      | Claude Agent SDK が TypeScript に対応している。Claude Code も Codex CLI も npm で配布されている。API と UI で型を共有できる            |
-| リポジトリ構成 | pnpm workspaces                              | core / daemon / api / web / cli を分け、型を共有する                                                                                   |
-| API サーバー   | Hono                                         | SSE（`streamSSE`）と WebSocket が Node で使える。`hono/client` の RPC で UI に型を渡せる。ビルドした SPA も `serveStatic` で配信できる |
-| Web UI         | TanStack Router + Query（+ Table / Virtual） | 内部向けの管理画面なので SSR は不要。Vite でビルドした SPA を Hono から配信する                                                        |
-| 状態の保存     | SQLite                                       | サーバー 1 台なら十分。Node 組み込みの `node:sqlite` を採用（ネイティブの依存が不要）                                                  |
-| 設定の検証     | YAML + zod                                   | タスク定義を YAML で書き、zod で検証する                                                                                               |
-| テスト         | Vitest                                       | 本物のエージェントの代わりに、シェルコマンドを実行する偽エージェントで並列化と再試行を検証する                                         |
-| lint / format  | Biome                                        | ESLint + Prettier より設定が少なく済む                                                                                                 |
+| 層             | 採用技術                                     | 理由                                                                                                                        |
+| -------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 実行環境       | Node.js 26 + TypeScript                      | Claude Agent SDK が TypeScript に対応している。Claude Code も Codex CLI も npm で配布されている。API と UI で型を共有できる |
+| リポジトリ構成 | pnpm workspaces                              | core / daemon / api / web / cli を分け、型を共有する                                                                        |
+| API サーバー   | Hono                                         | SSE（`streamSSE`）が Node で使える。`hono/client` の RPC で UI に型を渡せる。ビルドした SPA も `serveStatic` で配信できる   |
+| Web UI         | TanStack Router + Query（+ Table / Virtual） | 内部向けの管理画面なので SSR は不要。Vite でビルドした SPA を Hono から配信する                                             |
+| 状態の保存     | SQLite                                       | サーバー 1 台なら十分。Node 組み込みの `node:sqlite` を採用（ネイティブの依存が不要）                                       |
+| 設定の検証     | YAML + zod                                   | タスク定義を YAML で書き、zod で検証する                                                                                    |
+| テスト         | Vitest                                       | 本物のエージェントの代わりに、シェルコマンドを実行する偽エージェントで並列化と再試行を検証する                              |
+| lint / format  | Biome                                        | ESLint + Prettier より設定が少なく済む                                                                                      |
 
 ### 検討して採用しなかったもの
 
@@ -39,7 +39,7 @@ Claude Code や Codex などのコーディングエージェントを Linux サ
 packages/
   core     … オーケストレーター本体。フレームワークに依存しない
   daemon   … core を常駐させるプロセス。ワーカーを管理し、SQLite に記録する
-  api      … Hono。daemon の状態を返し、SSE / WebSocket で配信する。ビルドした web も配信する
+  api      … Hono。daemon の状態を返し、SSE で配信する。ビルドした web も配信する
   web      … TanStack Router + Query の SPA
   cli      … コマンドラインから実行・確認する
   shared   … cli と web の両方で使う処理（SSE の読み取り、制御文字の置き換え、状態の名前、エージェントのログの整形）。Node にもブラウザにも依存しない
@@ -121,7 +121,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 
 ## 7. セキュリティ
 
-- kantoku はエージェントにコードを書き換えさせ、コマンドを実行させる。API と Web UI はインターネットに直接公開せず、Tailscale や Cloudflare Access などの認証付きの経路の内側で使う
+- kantoku はエージェントにコードを書き換えさせ、コマンドを実行させる。API と Web UI は `127.0.0.1` で待ち受け、直接公開しない。離れたところからは、SSH のトンネルなどを通して使う（[README の手順](../README.md#別のマシンのブラウザで見る)）
 - 実行データ（`.kantoku/`：worktree、ログ、状態 DB）は git の管理対象から外す
 - kantoku が動かす git は、親から引き継いだ `GIT_DIR` や `GIT_WORK_TREE` などのリポジトリの場所を決める環境変数を外し、作業ディレクトリからリポジトリを決める（git フックから起動されても、別のツリーを見て worktree を消したりしない）。タスクの worktree を作ったあと、そこで動かす git には、逆に場所を決めて渡す（`worktreeEnv`。下の `TaskBranch`）
 - API キーなどの秘密情報はリポジトリやタスクファイルに書かず、環境変数か各 CLI のログイン情報を使う

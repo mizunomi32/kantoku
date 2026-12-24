@@ -36,11 +36,22 @@ cd kantoku && pnpm install && pnpm build
 pnpm link --global ./packages/cli
 ```
 
-最後のコマンドで `kantoku` コマンドが使えるようになります（pnpm のグローバルな置き場所を設定していない場合は、先に `pnpm setup` を実行してください）。リンクせずに `node packages/cli/dist/main.js` で動かすこともできます。
+最後のコマンドで `kantoku` コマンドが使えるようになります（pnpm のグローバルな置き場所を設定していないというエラーになったら、`pnpm setup` を実行し、シェルを開き直してから、もう一度リンクしてください）。リンクせずに `node packages/cli/dist/main.js` で動かすこともできます。
 
 ## 使い方
 
-作業させたい git リポジトリで、タスクファイルの雛形を作ります。リポジトリには、コミットが 1 つ以上必要です（作業の起点にするため）。
+作業させたい git リポジトリで使います。リポジトリには、コミットが 1 つ以上必要です（作業の起点にするため）。
+
+試すための新しいリポジトリなら、次のように作れます。
+
+```bash
+mkdir my-project && cd my-project
+git init
+echo "# my-project" > README.md
+git add README.md && git commit -m "最初のコミット"
+```
+
+タスクファイルの雛形を作ります。
 
 ```bash
 kantoku init
@@ -65,6 +76,19 @@ tasks:
     prompt: README の誤字を直してください。
 ```
 
+費用をかけずに動きだけを試すなら、`kantoku.yaml` を次の内容にします。エージェントの代わりに、シェルのコマンドが動きます。
+
+```yaml
+defaults:
+  agent: command
+tasks:
+  - id: hello
+    prompt: こんにちは
+    agents:
+      command:
+        run: echo "$KANTOKU_PROMPT" | tee hello.txt
+```
+
 実行します。タスクごとに worktree とブランチ `kantoku/<実行ID>/<タスクID>` が作られ、エージェントが並列に作業します。
 
 ```bash
@@ -84,6 +108,8 @@ fix-typo   codex         成功  1     48秒     1 files +1 -1    -      kantoku
 ```
 
 `成功` になるのは、作業がタスクのブランチに入っているときだけです。エージェントや検証が HEAD をほかのブランチなどに移していたら、進められるときはタスクのブランチを進め、進められなければ `エラー` にして、作業のある場所を表示します。
+
+実行の様子や記録は、[ブラウザで見る](#ブラウザで見る)こともできます。
 
 変更を確認してマージしたら、worktree を片付けます。
 
@@ -292,7 +318,7 @@ systemd などに管理させるときは、`--foreground` でその場で動か
 Description=kantoku daemon
 
 [Service]
-ExecStart=/usr/local/bin/kantoku daemon start --foreground --repo %h/src/my-project
+ExecStart=/usr/local/bin/kantoku daemon start --foreground --port 4310 --repo %h/src/my-project
 Restart=on-failure
 TimeoutStopSec=30
 
@@ -350,10 +376,12 @@ daemon は `127.0.0.1` のままにして、SSH のトンネルを通します�
 2. 手元のマシンで、トンネルを開きます。開いている間だけ見られます（止めるには Ctrl-C）。
 
    ```bash
-   ssh -N -L 4310:127.0.0.1:4310 <サーバー>
+   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4310:127.0.0.1:4310 <サーバー>
    ```
 
-3. 手元のブラウザで、1 の URL をそのまま開きます。手元の 4310 番がほかで使われていれば、`-L 14310:127.0.0.1:4310` のように手元の側だけを変え、URL のポートも同じ番号に直します。
+   **`ssh` がエラーを出して終わったら、URL を開かないでください。** 手元の 4310 番をほかのプログラムが使っていると、そのプログラムの画面が開き、URL の中のトークンを読まれます。`ExitOnForwardFailure=yes` は、そのときに `ssh` を終わらせるためのものです（付けないと、警告だけを出してつながったままになります）。
+
+3. 手元のブラウザで、1 の URL をそのまま開きます。手元の 4310 番がほかで使われていれば、`-L 127.0.0.1:14310:127.0.0.1:4310` のように手元の側だけを変えてトンネルを開き直し、URL のポートも同じ番号に直します。
 
 - **`--host` で `127.0.0.1` 以外を指定して、直接つながないでください。** 通信は暗号化しないので、途中の経路にいる人にトークンを読まれます。すべてを許すトークンなら、その人はサーバーで任意のコマンドを実行できます。ループバック以外だけで待ち受ける daemon の URL は、`kantoku web` も表示しません
 - トンネルを開いている間は、手元のマシンのほかの利用者も、同じポートにつなげます。トークンを知らなければ、記録もログも見られません
@@ -362,12 +390,13 @@ daemon は `127.0.0.1` のままにして、SSH のトンネルを通します�
 
 ```bash
 kantoku daemon start --port 4310
-tailscale serve --bg 4310             # 表示された https://….ts.net が、画面のアドレスになる
+sudo tailscale serve --bg 4310        # 表示された https://….ts.net が、画面のアドレスになる
 kantoku web --read                    # この URL の http://127.0.0.1:4310 を、上のアドレスに置き換えて開く
-tailscale serve --https=443 off       # 見終わったら止める
+sudo tailscale serve --https=443 off  # 見終わったら止める
 ```
 
-- tailnet で HTTPS の証明書を有効にしておく必要があります。まだなら、`tailscale serve` が設定のページを案内します
+- Linux では、`tailscale serve` に root の権限が要ります。`sudo tailscale set --operator=$USER` を 1 度実行しておけば、`sudo` なしで使えます
+- tailnet で HTTPS の証明書を有効にしておく必要があります。まだなら、`tailscale serve` が設定のページを案内します。証明書を作ると、マシンの完全な名前（`<マシン>.<tailnet>.ts.net`）が、だれでも見られる証明書の公開の記録（Certificate Transparency）に載ります
 - 通信は暗号化されますが、画面のアドレスには、tailnet の規則（アクセス制御）で許された全員がつなげます。守っているのはトークンだけなので、つなげる人を規則で絞り、操作しないなら `--read` の URL を使ってください
 - `--bg` の設定は、サーバーを再起動しても残ります。止めるまで、そのポートで動くものは何でも tailnet に見えます
 - インターネットに公開する `tailscale funnel` は使わないでください。トークンが漏れれば、だれでもサーバーで任意のコマンドを実行できます
@@ -471,7 +500,7 @@ kantoku rerun <runId> --dry-run # 動かすタスクとベースのコミット�
 | -------------- | --------------------------------------------------------- |
 | 実行環境       | Node.js 26 + TypeScript                                   |
 | リポジトリ構成 | pnpm workspaces のモノレポ                                |
-| API サーバー   | Hono（RPC / SSE / WebSocket）                             |
+| API サーバー   | Hono（RPC / SSE）                                         |
 | Web UI         | TanStack Router + TanStack Query（Vite でビルドした SPA） |
 | 状態の保存     | SQLite                                                    |
 | 作業の分離     | git worktree（将来は Docker も）                          |
@@ -544,7 +573,7 @@ pnpm build && pnpm test:e2e
 
 ## 注意
 
-kantoku はエージェントにサーバー上のコードを書き換えさせ、コマンドを実行させるツールです。インターネットに直接公開せず、Tailscale や Cloudflare Access などの認証付きの経路の内側で使ってください。
+kantoku はエージェントにサーバー上のコードを書き換えさせ、コマンドを実行させるツールです。daemon をインターネットやほかのマシンに直接公開しないでください。離れたところから使う手順は、[別のマシンのブラウザで見る](#別のマシンのブラウザで見る)にあります。
 
 ## ライセンス
 
