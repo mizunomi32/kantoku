@@ -506,6 +506,20 @@ describe("再実行", () => {
     expect(daemon.posts).toHaveLength(1);
   });
 
+  test("送り直すまでにトークンが替わったら、別の daemon かもしれないので送らない", async () => {
+    const daemon = fakeDaemon(record());
+    daemon.intercept = lost;
+    await open();
+    await ask("再実行…");
+    press("2 件のタスクを動かす");
+    await advance(0);
+    act(() => session.accept("other-token"));
+    daemon.intercept = undefined;
+    await advance(5000);
+    expect(daemon.posts).toHaveLength(1);
+    expect(screen.getByRole("alert").textContent).toContain("トークンが替わりました");
+  });
+
   test("待つ間に別の画面に移ったら、勝手には移らず、戻ったときに始まった実行を示す", async () => {
     const daemon = fakeDaemon(record());
     let answer: ((res: Response) => void) | undefined;

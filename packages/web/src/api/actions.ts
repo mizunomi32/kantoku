@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { dropDraft } from "../draft.ts";
+import { dropDraft, resetDrafts } from "../draft.ts";
 import { api, call } from "./client.ts";
 import { ApiFailure } from "./request.ts";
 import { OnceStarter, States, TIMEOUT_MS, toError } from "./start-once.ts";
@@ -37,11 +37,11 @@ export const reruns = new OnceStarter<RerunContent>({
     tasks === null || (Array.isArray(tasks) && tasks.every((t) => typeof t === "string"))
       ? { tasks }
       : undefined,
-  post: async (runId, { key, tasks }, signal) => {
+  post: async (runId, { key, tasks }, { signal, fetch }) => {
     const res = await call(
       api.runs[":runId"].rerun.$post(
         { param: { runId: encodeURIComponent(runId) }, json: tasks ? { tasks } : {} },
-        { headers: { "Idempotency-Key": key }, init: { signal } },
+        { headers: { "Idempotency-Key": key }, init: { signal }, fetch },
       ),
       isRunId,
     );
@@ -63,11 +63,11 @@ export const submits = new OnceStarter<SubmitContent>({
     typeof config === "string" && (concurrency === null || typeof concurrency === "number")
       ? { config, concurrency }
       : undefined,
-  post: async (repo, { key, ...content }, signal) => {
+  post: async (repo, { key, ...content }, { signal, fetch }) => {
     const res = await call(
       api.runs.$post(
         { json: submitBody(content) },
-        { headers: { "Idempotency-Key": key }, init: { signal } },
+        { headers: { "Idempotency-Key": key }, init: { signal }, fetch },
       ),
       isRunId,
     );
@@ -107,4 +107,5 @@ export function resetActions(): void {
   reruns.clear();
   submits.clear();
   cancels.clear();
+  resetDrafts();
 }

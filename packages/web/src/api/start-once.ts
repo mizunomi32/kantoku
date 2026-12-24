@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { session } from "../session.ts";
 import { isObject } from "./records.ts";
-import { ApiFailure, ConnectionFailure } from "./request.ts";
+import { ApiFailure, ConnectionFailure, timedFetch } from "./request.ts";
 
 /** 1 度の確認で決めた要求。送り直すときも、キーと内容を変えない */
 export type StartRequest<C> = C & {
@@ -91,8 +91,12 @@ interface StarterOptions<C> {
   what: string;
   /** sessionStorage に置いてあった内容を確かめる */
   parse: (value: Record<string, unknown>) => C | undefined;
-  /** 要求を 1 度送って、始まった実行の ID を返す */
-  post: (id: string, request: StartRequest<C>, signal: AbortSignal) => Promise<string>;
+  /** 要求を 1 度送って、始まった実行の ID を返す。fetch は、確認したときのトークンで送るもの */
+  post: (
+    id: string,
+    request: StartRequest<C>,
+    options: { signal: AbortSignal; fetch: typeof timedFetch },
+  ) => Promise<string>;
 }
 
 /**
@@ -166,6 +170,9 @@ export class OnceStarter<C extends object> {
   ): Promise<string | undefined> {
     // スリープの間も進む時計で計る
     const confirmedAt = Date.now();
+    // 送る相手は、確認したときのトークンを受け付ける daemon だけ。同じアドレスに別の daemon がつながることもある
+    // (SSH のトンネルを替えて、そのトークンのリンクを開いたとき)
+    const { token } = session.state;
     this.#states.set(id, { kind: "sending", request });
     // 応答を待つ間に画面を読み直されても、始まったかもしれないことを忘れない
     const saved = this.#remember(id, request);
@@ -179,7 +186,10 @@ export class OnceStarter<C extends object> {
     let maybeSent = sentBefore;
     for (let attempt = 1; ; attempt++) {
       try {
-        const runId = await this.#opts.post(id, request, AbortSignal.timeout(TIMEOUT_MS));
+        const runId = await this.#opts.post(id, request, {
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+          fetch: (input, init) => timedFetch(input, init, token),
+        });
         this.#unremember(id, request);
         this.#states.set(id, { kind: "started", runId });
         return runId;
@@ -190,9 +200,8 @@ export class OnceStarter<C extends object> {
           if (maybeSent) return giveUp(error);
           this.#unremember(id, request);
           if (e instanceof ApiFailure && e.status === 401) {
-            // 入力欄に戻って理由が出る。残してあったリンクのトークンに替わったときは、ここで伝える
-            const switched = session.state.token !== undefined;
-            this.#states.set(id, switched ? { kind: "refused", error: this.#switched() } : IDLE);
+            // 入力欄に戻って理由が出るが、始まっていないことは、トークンを入れ直して戻った画面で伝える
+            this.#states.set(id, { kind: "refused", error: this.#tokenRefused() });
           } else this.#states.set(id, { kind: "refused", error });
           return undefined;
         }
@@ -203,15 +212,24 @@ export class OnceStarter<C extends object> {
         // 止まっていた間に、別の画面でこの要求の結果を確かめたか、知らせを消したか
         const settled = saved && this.#remembered(id)?.key !== request.key;
         if (late || settled) return giveUp(error);
+        if (session.state.token !== token) {
+          return giveUp(
+            new ConnectionFailure(
+              "応答を待つ間にトークンが替わりました。別の daemon かもしれないので、自動では送り直していません",
+            ),
+          );
+        }
       }
     }
   }
 
-  #switched(): ApiFailure {
+  #tokenRefused(): ApiFailure {
+    // 残してあったリンクのトークンがあれば、もう替わっている
+    const switched = session.state.token !== undefined;
     return new ApiFailure(
       401,
       "unauthorized",
-      `トークンが断られたので、新しいトークンに替えました。${this.#opts.what}は始まっていません`,
+      `トークンが断られ${switched ? "たので、新しいトークンに替えま" : "ま"}した。${this.#opts.what}は始まっていません`,
     );
   }
 
