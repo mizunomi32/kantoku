@@ -1,5 +1,7 @@
 /** 取り直しの間隔の下限 */
 export const REFRESH_GAP_MS = 1000;
+/** 間隔の上限。接続の空きを待って遅くなっただけのこともあるので、届いた変化を長くは待たせない */
+export const MAX_REFRESH_GAP_MS = 5000;
 
 /**
  * 取り直しをまとめる。イベントが続けて届いても、要求を重ねず、1 件ごとにも送らない。
@@ -26,7 +28,7 @@ export function createRefresher(refresh: () => Promise<unknown>) {
         busy = false;
         if (again) void run();
       },
-      Math.max(REFRESH_GAP_MS, 3 * (performance.now() - started)),
+      Math.min(MAX_REFRESH_GAP_MS, Math.max(REFRESH_GAP_MS, 3 * (performance.now() - started))),
     );
   };
   return {

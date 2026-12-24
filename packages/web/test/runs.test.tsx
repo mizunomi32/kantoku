@@ -62,6 +62,10 @@ function fakeDaemon(...initial: Run[]) {
     up: true,
     /** /api/events への応答。省略すると、つながる */
     refuseEvents: undefined as (() => Response) | undefined,
+    /** true の間、ブラウザの接続の空きを待っているように、記録もイベントも応答しない */
+    crowded: false,
+    /** 空くのを待っている要求 */
+    waiting: [] as (() => void)[],
     /** ログを追いかける接続 */
     logs: [] as { open: boolean }[],
     /** 記録を取る要求 (/api/runs の下) の数 */
@@ -71,7 +75,14 @@ function fakeDaemon(...initial: Run[]) {
       daemon.streams.at(-1)?.send(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     },
   };
-  stubFetch(({ url, init }) => {
+  type Sent = { url: string; init: RequestInit };
+  const answer = ({ url, init }: Sent): Response | Promise<Response> => {
+    if (daemon.crowded && !url.includes("/api/health")) {
+      return new Promise((resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        daemon.waiting.push(() => resolve(answer({ url, init })));
+      });
+    }
     if (!daemon.up) return Promise.reject(new TypeError("Failed to fetch"));
     const { pathname } = new URL(url, "http://localhost");
     if (pathname === "/api/health") return Response.json(health);
@@ -117,7 +128,8 @@ function fakeDaemon(...initial: Run[]) {
     const id = decodeURIComponent(pathname.slice("/api/runs/".length));
     const run = daemon.runs.find((r) => r.id === id);
     return run ? Response.json({ run }) : apiFailure(404, "run_not_found");
-  });
+  };
+  stubFetch(answer);
   return daemon;
 }
 
@@ -533,7 +545,9 @@ describe("詳細の更新", () => {
     const daemon = fakeDaemon(running());
     daemon.refuseEvents = () => apiFailure(400, "invalid_request");
     await open(path);
-    expect(document.querySelector("main > [role=status]")?.textContent).toContain("イベントを受け取れない");
+    expect(document.querySelector("main > [role=status]")?.textContent).toContain(
+      "5 秒ごとに読み直しています",
+    );
   });
 
   test("reset が届いたら、取り直す", async () => {
@@ -609,6 +623,226 @@ test("1 度切れただけでは、つながらないことにしない", () => 
   expect(nextLive("live", waiting(1))).toBe("live");
   expect(nextLive("live", waiting(2))).toBe("lost");
   expect(nextLive("lost", { kind: "open" })).toBe("live");
+});
+
+describe("ブラウザの接続が足りないとき (同じ daemon の画面をたくさん並べたとき)", () => {
+  const running = (over: Partial<Run> = {}) =>
+    record({ status: "running", endedAt: undefined, tasks: [task("a", { status: "running" })], ...over });
+  const waitingText = "最新の状態ではないかもしれません";
+  const pollingText = "5 秒ごとに読み直しています";
+  const show = async (hidden: boolean) => {
+    vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+    await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+    await advance(100);
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  test.each([
+    ["/", "一覧"],
+    ["/runs/r1", "詳細"],
+  ])("読み直しが進まなければ、そう伝え、イベントの接続を手放して読み直しに切り替える: %s", async (path) => {
+    const daemon = fakeDaemon(running());
+    await open(path);
+    expect(text()).toContain("変化があると、自動で更新します");
+    daemon.crowded = true;
+    daemon.runs = [record()];
+    daemon.send("run.finished", { type: "run.finished" });
+    await advance(4000);
+    expect(daemon.streams.at(-1)?.open).toBe(true);
+    await advance(2000);
+    expect(text()).toContain(waitingText);
+    expect(text()).not.toContain("自動で更新します");
+    expect(daemon.streams.map((s) => s.open)).toEqual([false]);
+    // 読めていない間は、動いている実行の経過時間も進めない
+    const shown = text();
+    await advance(3000);
+    expect(text()).toBe(shown);
+    // 手放した接続で、待っていた読み直しが進む
+    daemon.crowded = false;
+    for (const go of daemon.waiting.splice(0)) go();
+    await advance(100);
+    expect(text()).toContain("完了");
+    expect(text()).not.toContain(waitingText);
+  });
+
+  test("読み直しに時間がかかったあとも、次の変化を 5 秒より長くは待たせない", async () => {
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1");
+    daemon.crowded = true;
+    daemon.send("task.finished", { type: "task.finished" });
+    await advance(4000);
+    daemon.crowded = false;
+    for (const go of daemon.waiting.splice(0)) go();
+    await advance(100);
+    daemon.runs = [record()];
+    daemon.send("run.finished", { type: "run.finished" });
+    await advance(6000);
+    expect(text()).toContain("完了");
+  });
+
+  test("切り替えたあとは、5 秒ごとに読み直す。画面が隠れて、また見えたら、イベントの受け取りを試し直す", async () => {
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1");
+    daemon.crowded = true;
+    daemon.send("task.finished", { type: "task.finished" });
+    await advance(6000);
+    daemon.crowded = false;
+    for (const go of daemon.waiting.splice(0)) go();
+    await advance(100);
+    expect(text()).toContain(pollingText);
+    const { reads } = daemon;
+    await advance(15_000);
+    expect(daemon.reads - reads).toBe(3);
+    expect(daemon.streams).toHaveLength(1);
+    await show(true);
+    // 見えない間は、まだ試さない
+    expect(text()).toContain(pollingText);
+    await show(false);
+    expect(daemon.streams.map((s) => s.open)).toEqual([false, true]);
+    expect(text()).toContain("変化があると、自動で更新します");
+  });
+
+  test("1 度だけ遅かったのなら、しばらくして、自分でイベントの受け取りに戻る。また手放したら、倍の時間を待つ", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1");
+    const stall = async () => {
+      daemon.crowded = true;
+      daemon.send("task.finished", { type: "task.finished" });
+      await advance(6000);
+      daemon.crowded = false;
+      for (const go of daemon.waiting.splice(0)) go();
+      await advance(100);
+      expect(text()).toContain(pollingText);
+    };
+    await stall();
+    await advance(50_000);
+    expect(daemon.streams).toHaveLength(1);
+    await advance(10_000);
+    expect(daemon.streams.map((s) => s.open)).toEqual([false, true]);
+    expect(text()).toContain("変化があると、自動で更新します");
+    await stall();
+    await advance(110_000);
+    expect(daemon.streams).toHaveLength(2);
+    await advance(10_000);
+    expect(daemon.streams.map((s) => s.open)).toEqual([false, false, true]);
+  });
+
+  test("試し直しがつながらない間は、表示も読み上げも変えない", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1");
+    daemon.crowded = true;
+    daemon.send("task.finished", { type: "task.finished" });
+    await advance(6000);
+    daemon.crowded = false;
+    for (const go of daemon.waiting.splice(0)) go();
+    await advance(100);
+    let tries = 0;
+    daemon.refuseEvents = () => {
+      tries += 1;
+      return new Promise(() => {}) as unknown as Response;
+    };
+    const status = document.querySelector("main > [role=status]") as Element;
+    const heard = vi.fn();
+    const observer = new MutationObserver(heard);
+    observer.observe(status, { childList: true, characterData: true, subtree: true });
+    await advance(80_000);
+    observer.disconnect();
+    expect(tries).toBeGreaterThan(0);
+    expect(heard).not.toHaveBeenCalled();
+    expect(text()).toContain(pollingText);
+  });
+
+  test("手放したあとに daemon が止まっても、次にすることを伝える", async () => {
+    const daemon = fakeDaemon(running());
+    await open("/");
+    daemon.crowded = true;
+    daemon.send("run.finished", { type: "run.finished" });
+    await advance(6000);
+    daemon.crowded = false;
+    for (const go of daemon.waiting.splice(0)) go();
+    daemon.up = false;
+    await advance(20_000);
+    const alert = screen.getByRole("alert").textContent;
+    expect(alert).toContain("daemon につながりません");
+    expect(alert).toContain("kantoku web の URL を開いてください");
+  });
+
+  test("イベントの接続が空きを待ったままなら、読み直しに切り替え、つながったら戻す", async () => {
+    const daemon = fakeDaemon(running());
+    let connect: (() => void) | undefined;
+    daemon.refuseEvents = () => {
+      daemon.refuseEvents = undefined;
+      return new Promise<void>((resolve) => {
+        connect = resolve;
+      }).then(() => fetch("/api/events")) as unknown as Response;
+    };
+    await open("/runs/r1");
+    await advance(6000);
+    expect(text()).toContain(pollingText);
+    connect?.();
+    await advance(1000);
+    expect(text()).toContain("変化があると、自動で更新します");
+  });
+
+  const slowText = "まだ応答がありません";
+  test.each(["/", "/runs/r1", "/runs/r1/tasks/a/log"])(
+    "最初の内容が届かなければ、考えられる理由を出す。届いたら、イベントで更新する: %s",
+    async (path) => {
+      const daemon = fakeDaemon(running());
+      daemon.crowded = true;
+      await open(path);
+      await advance(4000);
+      expect(text()).not.toContain(slowText);
+      await advance(1500);
+      expect(text()).toContain(slowText);
+      // 下には、まだ何もない
+      expect(text()).not.toContain("下は");
+      daemon.crowded = false;
+      for (const go of daemon.waiting.splice(0)) go();
+      await advance(1000);
+      expect(text()).not.toContain(slowText);
+      // 手放すものがなかったので、イベントの受け取りをあきらめていない
+      expect(daemon.streams.map((s) => s.open)).toEqual([true]);
+      if (!path.endsWith("/log")) expect(text()).toContain("変化があると、自動で更新します");
+    },
+  );
+
+  test("読み直しが毎回遅くても、イベントを受け取れないことは 1 度だけ読み上げる", async () => {
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1");
+    const status = document.querySelector("main > [role=status]");
+    const heard: (string | null | undefined)[] = [];
+    const observer = new MutationObserver(() => heard.push(status?.textContent));
+    observer.observe(status as Element, { childList: true, characterData: true, subtree: true });
+    daemon.crowded = true;
+    daemon.send("task.finished", { type: "task.finished" });
+    for (let i = 0; i < 4; i++) {
+      await advance(6000);
+      expect(text()).toContain(waitingText);
+      for (const go of daemon.waiting.splice(0)) {
+        daemon.crowded = false;
+        go();
+        daemon.crowded = true;
+      }
+      await advance(5500);
+    }
+    observer.disconnect();
+    expect(heard).toEqual([expect.stringContaining(pollingText)]);
+  });
+
+  test("ログの画面でも、実行の状態を読めていないことを伝える", async () => {
+    const daemon = fakeDaemon(running());
+    await open("/runs/r1/tasks/a/log");
+    expect(text()).not.toContain(waitingText);
+    daemon.crowded = true;
+    daemon.send("task.finished", { type: "task.finished" });
+    await advance(6000);
+    expect(text()).toContain(waitingText);
+    // ログの接続は手放さない
+    expect(daemon.logs.map((l) => l.open)).toEqual([true]);
+  });
 });
 
 describe("詳細とログの行き来", () => {

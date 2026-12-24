@@ -34,7 +34,7 @@ function Choice({ label, children }: { label: string; children: ReactNode }) {
 /** 1 つのタスクのログの画面 */
 export function TaskLogPage(props: { runId: string; taskId: string; search: TaskLogSearch }) {
   const { runId, taskId, search } = props;
-  const { run, live, error, refetch } = useRun(runId);
+  const { run, live, stalled, error, refetch } = useRun(runId);
   const running = run?.status === "running";
   const task = run?.tasks.find((t) => t.id === taskId);
   return (
@@ -51,8 +51,8 @@ export function TaskLogPage(props: { runId: string; taskId: string; search: Task
           )}
         </p>
         {!run && error && <RunUnavailable error={error} onRetry={refetch} />}
-        {run && ((running && live === "ended") || error) && (
-          <LiveStatus live={live} error={error} onRetry={refetch} />
+        {run && ((running && (live === "ended" || stalled)) || error) && (
+          <LiveStatus live={live} stalled={stalled} error={error} onRetry={refetch} />
         )}
         {!run && !error && <Loading />}
         {run && !task && (

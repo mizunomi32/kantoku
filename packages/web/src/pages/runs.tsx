@@ -18,7 +18,7 @@ const IDLE_POLL_MS = 10_000;
 
 /** 実行の一覧 */
 export function RunsPage() {
-  const live = useLive(undefined, true);
+  const { live, stalled } = useLive(undefined, true);
   const query = useQuery({
     ...runsQuery,
     refetchInterval: (q) =>
@@ -35,8 +35,8 @@ export function RunsPage() {
       )}
       {!runs && !error && <Loading />}
       {runs && (
-        <FreshContext value={!error && live !== "ended"}>
-          <LiveStatus live={live} error={error} onRetry={query.refetch} />
+        <FreshContext value={!error && !stalled && live !== "ended"}>
+          <LiveStatus live={live} stalled={stalled} error={error} onRetry={query.refetch} />
           {runs.length === 0 ? (
             <Empty title="まだ実行がありません">
               <p>
