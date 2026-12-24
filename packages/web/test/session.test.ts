@@ -66,20 +66,88 @@ test("開いたままの画面で URL だけが変わったら、使えること
   expect(window.sessionStorage.getItem("kantoku.token")).toBe("new");
 });
 
-test.each<[string, () => Response | Promise<Response>]>([
-  ["断られた", () => apiFailure(401, "unauthorized")],
+type Answer = () => Response | Promise<Response>;
+const UNREACHABLE: [string, Answer][] = [
   ["つながらない", () => Promise.reject(new TypeError("Failed to fetch"))],
   ["中継のエラー", () => new Response("", { status: 502 })],
-])("リンクのトークンが使えない (%s) なら、今のトークンを使い続ける", async (_name, answer) => {
+];
+
+test.each<[string, Answer, string]>([
+  ["断られた", () => apiFailure(401, "unauthorized"), "refused"],
+  ...UNREACHABLE.map(([name, answer]): [string, Answer, string] => [name, answer, "unchecked"]),
+])(
+  "リンクのトークンが使えない (%s) なら、今のトークンを使い続け、理由を残す",
+  async (_name, answer, unusedLink) => {
+    const next = unusedLink === "unchecked" ? "bad" : undefined;
+    const { answers } = stubCheck();
+    window.sessionStorage.setItem("kantoku.token", "good");
+    const session = await open("/#token=bad");
+    const { version } = session.state;
+    expect(session.state.checking).toBe(true);
+    answers[0]?.(answer());
+    await vi.waitFor(() => expect(session.state.checking).toBe(false));
+    expect(session.state).toMatchObject({ token: "good", rejected: false, version, unusedLink });
+    // 残したトークンは、ブラウザに置かず、状態にも出さない
+    expect(
+      JSON.stringify([session.state, { ...window.sessionStorage }, { ...window.localStorage }]),
+    ).not.toContain("bad");
+    // 今のトークンが断られたら、確かめられなかったものだけを使う
+    session.reject("good");
+    expect(session.state.token).toBe(next);
+    expect(session.state.rejected).toBe(next === undefined);
+    // それも断られたら、もう試さない
+    session.reject("bad");
+    expect(session.state).toMatchObject({ rejected: true, checking: false });
+    expect(session.state.token).toBeUndefined();
+  },
+);
+
+test.each(UNREACHABLE)(
+  "確かめている間に今のトークンが断られ、確かめられなかった (%s) なら、リンクのトークンを使う",
+  async (_name, answer) => {
+    const { answers } = stubCheck();
+    const session = await open("/#token=old");
+    window.location.hash = "#token=new";
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    session.reject("old");
+    expect(session.state).toMatchObject({ checking: true, rejected: true });
+    answers[0]?.(answer());
+    await vi.waitFor(() =>
+      expect(session.state).toMatchObject({ token: "new", checking: false, rejected: false }),
+    );
+  },
+);
+
+test("確かめられなかったトークンは、そのあと別のトークンを受け取ったら忘れる", async () => {
   const { answers } = stubCheck();
-  window.sessionStorage.setItem("kantoku.token", "good");
-  const session = await open("/#token=bad");
-  const { version } = session.state;
-  expect(session.state.checking).toBe(true);
-  answers[0]?.(answer());
+  const session = await open("/#token=old");
+  window.location.hash = "#token=first";
+  await vi.waitFor(() => expect(answers).toHaveLength(1));
+  answers[0]?.(new Response("", { status: 502 }));
+  await vi.waitFor(() => expect(session.state.unusedLink).toBe("unchecked"));
+  window.location.hash = "#token=second";
+  await vi.waitFor(() => expect(answers).toHaveLength(2));
+  expect(session.state.unusedLink).toBeUndefined();
+  // あとのリンクの答えを待つ。前のリンクのものは使わない
+  session.reject("old");
+  expect(session.state).toMatchObject({ checking: true });
+  expect(session.state.token).toBeUndefined();
+  answers[1]?.(apiFailure(401, "unauthorized"));
   await vi.waitFor(() => expect(session.state.checking).toBe(false));
-  expect(session.state).toMatchObject({ token: "good", rejected: false, version });
-  expect(window.sessionStorage.getItem("kantoku.token")).toBe("good");
+  expect(session.state.token).toBeUndefined();
+});
+
+test("確かめられなかったトークンは、トークンの形でないリンクを開いても忘れない", async () => {
+  const { answers } = stubCheck();
+  const session = await open("/#token=old");
+  window.location.hash = "#token=good";
+  await vi.waitFor(() => expect(answers).toHaveLength(1));
+  answers[0]?.(new Response("", { status: 502 }));
+  await vi.waitFor(() => expect(session.state.unusedLink).toBe("unchecked"));
+  window.location.hash = "#token=%";
+  await vi.waitFor(() => expect(session.state.unusedLink).toBe("refused"));
+  session.reject("old");
+  expect(session.state).toMatchObject({ token: "good", rejected: false });
 });
 
 test("続けて別のリンクを開いたら、あとのものだけを使う", async () => {
@@ -114,7 +182,7 @@ test.each(["/#token=", "/#token=a%20b", "/#token=%E3%81%82", "/#token=%"])(
   async (url) => {
     window.sessionStorage.setItem("kantoku.token", "kept");
     const session = await open(url);
-    expect(session.state.token).toBe("kept");
+    expect(session.state).toMatchObject({ token: "kept", unusedLink: "refused" });
     expect(window.location.hash).toBe("");
   },
 );
