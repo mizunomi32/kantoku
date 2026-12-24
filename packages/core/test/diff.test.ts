@@ -1,0 +1,437 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { commitDiff, type DiffLimits, MissingCommitError } from "../src/diff.ts";
+import { git } from "../src/git.ts";
+import { initRepo, tempDir } from "./helpers.ts";
+
+let repo: string;
+beforeEach(async () => {
+  repo = await initRepo();
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+const file = (name: string) => path.join(repo, name);
+const commit = async () => {
+  await git(repo, ["add", "-A"]);
+  await git(repo, ["commit", "-qm", "x", "--allow-empty"]);
+  return git(repo, ["rev-parse", "HEAD"]);
+};
+/** before の状態から after の状態への差分 */
+async function diffOf(
+  before: () => Promise<unknown>,
+  after: () => Promise<unknown>,
+  limits: Partial<DiffLimits> = {},
+) {
+  await before();
+  const base = await commit();
+  await after();
+  return commitDiff(repo, base, await commit(), { limits });
+}
+const nothing = async () => {};
+const only = <T>(list: T[]): T => {
+  expect(list).toHaveLength(1);
+  return list[0] as T;
+};
+
+describe("変更の種類", () => {
+  test("追加・削除・変更と、行数、末尾の改行がないこと", async () => {
+    const diff = await diffOf(
+      async () => {
+        await writeFile(file("changed"), "a\nb\n");
+        await writeFile(file("gone"), "x\n");
+      },
+      async () => {
+        await writeFile(file("changed"), "a\nc");
+        await rm(file("gone"));
+        await writeFile(file("made"), "1\n2\n");
+      },
+    );
+    expect(diff).toMatchObject({ totalFiles: 3, insertions: 3, deletions: 2 });
+    expect(diff.incompleteList).toBeUndefined();
+    expect(diff.files).toEqual([
+      {
+        path: "changed",
+        status: "modified",
+        oldMode: "100644",
+        newMode: "100644",
+        oldSize: 4,
+        newSize: 3,
+        insertions: 1,
+        deletions: 1,
+        lines: ["@@ -1,2 +1,2 @@", " a", "-b", "+c", "\\ No newline at end of file"],
+      },
+      {
+        path: "gone",
+        status: "deleted",
+        oldMode: "100644",
+        oldSize: 2,
+        insertions: 0,
+        deletions: 1,
+        lines: ["@@ -1 +0,0 @@", "-x"],
+      },
+      {
+        path: "made",
+        status: "added",
+        newMode: "100644",
+        newSize: 4,
+        insertions: 2,
+        deletions: 0,
+        lines: ["@@ -0,0 +1,2 @@", "+1", "+2"],
+      },
+    ]);
+  });
+
+  test("名前の変更、モードだけの変更、空のファイル", async () => {
+    const text = Array.from({ length: 50 }, (_, i) => `${i}\n`).join("");
+    const diff = await diffOf(
+      async () => {
+        await writeFile(file("a"), text);
+        await writeFile(file("run.sh"), "x\n");
+      },
+      async () => {
+        await rename(file("a"), file("b"));
+        await writeFile(file("b"), `${text}more\n`);
+        await chmod(file("run.sh"), 0o755);
+        await writeFile(file("empty"), "");
+      },
+    );
+    expect(diff.files).toMatchObject([
+      { path: "b", oldPath: "a", status: "renamed", insertions: 1, deletions: 0 },
+      { path: "empty", status: "added", newSize: 0, lines: [] },
+      { path: "run.sh", status: "modified", oldMode: "100644", newMode: "100755", lines: [] },
+    ]);
+    expect(diff.files[0]?.lines.at(-1)).toBe("+more");
+    expect(diff.files.map((f) => f.omitted)).toEqual([undefined, undefined, undefined]);
+  });
+
+  test("リンクは、指す先の中身を読まない。ファイルからリンクへの変更は、削除と追加を続けて出す", async () => {
+    const secret = path.join(await tempDir("secret"), "secret");
+    await writeFile(secret, "SECRET\n");
+    const diff = await diffOf(
+      () => writeFile(file("x"), "text\n"),
+      async () => {
+        await rm(file("x"));
+        await symlink(secret, file("x"));
+        await writeFile(file("y"), "next\n");
+      },
+    );
+    expect(diff.files).toMatchObject([
+      { path: "x", status: "type-changed", oldMode: "100644", newMode: "120000" },
+      { path: "y", status: "added", lines: ["@@ -0,0 +1 @@", "+next"] },
+    ]);
+    expect(diff.files[0]?.lines).toEqual([
+      "@@ -1 +0,0 @@",
+      "-text",
+      "@@ -0,0 +1 @@",
+      `+${secret}`,
+      "\\ No newline at end of file",
+    ]);
+    expect(JSON.stringify(diff)).not.toContain("SECRET");
+  });
+
+  test("submodule は、中に入らず、コミットの違いだけを出す。無視する設定があっても隠さない", async () => {
+    const link = (hash: string) =>
+      git(repo, ["update-index", "--add", "--cacheinfo", `160000,${hash.repeat(40)},sub`]);
+    await writeFile(file(".gitmodules"), '[submodule "sub"]\n\tpath = sub\n\turl = x\n\tignore = all\n');
+    await git(repo, ["add", "."]);
+    await link("1");
+    await git(repo, ["commit", "-qm", "a"]);
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    await link("2");
+    await git(repo, ["commit", "-qm", "b"]);
+    const diff = await commitDiff(repo, base, await git(repo, ["rev-parse", "HEAD"]));
+    expect(only(diff.files)).toMatchObject({
+      path: "sub",
+      oldMode: "160000",
+      newMode: "160000",
+      lines: ["@@ -1 +1 @@", `-Subproject commit ${"1".repeat(40)}`, `+Subproject commit ${"2".repeat(40)}`],
+    });
+    expect(only(diff.files).oldSize).toBeUndefined();
+  });
+
+  test("バイナリは、中身を返さない", async () => {
+    const diff = await diffOf(
+      () => writeFile(file("b"), "x\0y"),
+      () => writeFile(file("b"), "x\0yz"),
+    );
+    expect(only(diff.files)).toMatchObject({ oldSize: 3, newSize: 4, omitted: "binary", lines: [] });
+    expect(only(diff.files).insertions).toBeUndefined();
+  });
+
+  test("同じコミットなら、変更はない", async () => {
+    const head = await git(repo, ["rev-parse", "HEAD"]);
+    expect(await commitDiff(repo, head, head)).toEqual({
+      base: head,
+      commit: head,
+      files: [],
+      totalFiles: 0,
+      insertions: 0,
+      deletions: 0,
+    });
+  });
+
+  test("sha256 のリポジトリでも読める", async () => {
+    repo = await tempDir("sha256");
+    await git(repo, ["init", "-q", "--object-format=sha256"]);
+    await git(repo, ["config", "user.name", "t"]);
+    await git(repo, ["config", "user.email", "t@example.com"]);
+    const diff = await diffOf(nothing, () => writeFile(file("a"), "a\n"));
+    expect(diff.commit).toHaveLength(64);
+    expect(only(diff.files).lines).toEqual(["@@ -0,0 +1 @@", "+a"]);
+  });
+});
+
+describe("信用できない名前と中身", () => {
+  test("改行・制御文字・見出しに似せた名前でも、ファイルを取り違えない", async () => {
+    const names = ["a\ndiff --git a/x b/x\n@@ -1 +1 @@\n+y", "b\t\u001b[31m\u202e", 'c "q" \\', ":colon"];
+    const diff = await diffOf(nothing, async () => {
+      for (const [i, name] of names.entries()) {
+        await mkdir(path.dirname(file(name)), { recursive: true });
+        await writeFile(file(name), `${i}\n`);
+      }
+    });
+    const byPath = new Map(diff.files.map((f) => [f.path, f.lines.at(-1)]));
+    for (const [i, name] of names.entries()) expect(byPath.get(name)).toBe(`+${i}`);
+    expect(diff.files).toHaveLength(names.length);
+  });
+
+  test("UTF-8 でない名前と中身は、バイトが分かる形にする", async () => {
+    const diff = await diffOf(
+      () => writeFile(file("t"), Buffer.from("\x80\n", "latin1")),
+      async () => {
+        await writeFile(file("t"), Buffer.from("\x81\n", "latin1"));
+        await writeFile(Buffer.concat([Buffer.from(`${repo}/`), Buffer.from([0x7a, 0xff])]), "z\n");
+      },
+    );
+    expect(diff.files.map((f) => f.path)).toEqual(["t", "z\\xff"]);
+    expect(diff.files[0]?.lines.slice(1)).toEqual(["-\\x80", "+\\x81"]);
+  });
+
+  test("見出しや、ほかのファイルの始まりに似せた中身でも、取り違えない", async () => {
+    const text = "-- a/x\n++ b/x\ndiff --git a/x b/x\nindex 1..2\nBinary files a and b differ\n@@ -1 +1 @@\n";
+    const diff = await diffOf(
+      () => writeFile(file("a"), text),
+      () => writeFile(file("b"), "b\n").then(() => rm(file("a"))),
+    );
+    expect(diff.files[0]?.lines.slice(1)).toEqual(
+      text
+        .trimEnd()
+        .split("\n")
+        .map((l) => `-${l}`),
+    );
+    expect(diff.files[1]?.lines).toEqual(["@@ -0,0 +1 @@", "+b"]);
+  });
+
+  test("リポジトリの設定・属性・環境変数にある、外部のプログラムを動かさない", async () => {
+    const marks = await tempDir("marks");
+    const evil = path.join(marks, "evil.sh");
+    await writeFile(evil, `#!/bin/sh\necho "$0 $*" >> ${marks}/ran\ncat "$1" 2>/dev/null\n`, { mode: 0o755 });
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    await writeFile(file("a.txt"), "a\n");
+    await writeFile(file(".gitattributes"), "* diff=evil filter=evil\n");
+    const head = await commit();
+    for (const key of [
+      "diff.external",
+      "diff.evil.command",
+      "diff.evil.textconv",
+      "filter.evil.clean",
+      "filter.evil.smudge",
+      "filter.evil.process",
+      "core.fsmonitor",
+      "core.pager",
+      "pager.diff-tree",
+      "core.sshCommand",
+    ]) {
+      await git(repo, ["config", key, evil]);
+    }
+    await git(repo, ["config", "core.hooksPath", marks]);
+    await writeFile(file(".git/info/attributes"), "* diff=evil filter=evil\n");
+    vi.stubEnv("GIT_EXTERNAL_DIFF", evil);
+    vi.stubEnv("GIT_PAGER", evil);
+    vi.stubEnv("GIT_TRACE", path.join(marks, "trace"));
+    // このリポジトリの設定が、ふつうの git diff では本当に動くこと
+    spawnSync("git", ["--no-pager", "diff", base, head], { cwd: repo });
+    expect(existsSync(path.join(marks, "ran"))).toBe(true);
+    await rm(path.join(marks, "ran"));
+    await rm(path.join(marks, "trace"), { force: true });
+
+    const diff = await commitDiff(repo, base, head);
+    expect(diff.files.map((f) => f.path)).toEqual([".gitattributes", "a.txt"]);
+    expect(diff.files[1]?.lines).toEqual(["@@ -0,0 +1 @@", "+a"]);
+    // 場所を調べるための rev-parse だけは、ふつうの環境で動く
+    expect(existsSync(path.join(marks, "ran"))).toBe(false);
+  });
+
+  test("属性や置き換えで、変更を隠せない", async () => {
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    await writeFile(file("a.txt"), "bad\n");
+    await writeFile(file(".gitattributes"), "* -diff\n");
+    const head = await commit();
+    await writeFile(file(".git/info/attributes"), "* -diff\n");
+    await git(repo, ["replace", head, base]);
+    const diff = await commitDiff(repo, base, head);
+    expect(diff.files.find((f) => f.path === "a.txt")?.lines).toEqual(["@@ -0,0 +1 @@", "+bad"]);
+  });
+
+  test("オブジェクトが足りなくても、取り寄せない", async () => {
+    const diff = async () => commitDiff(repo, base, head);
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    await writeFile(file("a.txt"), "lost\n");
+    const head = await commit();
+    const blob = await git(repo, ["rev-parse", "HEAD:a.txt"]);
+    const origin = await tempDir("origin");
+    await git(repo, ["clone", "-q", "--bare", repo, origin]);
+    await git(origin, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    await git(repo, ["config", "remote.origin.url", origin]);
+    await git(repo, ["config", "remote.origin.promisor", "true"]);
+    await git(repo, ["config", "extensions.partialClone", "origin"]);
+    const object = file(`.git/objects/${blob.slice(0, 2)}/${blob.slice(2)}`);
+    await rm(object);
+    await expect(diff()).rejects.toThrow(MissingCommitError);
+    expect(existsSync(object)).toBe(false);
+    // ふつうの git なら、ここで取り寄せる
+    expect(await git(repo, ["cat-file", "-p", blob])).toBe("lost");
+  });
+});
+
+describe("コミットがないとき", () => {
+  test("リポジトリにないコミットと、コミットでないものは、専用の例外にする", async () => {
+    const head = await git(repo, ["rev-parse", "HEAD"]);
+    const tree = await git(repo, ["rev-parse", "HEAD^{tree}"]);
+    for (const other of [
+      "1".repeat(40),
+      tree,
+      "",
+      "HEAD",
+      "--output=/tmp/x",
+      head.slice(0, 12),
+      `${head}\n`,
+    ]) {
+      await expect(commitDiff(repo, head, other)).rejects.toThrow(MissingCommitError);
+      await expect(commitDiff(repo, other, head)).rejects.toThrow(MissingCommitError);
+    }
+  });
+});
+
+describe("上限", () => {
+  const lines = (n: number, text = "x") => Array.from({ length: n }, (_, i) => `${text}${i}\n`).join("");
+
+  test("1 つのファイルの上限を超えたら、残りの行数を伝え、次のファイルは出す", async () => {
+    const diff = await diffOf(
+      nothing,
+      async () => {
+        await writeFile(file("a"), lines(100));
+        await writeFile(file("b"), "b\n");
+      },
+      { fileLines: 10 },
+    );
+    expect(diff.files[0]).toMatchObject({ omitted: "file-limit", omittedLines: 91, insertions: 100 });
+    expect(diff.files[0]?.lines).toHaveLength(10);
+    expect(diff.files[1]).toMatchObject({ lines: ["@@ -0,0 +1 @@", "+b"] });
+    expect(diff.files[1]?.omitted).toBeUndefined();
+  });
+
+  test("長い行は、文字の途中で切らずに、残りのバイト数を伝える", async () => {
+    const diff = await diffOf(nothing, () => writeFile(file("a"), `${"あ".repeat(100)}\nshort\n`), {
+      lineBytes: 10,
+    });
+    expect(only(diff.files).lines).toEqual(["@@ -0,0 +1,", "+あああ", "+short"]);
+    expect(only(diff.files).cutLines).toContainEqual([1, 291]);
+  });
+
+  test.each<[string, Partial<DiffLimits>]>([
+    ["行数", { totalLines: 15 }],
+    ["バイト数", { totalBytes: 80 }],
+  ])("全体の%sの上限を超えたら、出していないファイルが分かる", async (_, limits) => {
+    const diff = await diffOf(
+      nothing,
+      async () => {
+        for (const name of ["a", "b", "c"]) await writeFile(file(name), lines(10));
+        await writeFile(file("d.bin"), "\0");
+        await writeFile(file("e"), "");
+      },
+      limits,
+    );
+    expect(diff.files.map((f) => f.omitted)).toEqual([
+      undefined,
+      "total-limit",
+      "total-limit",
+      "binary",
+      undefined,
+    ]);
+    expect(diff.files[2]?.lines).toEqual([]);
+    // 行数は、出していないファイルでも分かる
+    expect(diff.files[2]?.insertions).toBe(10);
+    expect(diff).toMatchObject({ totalFiles: 5, insertions: 30 });
+  });
+
+  test("ファイルが多すぎれば、数だけを伝える", async () => {
+    const diff = await diffOf(
+      nothing,
+      async () => {
+        for (const name of ["a", "b", "c"]) await writeFile(file(name), "x\n");
+      },
+      { files: 2 },
+    );
+    expect(diff.files.map((f) => f.lines.length)).toEqual([2, 2]);
+    expect(diff).toMatchObject({ totalFiles: 3, insertions: 3 });
+  });
+
+  test("一覧が大きすぎれば、受け取れたところまでを返し、最後までではないと伝える", async () => {
+    const diff = await diffOf(
+      nothing,
+      async () => {
+        for (let i = 0; i < 2000; i++) await writeFile(file(`f${i}`), "");
+      },
+      { listBytes: 5000 },
+    );
+    expect(diff.incompleteList).toBe(true);
+    expect(diff.totalFiles).toBeGreaterThan(0);
+    expect(diff.totalFiles).toBeLessThan(2000);
+  });
+
+  test("大きいファイルは、読み込まずに、そう伝える", async () => {
+    const diff = await diffOf(
+      () => writeFile(file("a"), lines(10)),
+      () => writeFile(file("a"), lines(500)),
+      { blobBytes: 1000 },
+    );
+    expect(only(diff.files)).toMatchObject({ omitted: "too-large", lines: [], newSize: 2390 });
+  });
+
+  test("時間が足りなければ、止めて、そう伝える。git も一時的な場所も残さない", async () => {
+    const left = async () => (await readdir(tmpdir())).filter((n) => n.startsWith("kantoku-diff-")).length;
+    const bin = await tempDir("bin");
+    // diff-tree -p だけを、終わらない git にする
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    await writeFile(
+      path.join(bin, "git"),
+      `#!/bin/sh\ncase " $* " in *" -p "*) echo $$ > ${bin}/pid; exec sleep 60;; esac\nexec ${real} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const base = await git(repo, ["rev-parse", "HEAD"]);
+    await writeFile(file("a"), "a\n");
+    const head = await commit();
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+    const before = await left();
+    const diff = await commitDiff(repo, base, head, { limits: { timeMs: 1500 } });
+    expect(only(diff.files)).toMatchObject({ path: "a", insertions: 1, omitted: "time", lines: [] });
+    const pid = Number(execFileSync("cat", [path.join(bin, "pid")], { encoding: "utf8" }));
+    expect(existsSync(`/proc/${pid}/cmdline`)).toBe(false);
+    expect(await left()).toBeLessThanOrEqual(before);
+  });
+
+  test("呼び出し側が中断したら、すぐにやめる", async () => {
+    const head = await git(repo, ["rev-parse", "HEAD"]);
+    const controller = new AbortController();
+    const running = commitDiff(repo, head, head, { signal: controller.signal });
+    controller.abort(new Error("もう要らない"));
+    await expect(running).rejects.toThrow("もう要らない");
+  });
+});

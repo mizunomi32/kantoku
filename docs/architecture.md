@@ -137,6 +137,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
 | `config.ts`       | タスクファイル（YAML）を zod で検証し、既定値を埋めて `RunConfig` にする                      |
 | `process.ts`      | プロセスをプロセスグループで起動し、ログの書き出し・JSON 行の収集・時間切れと中断の処理を行う |
 | `git.ts`          | worktree の作成と削除、自動コミット、差分の集計、`.git/info/exclude` への追加                 |
+| `diff.ts`         | 2 つのコミットの差分を、上限を付けて、リポジトリの設定の影響を受けずに読む                    |
 | `branch.ts`       | 試行のあとに作業をコミットし、タスクのブランチに入っていることを確かめて、差分を数える        |
 | `worktree.ts`     | worktree の一覧と、片付けてよいかを決めるための様子（登録、ロック、`.git`）の確認             |
 | `identity.ts`     | プロセスを pid 以外でも見分ける値と、実行を動かしていたプロセスがもういないと言えるかの判断   |
@@ -337,7 +338,7 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 照合: 示されたトークンと 2 つのトークンは、それぞれハッシュをとってから `timingSafeEqual` で比べる。片方が合っても、参照用のトークンがなくても、必ず両方と比べるので、どちらに近かったかは時間から分からない。どちらとも合わなければ、種類を区別せず 401 `unauthorized`
   - `ApiDeps.readToken` は省略できる。省略するか空文字なら、参照用のトークンは使えない（空のトークンを示されても合わない）。`token` と同じ値にすると `createApp` が例外を投げる
   - `GET /api/health` は `{ ok, scope, idempotencyKey, version, repo, pid }` を返す。`scope` は示したトークンの種類で、`"full"` か `"read"`。参照用のトークンにも `repo` と `pid` を返す（`repo` は実行の記録からも分かり、`pid` だけでは何もできないので、隠しても守れるものがない）
-- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`forbidden`（403、参照用のトークンで `GET` と `HEAD` 以外を呼んだ）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`idempotency_key_reused`（422）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）、SSE の同時接続数の上限を超えると `too_many_streams`（429）を返す。daemon が起動の途中（前の実行の片付け）で失敗すると、待たせていた要求に、認証の前に `daemon_start_failed`（503）を返す
+- エラーはすべて `{ error: { code, message } }`。主な `code` は `unauthorized`（401）、`forbidden`（403、参照用のトークンで `GET` と `HEAD` 以外を呼んだ）、`invalid_request`（400）、`run_not_found` / `task_not_found` / `attempt_not_found` / `log_not_found` / `not_found`（404）、`internal_error`（500）。実行の投入・取り消しとイベントでは、ほかに `invalid_config` / `repo_mismatch`（400）、`run_not_running` / `run_not_managed`（409）、`idempotency_key_reused`（422）、`payload_too_large`（413）、SSE を `HEAD` で呼ぶと `method_not_allowed`（405）、`daemon_stopping`（503）、SSE の同時接続数の上限を超えると `too_many_streams`（429）を返す。差分では、`commit_not_recorded`（404）、`commit_gone`（410）、`too_many_diffs`（429）を返す。daemon が起動の途中（前の実行の片付け）で失敗すると、待たせていた要求に、認証の前に `daemon_start_failed`（503）を返す
 - `GET /api/runs?limit=` の `limit` は 1〜200（既定 20）。一覧の 1 件には、状態・開始と終了・タスクファイル・タスクの数・成功した数がある
 - `AppType` を公開しているので、CLI や Web UI は `hono/client` の `hc<AppType>()` で型付きで呼べる
 - 実行の投入: `POST /api/runs`
@@ -375,6 +376,13 @@ Web UI と役割が重なるため、MVP には入れない。フェーズ 1 の
   - 15 秒ごとにコメント行（`: keep-alive`）を送って接続を保つ。切断されたら購読を外す。実行が終わっても接続は閉じない（クライアントが `run.finished` を見て閉じる）
   - daemon が止まるときは、止めた実行の `run.finished` までを送ってから `event: end`（`data: { seq }`）を送って閉じる。daemon は、実行を止め終えてから EventHub を閉じ（`close`）、応答を終えた接続から閉じていく。送り終えていない接続は 1 秒（`closeGraceMs`）まで待って切るので、読むのが遅い接続は `end` を受け取れずに切られることがある
   - `HEAD` は 405 `method_not_allowed`（本文を読まない要求で購読を始めると、閉じられずに残るため）。ログの追従（`?follow=1`）も同じ
+- 差分: `GET /api/runs/:runId/tasks/:taskId/diff`。実行の開始点（`baseCommit`）とタスクの記録にあるコミット（`commit`）を比べて、`{ diff }`（core の `CommitDiff`）を返す。要求の値は記録を探すのにだけ使い、git に渡すのは記録にある完全なハッシュだけ
+  - コミットの中身も、`.gitattributes` やリポジトリの設定も、エージェントが書ける。外部の差分コマンド、textconv、フィルター、フック、fsmonitor、属性、`git replace` を 1 つずつ打ち消す代わりに、空の `.git` を一時的に作り、`GIT_OBJECT_DIRECTORY` でオブジェクトだけを借りて `git diff-tree` を動かす（`commitDiff`）。partial clone で足りないオブジェクトも取り寄せない。worktree と submodule の中は読まない。submodule の変更は、コミットの違いとして返す
+  - ファイルの一覧は `--raw --numstat -z` から読み、パッチは同じ順に割り当てる。`index` の行のハッシュが一覧と違えば失敗にし、別のファイルの中身を見せない。UTF-8 でないパスと行は、ASCII でないバイトを `\xNN` にする
+  - 上限（`DEFAULT_DIFF_LIMITS`）: 全体で 15 秒、1000 ファイル、4 万行、2 MiB。1 つのファイルで 5000 行、512 KiB。1 行で 2000 バイト。5 MiB より大きいファイルは中身を読まない（そのときの名前の変更は、中身が同じものだけを見つける）。パッチは届いた順に読み、上限に達したら自分の起動した git だけを止める
+  - 省いたことは必ず分かる。ファイルごとの `omitted`（`binary` / `too-large` / `file-limit` / `total-limit` / `time`）、切った行の `cutLines`、返していないファイルがあれば `files` の数より大きい `totalFiles`、数え終えていなければ `incompleteList`。時間切れでも、一覧まで読めていれば 200 で返す
+  - 同時に作るのは、全体で 3 つ、参照用のトークンで 2 つまで。応答を渡し終えるまで数え、超えた要求は 429 `too_many_diffs`。相手が切れたら git を止める
+  - コミットか、その中のファイルがリポジトリになければ 410 `commit_gone`（`kantoku clean --delete-branches` のあとに `git gc` で消えたときなど）
 - ログ: `GET /api/runs/:runId/tasks/:taskId/attempts/:attempt/log?kind=agent|verify&offset=`
   - `offset` バイト目から最大 1 MiB を `text/plain` で返す。次に読む位置を `X-Log-Offset`、ファイルの大きさを `X-Log-Size` で返す
   - ログの状態を `X-Log-State` で返す。`complete`（完全）、`incomplete`（書き込みに失敗し、欠けたかもしれない）、`cut`（出力を読むのを打ち切ったところまで）、`unknown`（記録がなく、分からない）のどれか。動いている途中の試行でも、`unknown` とは限らない。`unknown` なのは、そのログの書き出しを終えるか、欠けたと分かるまでの間で、エージェントが終わって検証に進んだ試行のエージェントのログには、もう状態が付いている。途中で親が落ちた試行は、落ちる前に記録した状態があればそれを返す。`complete` は書き出しを終えたあとにだけ付くので、`X-Log-State: complete` で `X-Log-Offset` が `X-Log-Size` に届いていれば、ログを最後まで欠けずに読めている。理由は試行の記録（`GET /api/runs/:runId` の `agentLog` / `verifyLog` の `reason`）にある
