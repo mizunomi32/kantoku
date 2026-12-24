@@ -128,6 +128,16 @@ describe("git", () => {
     await expect(repoRoot(notRepo)).rejects.toBeInstanceOf(GitError);
   });
 
+  test("コミットがまだないリポジトリでは、何をすればよいかを伝える", async () => {
+    const empty = await tempDir("empty");
+    await git(empty, ["init", "-q"]);
+    const error = await resolveCommit(empty, "HEAD").catch((e) => e);
+    expect(error).toBeInstanceOf(GitError);
+    expect(error.message).toMatch(/コミットがまだありません.*最初のコミットを作って/);
+    // ほかの失敗は、git の文のまま伝える
+    await expect(resolveCommit(await tempDir("nogit"), "HEAD")).rejects.toThrow("not a git repository");
+  });
+
   test("ref がオプションに見えても、オプションとして扱わない", async () => {
     await expect(resolveCommit(repo, "--output=/tmp/x")).rejects.toBeInstanceOf(GitError);
   });

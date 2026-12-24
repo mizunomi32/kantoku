@@ -109,7 +109,18 @@ export async function repoRoot(dir: string): Promise<string> {
 }
 
 export async function resolveCommit(repo: string, ref: string): Promise<string> {
-  return git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
+  try {
+    return await git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
+  } catch (e) {
+    // git init をしただけのリポジトリ。git の文 (Needed a single revision) からは分からない
+    if (ref === "HEAD" && e instanceof GitError && e.stderr.includes("Needed a single revision")) {
+      throw new GitError(
+        "リポジトリにコミットがまだありません。worktree の起点にするので、最初のコミットを作ってから、もう一度実行してください",
+        { stderr: e.stderr, ...(e.exitCode !== undefined ? { exitCode: e.exitCode } : {}), cause: e },
+      );
+    }
+    throw e;
+  }
 }
 
 /** entry を .git/info/exclude に追加する。リポジトリで管理しているファイルは変更しない */
