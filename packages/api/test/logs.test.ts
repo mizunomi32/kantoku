@@ -484,6 +484,7 @@ describe("追従のエラーと範囲外の位置", () => {
     const errors: unknown[] = [];
     let calls = 0;
     const flaky = {
+      storedConfig: () => undefined,
       listRuns: () => [],
       getRun: (id: string) => {
         // ルートでの確認は通し、追従の中で失敗させる
@@ -516,6 +517,7 @@ describe("追従のエラーと範囲外の位置", () => {
     const file = await writeLog("0");
     let cycles = 0;
     const counting = {
+      storedConfig: () => undefined,
       listRuns: () => [],
       getRun: (id: string) => {
         cycles++;
@@ -552,6 +554,7 @@ describe("追従のエラーと範囲外の位置", () => {
     await writeLog("x\n");
     let calls = 0;
     const flaky = {
+      storedConfig: () => undefined,
       listRuns: () => [],
       getRun: (id: string) => {
         if (++calls > 1) throw new Error("database is locked");

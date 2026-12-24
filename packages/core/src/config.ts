@@ -253,7 +253,7 @@ const StoredConfig = z
   });
 
 /** 値を JSON にしたときの、およその文字数 (エスケープで増える分は数えない)。limit を超えたら、数えるのをやめる */
-function roughSize(value: unknown, limit: number): number {
+export function roughSize(value: unknown, limit: number): number {
   if (typeof value === "string") return value.length + 3;
   if (typeof value !== "object" || value === null) return 8;
   let size = 2;

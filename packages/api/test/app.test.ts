@@ -138,6 +138,7 @@ describe("ルート", () => {
       token: TOKEN,
       info,
       store: {
+        storedConfig: () => undefined,
         listRuns: () => {
           throw new Error("db is gone");
         },
@@ -158,6 +159,7 @@ describe("ルート", () => {
       token: TOKEN,
       info,
       store: {
+        storedConfig: () => undefined,
         listRuns: () => {
           throw new HTTPException(418, { res: new Response("teapot", { status: 418 }) });
         },
@@ -182,7 +184,7 @@ describe("ルート", () => {
       ...idle,
       token: TOKEN,
       info,
-      store: { listRuns: () => [], getRun: () => run as never },
+      store: { storedConfig: () => undefined, listRuns: () => [], getRun: () => run as never },
       logError: (e) => errors.push(e),
     });
     const res = await broken.request("/api/runs/x", { headers: auth });
@@ -198,6 +200,7 @@ describe("ルート", () => {
       token: TOKEN,
       info,
       store: {
+        storedConfig: () => undefined,
         listRuns: () => {
           throw new HTTPException(409, { message: "internal detail" });
         },
@@ -231,6 +234,7 @@ describe("ルート", () => {
       token: TOKEN,
       info,
       store: {
+        storedConfig: () => undefined,
         listRuns: () => {
           throw new Error("db is gone");
         },
