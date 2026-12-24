@@ -139,7 +139,45 @@ describe("git", () => {
     // コミットはあるのに、オブジェクトが失われている。git は、コミットがないときと同じ文で失敗する
     const head = await git(repo, ["rev-parse", "HEAD"]);
     await rm(path.join(repo, ".git", "objects", head.slice(0, 2), head.slice(2)));
-    await expect(resolveCommit(repo, "HEAD")).rejects.toThrow("Needed a single revision");
+    for (const ref of ["HEAD", "main"]) {
+      await expect(resolveCommit(repo, ref)).rejects.toThrow("Needed a single revision");
+    }
+  });
+
+  test("コミットがまだないリポジトリでは、base に書いた名前でも、何をすればよいかを伝える", async () => {
+    const empty = await tempDir("empty");
+    await git(empty, ["init", "-q", "-b", "main"]);
+    const messageOf = (ref: string) => resolveCommit(empty, ref).catch((e: Error) => e.message);
+    for (const ref of ["@", "main", "heads/main", "refs/heads/main"]) {
+      expect(await messageOf(ref)).toMatch(
+        /^リポジトリにコミットがまだありません.*もう一度実行してください$/,
+      );
+    }
+    // 最初のコミットを作っても、base の名前が違うままなら、また失敗する
+    expect(await messageOf("develop")).toMatch(
+      /^リポジトリにコミットがまだありません.*いまのブランチは main で、base の develop とは違います/,
+    );
+  });
+
+  test("コミットのあるリポジトリの、まだコミットのないブランチでは、ブランチにないと伝える", async () => {
+    await git(repo, ["switch", "-q", "--orphan", "fresh"]);
+    for (const ref of ["HEAD", "fresh"]) {
+      const message = await resolveCommit(repo, ref).catch((e: Error) => e.message);
+      expect(message).toMatch(/^ブランチ fresh にコミットがまだありません.*base/);
+    }
+    // ほかの名前が見つからないのは、いまのブランチとは関係がない
+    await expect(resolveCommit(repo, "nope")).rejects.toThrow("Needed a single revision");
+    expect(await resolveCommit(repo, "main")).toMatch(/^[0-9a-f]{40}$/);
+    // ほかのブランチのコミットが失われている
+    await writeFile(path.join(repo, ".git", "refs", "heads", "main"), `${"1".repeat(40)}\n`);
+    await expect(resolveCommit(repo, "main")).rejects.toThrow("Needed a single revision");
+  });
+
+  test("ブランチのファイルが壊れているのを、コミットがまだないことにしない", async () => {
+    await writeFile(path.join(repo, ".git", "refs", "heads", "main"), "");
+    for (const ref of ["HEAD", "main"]) {
+      await expect(resolveCommit(repo, ref)).rejects.toThrow("Needed a single revision");
+    }
   });
 
   test("ref がオプションに見えても、オプションとして扱わない", async () => {

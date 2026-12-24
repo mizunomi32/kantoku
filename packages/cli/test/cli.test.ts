@@ -104,8 +104,20 @@ describe("run", () => {
     const res = await cli(repo, "run", "kantoku.yaml", "--dry-run", "-j", "5");
     expect(res.code).toBe(0);
     expect(res.stdout).toContain("並列数: 5");
+    expect(res.stdout).toMatch(/ベース: HEAD @ [0-9a-f]{8}\n/);
     expect(res.stdout).toMatch(/alpha\s+command/);
     expect(await exists(path.join(repo, ".kantoku"))).toBe(false);
+  });
+
+  test("--dry-run でも、ベースのコミットがなければ、動かすときと同じ理由で断る", async () => {
+    const empty = await tempDir("cli-empty");
+    await git(empty, ["init", "-q", "-b", "main"]);
+    await writeFile(path.join(empty, "kantoku.yaml"), `base: main\n${TWO_TASKS}`);
+    const dry = await cli(empty, "run", "kantoku.yaml", "--dry-run");
+    expect(dry).toMatchObject({ code: 1, stdout: "" });
+    expect(dry.stderr).toContain("エラー: リポジトリにコミットがまだありません");
+    expect((await cli(empty, "run", "kantoku.yaml")).stderr).toBe(dry.stderr);
+    expect(await exists(path.join(empty, ".kantoku"))).toBe(false);
   });
 
   test("タスクを実行して結果を表示し、status・list・clean で扱える", async () => {

@@ -16,6 +16,7 @@ import {
   type RunSummary,
   readTaskFile,
   repoRoot,
+  resolveCommit,
   runTasks,
   Store,
   VERSION,
@@ -240,13 +241,13 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
     allowRoot ? undefined : rootRefusal(places, argv, io.user);
 
   /** --dry-run の表示 */
-  const showPlan = (config: RunConfig, base = config.base) => {
+  const showPlan = (config: RunConfig, baseCommit: string) => {
     const rows = [["タスク", "エージェント", "検証", "再試行", "時間上限"]];
     for (const t of config.tasks) {
       rows.push([t.id, t.agent, t.verify ?? "-", String(t.retries), `${t.timeoutMinutes} 分`]);
     }
     out(
-      `リポジトリ: ${sanitizeLine(config.repo)}\nベース: ${sanitizeLine(base)}\n並列数: ${config.concurrency}\n\n`,
+      `リポジトリ: ${sanitizeLine(config.repo)}\nベース: ${sanitizeLine(config.base)} @ ${baseCommit.slice(0, 8)}\n並列数: ${config.concurrency}\n\n`,
     );
     out(`${formatTable(rows)}\n`);
     return 0;
@@ -340,7 +341,11 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
       const config = parseConfig(text, path.dirname(file));
       if (concurrency) config.concurrency = concurrency;
 
-      if (values["dry-run"]) return showPlan(config);
+      if (values["dry-run"]) {
+        // 動かすときに断られるものを、計画だけ見て「動く」と思わせない
+        const baseCommit = await resolveCommit(await repoRoot(config.repo), config.base);
+        return showPlan(config, baseCommit);
+      }
       return launch(
         config,
         { taskFile: file },
@@ -373,7 +378,7 @@ async function dispatch(argv: string[], io: Io): Promise<number> {
           return 0;
         }
         const { config, ...plan } = await planRerun(store, repo, record.id, tasks);
-        if (values["dry-run"]) return showPlan(config, `${config.base} @ ${plan.baseCommit.slice(0, 8)}`);
+        if (values["dry-run"]) return showPlan(config, plan.baseCommit);
         // daemon に送り直しても別の実行を選ばないよう、実行 ID もタスクも、ここで決めたものを送る
         return await launch(config, plan, {
           kind: "rerun",
