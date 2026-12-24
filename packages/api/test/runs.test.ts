@@ -300,7 +300,9 @@ describe("GET /api/runs/:runId/config", () => {
     addRun("run-1", "completed", config);
     const { status, body } = await get("run-1");
     expect(status).toBe(200);
-    expect(body.config).toMatch(/^# 実行 run-1 の記録から.*コメント.*-j.*\n\nrepo: \/repo\n/s);
+    expect(body.config).toMatch(
+      /^# 実行 run-1 の記録から.*この実行で動かしたタスクだけ.*コメント.*-j.*\n\nrepo: \/repo\n/s,
+    );
     await post({ config: body.config });
     expect(submitted[0]?.config).toEqual(store.storedConfig("run-1", "/repo"));
     expect(submitted[0]?.config).toMatchObject({ concurrency: 7, tasks: [{ id: "a", prompt: "やって" }] });

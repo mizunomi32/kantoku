@@ -471,7 +471,8 @@ h4 {
   overflow-wrap: anywhere;
 }
 
-.actions:focus {
+.actions:focus,
+.from-run:focus {
   outline: none;
 }
 

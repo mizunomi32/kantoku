@@ -43,7 +43,12 @@ const newRunRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/new",
   validateSearch: parseNewRunSearch,
-  component: () => <NewRunPage from={parseNewRunSearch({ ...newRunRoute.useSearch() }).from} />,
+  component: () => {
+    // useSearch は、validateSearch が除いた値も返す。読めない from を、黙って無視しないために使う
+    const search: Record<string, unknown> = { ...newRunRoute.useSearch() };
+    const { from } = parseNewRunSearch(search);
+    return <NewRunPage from={from} badFrom={from === undefined && search.from !== undefined} />;
+  },
 });
 const runRoute = createRoute({
   getParentRoute: () => rootRoute,

@@ -1,7 +1,7 @@
 import { sanitize, sanitizeLine } from "@kantoku/shared";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type SubmitContent, submitBody, submits } from "../api/actions.ts";
 import { healthQuery, runConfigQuery } from "../api/client.ts";
 import { ApiFailure } from "../api/request.ts";
@@ -41,7 +41,14 @@ export const parseNewRunSearch = ({ from }: Record<string, unknown>): NewRunSear
   typeof from === "string" && from !== "" ? { from } : {};
 
 /** タスクファイルを書くか貼り付けて、実行を始める画面 */
-export function NewRunPage({ from }: { from?: string | undefined }) {
+export function NewRunPage({
+  from,
+  badFrom = false,
+}: {
+  from?: string | undefined;
+  /** URL に from があるのに、実行 ID として読めない */
+  badFrom?: boolean;
+}) {
   const { data: health, error, refetch } = useQuery(healthQuery);
   return (
     <Page title="新しい実行">
@@ -54,6 +61,15 @@ export function NewRunPage({ from }: { from?: string | undefined }) {
         ) : (
           <Loading />
         ))}
+      {badFrom && (
+        <div className="notice notice-bad" role="alert">
+          <p className="notice-title">リンクが正しくありません</p>
+          <p>
+            元にする実行の ID を、URL の <code>from</code>{" "}
+            から読み取れませんでした。実行の画面の「この内容を元に書く」から開き直してください。
+          </p>
+        </div>
+      )}
       {health && (
         <NewRun key={health.repo} repo={health.repo} readOnly={health.scope === "read"} from={from} />
       )}
@@ -88,11 +104,28 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
   /** 元の実行の内容を扱い終えた。読み直したときに、もう一度入れようとしないよう、URL からも消す */
   const settle = (runId?: string) => {
     setFilledFrom(runId);
-    if (runId !== undefined) setProblem(undefined);
+    setTouched(false);
     void navigate({ to: "/new", search: {}, replace: true });
   };
 
-  const edit = (change: Partial<Draft>) => editDraft(repo, change);
+  /** 利用者が内容に触ったか。触ったあとは、空でも、前の実行の内容を勝手には入れない */
+  const [touched, setTouched] = useState(false);
+  /** この画面で最後に入力した内容 */
+  const typed = useRef(draft);
+  const type = (change: Partial<Draft>) => {
+    setTouched(true);
+    typed.current = { ...draft, ...change };
+    editDraft(repo, change);
+  };
+  // 入力のほかで内容が替わったら (前の実行、ほかのタブ、消したとき)、前の内容についての間違いは当てはまらない。
+  // 結果の分からない要求は、始まっているかもしれないので残す
+  useEffect(() => {
+    const { config, concurrency } = typed.current;
+    if (draft.config === config && draft.concurrency === concurrency) return;
+    typed.current = draft;
+    setProblem(undefined);
+    if (submits.get(repo).kind === "refused") submits.forget(repo);
+  }, [draft, repo]);
   const reject = (field: "config" | "concurrency", message: string) => {
     submits.forget(repo);
     setProblem({ field, message });
@@ -136,17 +169,19 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
             ask();
           }}
         >
-          {from !== undefined && (
+          {/* 送っている間は待つ。いまの内容の結果が、替えたあとの内容のものに見えないように */}
+          {from !== undefined && !sending && (
             <FromRun
               key={from}
               runId={from}
               draft={draft}
+              touched={touched}
               onFill={(config) => {
-                edit({ config, concurrency: "" });
+                editDraft(repo, { config, concurrency: "" });
                 settle(from);
               }}
               onKeep={() => settle()}
-              onChosen={() => configInput.current?.focus()}
+              onLeave={() => configInput.current?.focus()}
             />
           )}
           <label htmlFor={`${id}-config`}>タスクファイル（YAML）</label>
@@ -162,7 +197,7 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
             value={draft.config}
             aria-invalid={invalid("config")}
             aria-describedby={`${invalid("config") ? `${problemId} ` : ""}${id}-hint`}
-            onChange={(e) => edit({ config: e.target.value })}
+            onChange={(e) => type({ config: e.target.value })}
           />
           <div id={`${id}-hint`} className="hint">
             <p>
@@ -187,6 +222,7 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
             <OtherDraft
               other={other}
               onTake={() => {
+                setTouched(true);
                 takeOther(repo);
                 configInput.current?.focus();
               }}
@@ -218,7 +254,7 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
             value={draft.concurrency}
             aria-invalid={invalid("concurrency")}
             aria-describedby={`${invalid("concurrency") ? `${problemId} ` : ""}${id}-concurrency-hint`}
-            onChange={(e) => edit({ concurrency: e.target.value })}
+            onChange={(e) => type({ concurrency: e.target.value })}
           />
           <p id={`${id}-concurrency-hint`} className="hint">
             1〜{MAX_CONCURRENCY}。入れると、タスクファイルの <code>concurrency</code> の代わりに使います
@@ -312,9 +348,8 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
             focusBack();
           }}
           onConfirm={() => {
-            edit({ config: "", concurrency: "" });
-            setProblem(undefined);
-            if (state.kind === "refused") submits.forget(repo);
+            setTouched(true);
+            editDraft(repo, { config: "", concurrency: "" });
           }}
         />
       )}
@@ -326,71 +361,99 @@ function NewRun({ repo, readOnly, from }: { repo: string; readOnly: boolean; fro
 function FromRun({
   runId,
   draft,
+  touched,
   onFill,
   onKeep,
-  onChosen,
+  onLeave,
 }: {
   runId: string;
   draft: Draft;
+  touched: boolean;
   onFill: (config: string) => void;
   onKeep: () => void;
-  /** 選ぶボタンを押した。ボタンは消えるので、フォーカスを移す */
-  onChosen: () => void;
+  /** フォーカスのあるまま消える。行き場をなくさないよう、移す */
+  onLeave: () => void;
 }) {
   const { data, error, refetch } = useQuery(runConfigQuery(runId));
   const config = data?.config;
-  const nothingToLose = (draft.config === "" || draft.config === config) && draft.concurrency === "";
+  const empty = draft.config === "" && draft.concurrency === "";
+  const same = draft.config === config && draft.concurrency === "";
+  const automatic = same || (empty && !touched);
   // 応答が届いたときに 1 度だけ入れる。onFill が URL を替えて、この部品を消す
   const fill = useRef(onFill);
   fill.current = onFill;
   useEffect(() => {
-    if (config !== undefined && nothingToLose) fill.current(config);
-  }, [config, nothingToLose]);
+    if (config !== undefined && automatic) fill.current(config);
+  }, [config, automatic]);
+  // 読み直すボタンは、読んでいる間は消える。フォーカスは、消えない入れ物で受ける
+  const container = useRef<HTMLDivElement>(null);
+  const leave = useRef(onLeave);
+  leave.current = onLeave;
+  useLayoutEffect(() => {
+    const element = container.current;
+    return () => {
+      if (element?.contains(document.activeElement)) leave.current();
+    };
+  }, []);
+  const retry = () => {
+    container.current?.focus({ preventScroll: true });
+    return refetch();
+  };
 
-  if (config === undefined) {
-    return error ? (
-      <ErrorNotice
-        title={`実行 ${sanitizeLine(runId)} の内容を読めませんでした`}
-        error={error}
-        {...(error instanceof ApiFailure && error.status < 500 ? {} : { onRetry: refetch })}
-      />
-    ) : (
-      <Loading>前の実行の内容を読み込んでいます</Loading>
-    );
-  }
-  if (nothingToLose) return null;
-  return (
-    <div className="notice notice-bad" role="alert">
-      <p className="notice-title">書きかけの内容があります</p>
-      <p>
-        実行 <ApiText>{runId}</ApiText> の内容に替えると、下の欄に書いてある内容は消え、元には戻せません。
-      </p>
-      <details>
-        <summary>前の実行の内容</summary>
-        <pre>
-          <ApiText multiline>{config}</ApiText>
-        </pre>
-      </details>
-      <div className="notice-buttons">
-        <button
-          type="button"
-          onClick={() => {
-            onKeep();
-            onChosen();
-          }}
-        >
-          書きかけの内容を残す
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            onFill(config);
-            onChosen();
-          }}
-        >
-          前の実行の内容に替える（書きかけの内容は消える）
-        </button>
+  const content = () => {
+    if (config === undefined) {
+      return error ? (
+        <ErrorNotice
+          title={`実行 ${sanitizeLine(runId)} の内容を読めませんでした`}
+          error={error}
+          {...(error instanceof ApiFailure && error.status < 500 ? {} : { onRetry: retry })}
+        />
+      ) : (
+        <Loading>前の実行の内容を読み込んでいます</Loading>
+      );
+    }
+    if (automatic) return null;
+    return (
+      <div className="notice notice-bad" role="alert">
+        <p className="notice-title">{empty ? "前の実行の内容を入れますか" : "書きかけの内容があります"}</p>
+        <p>
+          {empty ? "下の欄は、いまは空です。" : ""}実行 <ApiText>{runId}</ApiText>{" "}
+          {empty
+            ? "の内容を入れて、書き始められます。"
+            : "の内容に替えると、下の欄に書いてある内容は消え、元には戻せません。"}
+        </p>
+        <details>
+          <summary>前の実行の内容</summary>
+          <pre>
+            <ApiText multiline>{config}</ApiText>
+          </pre>
+        </details>
+        <div className="notice-buttons">
+          <button
+            type="button"
+            onClick={() => {
+              onKeep();
+              onLeave();
+            }}
+          >
+            {empty ? "入れずに書く" : "書きかけの内容を残す"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onFill(config);
+              onLeave();
+            }}
+          >
+            {empty ? "前の実行の内容を入れる" : "前の実行の内容に替える（書きかけの内容は消える）"}
+          </button>
+        </div>
       </div>
+    );
+  };
+  return (
+    <div ref={container} tabIndex={-1} className="from-run">
+      {content()}
     </div>
   );
 }
