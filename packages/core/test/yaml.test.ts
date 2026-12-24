@@ -66,6 +66,20 @@ describe("yaml の parse と、結果も断る文も同じ", () => {
   });
 });
 
+test("警告は初めの 100 件だけを出し、残りは数を伝える", () => {
+  const warned = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+  parseYaml("- !x 1\n".repeat(103));
+  expect(warned).toHaveBeenCalledTimes(101);
+  expect(warned.mock.lastCall?.[0]).toBe("YAML の警告は、ほかに 3 件あります");
+});
+
+test("読んだあとも、断ったあとも、エラーに呼び出しの履歴が付く", () => {
+  parseYaml("a: 1");
+  expect(new Error("x").stack).toContain("yaml.test.ts");
+  expect(() => parseYaml("a: 1\na: 2")).toThrow();
+  expect(new Error("x").stack).toContain("yaml.test.ts");
+});
+
 /**
  * 直す前は、どれも 30 秒を超えるか、終わらない。直したあとは 1〜3 秒。
  * 同期の処理は途中で止められないので、別のプロセスで動かして、時間が来たら止める

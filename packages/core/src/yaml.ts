@@ -107,6 +107,8 @@ export function parseYaml(text: string): unknown {
     ({ doc, failed } = compose(text, (i) => i === target || (i >= count && i < count + MAX_WARNINGS)));
   }
   for (const warning of doc.warnings.slice(0, MAX_WARNINGS)) process.emitWarning(warning);
+  const more = doc.warnings.length - MAX_WARNINGS;
+  if (more > 0) process.emitWarning(`YAML の警告は、ほかに ${more} 件あります`);
   const error = doc.errors[failed];
   if (error) throw error;
   linkAliases(doc);
