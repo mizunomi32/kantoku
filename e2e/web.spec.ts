@@ -120,6 +120,11 @@ test("低い画面でも、再実行の確認を開いてすぐ、費用の注�
   await expect.poll(() => runStatus(kantoku, runId)).toBe("completed");
   await page.goto(await kantoku.cli("web"));
   await page.getByRole("listitem").getByRole("link").click();
+  // 不合格のタスクの表示がある画面は、ここだけ
+  await expect(
+    page.locator("li").filter({ hasText: "second" }).getByText("検証失敗", { exact: true }),
+  ).toBeVisible();
+  await checkLooks(page);
   for (const viewport of [
     { width: 640, height: 360 },
     { width: 360, height: 640 },
