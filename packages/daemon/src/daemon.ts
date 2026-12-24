@@ -181,8 +181,10 @@ async function exposedRecords(repo: string): Promise<string | undefined> {
   );
   if ((mode & 0o001) === 0) return undefined;
   // 画面に出せない文字を含むなら、パスは写さない
-  const target = /\p{C}/u.test(dir) ? ".kantoku" : `'${dir.replaceAll("'", "'\\''")}'`;
-  return `注意: このマシンのほかの利用者が、実行の記録とログを読めるおそれがあります。自分だけにするなら: chmod 700 ${target}`;
+  const command = /\p{C}/u.test(dir)
+    ? "リポジトリの最上位で chmod 700 .kantoku"
+    : `chmod 700 '${dir.replaceAll("'", "'\\''")}'`;
+  return `注意: このマシンのほかの利用者が、実行の記録とログを読めるおそれがあります。自分だけにするなら: ${command}`;
 }
 
 /** ロックを取った daemon の起動。起動に成功したら、止め終わったときにロックを外す (失敗したときは呼び出し側が外す) */
