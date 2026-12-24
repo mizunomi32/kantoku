@@ -26,6 +26,8 @@ export type LogPhase =
 export interface LogSnapshot {
   phase: LogPhase;
   rows: LogRow[];
+  /** 続きを受け取り始めるのを待っている。書いてある分が、まだ届いていないかもしれない */
+  waiting: boolean;
   /** 持っている範囲より前にあるバイト数 */
   earlierBytes: number;
   /** 持っている範囲より後ろに、読んでいない部分がある (held のときは、あるかもしれない) */
@@ -53,6 +55,8 @@ export class LogFeed {
   #reading: LogSnapshot["reading"];
   #readError: LogSnapshot["readError"];
   #atEnd = true;
+  /** 読み始めたときのログの大きさ */
+  #size = 0;
   #snapshot: LogSnapshot;
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** 読み直すか閉じるたびに中断する */
@@ -85,6 +89,7 @@ export class LogFeed {
     logSize(this.#source, session.signal).then(
       (size) => {
         if (session.signal.aborted) return;
+        this.#size = size;
         this.#window.reset(Math.max(0, size - CHUNK_BYTES));
         this.#follow();
       },
@@ -219,6 +224,12 @@ export class LogFeed {
     return this.#phase.kind === "held";
   }
 
+  #waiting(): boolean {
+    if (this.#phase.kind !== "following") return this.#phase.kind === "loading";
+    // つながった直後は、書いてあると分かっている分がまだ届いていない (末尾の、途中まで書かれた文字の最大 3 バイトは届かない)
+    return this.#phase.stream.kind !== "open" || this.#window.end + 3 < this.#size;
+  }
+
   #set(phase: LogPhase): void {
     this.#phase = phase;
     this.#notify();
@@ -227,6 +238,7 @@ export class LogFeed {
   #read(): LogSnapshot {
     return {
       phase: this.#phase,
+      waiting: this.#waiting(),
       rows: this.#window.rows,
       earlierBytes: this.#window.start,
       hasLater: this.#hasLater(),

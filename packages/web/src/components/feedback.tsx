@@ -1,4 +1,5 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
+import { STALL_MS } from "../api/live.ts";
 import { ApiFailure, ConnectionFailure } from "../api/request.ts";
 import { ApiText } from "./api-text.tsx";
 
@@ -55,7 +56,21 @@ export function Loading({ children = "読み込んでいます" }: { children?: 
   return (
     <p className="loading" role="status">
       {children}
+      <SlowHint />
     </p>
+  );
+}
+
+/** 初めの内容がなかなか届かないときの、考えられる理由。待つ間だけ置く */
+export function SlowHint() {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSlow(true), STALL_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    slow &&
+    "。まだ応答がありません。同じ daemon の画面をたくさん開いているときは、ほかの画面を閉じると読めることがあります"
   );
 }
 

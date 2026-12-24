@@ -428,3 +428,41 @@ test("URL の知らない値は使わない。リンクは、指定した分だ�
     search: { kind: "verify" },
   });
 });
+
+test("つながるまでと、書いてある分が届くまでは、まだ何も書かれていないことにしない", async () => {
+  setTask("command", [attempt(1)]);
+  const nothing = "まだ何も書かれていません";
+  const log = openLog("line1\n");
+  let connect!: () => void;
+  log.gate.connect = new Promise<void>((resolve) => {
+    connect = resolve;
+  });
+  log.gate.stream = true;
+  open();
+  await waitFor(() => expect(log.sent.some((r) => r.url.includes("follow=1"))).toBe(true));
+  expect(status()).toBe("読み込んでいます");
+  expect(screen.queryByText(nothing)).toBeNull();
+  // 接続の空きを待つ間に、考えられる理由も出る
+  await waitFor(() => expect(status()).toContain("まだ応答がありません"), { timeout: 8000 });
+  expect(screen.queryByText(nothing)).toBeNull();
+  connect();
+  await waitFor(() => expect(status()).toBe("書き足される分を追いかけています"));
+  expect(screen.queryByText(nothing)).toBeNull();
+  log.last.sync();
+  await shown("line1");
+}, 15_000);
+
+test("つながって、本当に空なら、まだ何も書かれていないと伝える", async () => {
+  setTask("command", [attempt(1)]);
+  const log = openLog("");
+  let connect!: () => void;
+  log.gate.connect = new Promise<void>((resolve) => {
+    connect = resolve;
+  });
+  open();
+  await waitFor(() => expect(log.sent.some((r) => r.url.includes("follow=1"))).toBe(true));
+  // 大きさを調べたあとに、書かれているかもしれない
+  expect(screen.queryByText("まだ何も書かれていません")).toBeNull();
+  connect();
+  await screen.findByText("まだ何も書かれていません");
+});

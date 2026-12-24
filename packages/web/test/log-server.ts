@@ -23,8 +23,13 @@ export function stubLog(
   const followers: Follower[] = [];
   /** follow でない読み出しの offset */
   const reads: number[] = [];
-  /** wait は、読み出しの応答をこれが解決するまで待たせる。stream なら、追いかけている接続に sync するまで送らない */
-  const gate: { wait?: Promise<unknown>; fail?: () => Response | undefined; stream?: boolean } = {};
+  /** wait は、読み出しの応答をこれが解決するまで待たせる。connect は、追いかける接続の応答を待たせる。stream なら、追いかけている接続に sync するまで送らない */
+  const gate: {
+    wait?: Promise<unknown>;
+    fail?: () => Response | undefined;
+    stream?: boolean;
+    connect?: Promise<unknown>;
+  } = {};
 
   const chunk = (offset: number, limit = CHUNK_BYTES) => {
     const all = bytes ?? Buffer.alloc(0);
@@ -49,6 +54,7 @@ export function stubLog(
         headers: { "X-Log-Offset": String(next), "X-Log-Size": String(size), "X-Log-State": "unknown" },
       });
     }
+    await gate.connect;
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     const body = new ReadableStream<Uint8Array>({
       start(c) {
