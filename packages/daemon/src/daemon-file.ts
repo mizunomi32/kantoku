@@ -142,14 +142,17 @@ export async function writeDaemonFile(repo: string, info: DaemonInfo): Promise<v
 }
 
 /**
- * info の起動が書いた daemon.json だけを消す。もうないときと、別の起動のものに変わっているときは、何もしない。
+ * info の起動が書いた daemon.json だけを消し、消したら true を返す。もうないときと、別の起動のものに変わっているときは、何もしない。
  * 消せなければ DaemonFileRemoveError。読んでから消すまでに置き直されないよう、ロックを持って呼ぶ (ownership.ts)
  */
-export async function removeDaemonFile(repo: string, info: DaemonInfo): Promise<void> {
+export async function removeDaemonFile(repo: string, info: DaemonInfo): Promise<boolean> {
   try {
     const current = await readDaemonFile(repo);
-    if (current && sameInstance(current, info)) await unlink(daemonFilePath(repo));
+    if (!current || !sameInstance(current, info)) return false;
+    await unlink(daemonFilePath(repo));
+    return true;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new DaemonFileRemoveError(e);
+    return false;
   }
 }
