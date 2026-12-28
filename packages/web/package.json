@@ -18,7 +18,7 @@
     "@kantoku/api": "workspace:*",
     "@kantoku/shared": "workspace:*",
     "@tanstack/react-query": "^5.108.9",
-    "@tanstack/react-router": "^1.171.0",
+    "@tanstack/react-router": "^1.172.1",
     "@tanstack/react-virtual": "^3.15.4",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
@@ -29,7 +29,7 @@
     "jsdom": "^31.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "vite": "^8.4.4",
+    "vite": "^8.4.6",
     "yaml": "^2.9.1"
   }
 }
